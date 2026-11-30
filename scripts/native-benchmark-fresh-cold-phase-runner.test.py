@@ -18,15 +18,10 @@ CONTROLLER_SCRIPT = Path(__file__).with_name(
     "native-benchmark-fresh-cold-controller.py"
 )
 RUNNER_SCRIPT = Path(__file__).with_name("native-benchmark-fresh-cold-phase-runner.py")
-REPOSITORY = RUNNER_SCRIPT.parents[1]
 RENEWAL_HELPER_SCRIPT = Path(__file__).with_name(
     "native-benchmark-cold-live-renewal.py"
 )
-RENEWAL_GENESIS = (
-    REPOSITORY
-    / ".omx/evidence/blueberry-native-direct-live-status-20261127-184940/direct-live-status.json"
-)
-RENEWAL_COLLECTOR = RENEWAL_GENESIS.with_name("collect.py")
+RENEWAL_COLLECTOR = b"# synthetic collector exercised only through an injected callback\n"
 CONTROLLER_SPEC = importlib.util.spec_from_file_location(
     "fresh_cold_controller_for_phase_test", CONTROLLER_SCRIPT
 )
@@ -131,12 +126,21 @@ def phase_fixture(root, *, live_age_seconds=20):
         "warmRunJournalSha256": warm_root / "run.jsonl",
         "warmSourceInitialSealSha256": (warm_root / "source-initial.SHA256SUMS"),
     }
+    genesis = {
+        "capturedCompletedAt": BASE_TIME.isoformat(),
+        "capturedStartedAt": (BASE_TIME - datetime.timedelta(seconds=1)).isoformat(),
+        "collectorSha256": sha256(RENEWAL_COLLECTOR),
+        "contractVersion": "weather-backend-direct-live-observation/v1",
+        "sshHostAlias": "blueberry",
+        "host": {"hostname": "blueberry", "architecture": "aarch64"},
+    }
+    genesis_raw = canonical(genesis)
     sources = {
         "attemptSealHelperSha256": "1" * 64,
         "controllerSha256": "2" * 64,
         "initialLiveReceiptSha256": "0" * 64,
-        "liveCollectorSha256": sha256(RENEWAL_COLLECTOR.read_bytes()),
-        "liveRenewalGenesisSha256": sha256(RENEWAL_GENESIS.read_bytes()),
+        "liveCollectorSha256": sha256(RENEWAL_COLLECTOR),
+        "liveRenewalGenesisSha256": sha256(genesis_raw),
         "liveRenewalHelperSha256": sha256(RENEWAL_HELPER_SCRIPT.read_bytes()),
         "masterSourceBundleSha256": "4" * 64,
         "masterSourceReceiptSha256": "5" * 64,
@@ -152,7 +156,7 @@ def phase_fixture(root, *, live_age_seconds=20):
     for field, path in warm_paths.items():
         sources[field] = write_private(path, warm_raw[field])
     sources["warmRunTerminalSha256"] = sha256(b'{"phase":"finished"}\n')
-    live = json.loads(RENEWAL_GENESIS.read_bytes())
+    live = dict(genesis)
     live["capturedCompletedAt"] = (
         BASE_TIME - datetime.timedelta(seconds=live_age_seconds)
     ).isoformat()
@@ -171,13 +175,13 @@ def phase_fixture(root, *, live_age_seconds=20):
     renewal_evidence = repository / RUNNER.RENEWAL_EVIDENCE_RELATIVE
     renewal_evidence.mkdir(mode=0o700, parents=True)
     collector = renewal_evidence / "collect.py"
-    write_private(collector, RENEWAL_COLLECTOR.read_bytes())
+    write_private(collector, RENEWAL_COLLECTOR)
     scripts = repository / "scripts"
     scripts.mkdir(mode=0o700)
     renewal_helper = scripts / "native-benchmark-cold-live-renewal.py"
     write_private(renewal_helper, RENEWAL_HELPER_SCRIPT.read_bytes())
     renewal_genesis = renewal_evidence / "direct-live-status.json"
-    write_private(renewal_genesis, RENEWAL_GENESIS.read_bytes())
+    write_private(renewal_genesis, genesis_raw)
     config = RUNNER.PhaseConfig(
         repository=repository,
         phase_root=(evidence / "blueberry-native-slot01-cold-phase-20261128-182300"),
@@ -1093,12 +1097,18 @@ class PhaseRunnerTests(unittest.TestCase):
                 controller_sha256=sha256(controller_raw),
                 attempt_seal_helper_sha256=sha256(helper_raw),
             )
-            RUNNER.recheck_execution_sources(config, exact_context)
-            write_private(config.attempt_seal_helper, helper_raw + b"# changed\n")
+            # refuse the synthetic genesis under the real pin before exercising the local one
             with self.assertRaisesRegex(
                 RUNNER.PhaseError, "phase executable source changed"
             ):
                 RUNNER.recheck_execution_sources(config, exact_context)
+            with mock.patch.object(RUNNER, "RENEWAL_GENESIS_SHA256", exact_context.renewal_genesis_sha256):
+                RUNNER.recheck_execution_sources(config, exact_context)
+                write_private(config.attempt_seal_helper, helper_raw + b"# changed\n")
+                with self.assertRaisesRegex(
+                    RUNNER.PhaseError, "phase executable source changed"
+                ):
+                    RUNNER.recheck_execution_sources(config, exact_context)
 
     # bind final seal, manifest, plan, and run journal as exact warm authority
     def test_warm_closure_recheck_rejects_manifest_change(self):

@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import shlex
 import subprocess
 import tarfile
@@ -28,6 +29,7 @@ NODE_API_SPEC = importlib.util.spec_from_file_location(
 )
 NODE_API = importlib.util.module_from_spec(NODE_API_SPEC)
 NODE_API_SPEC.loader.exec_module(NODE_API)
+RETAINED_EVIDENCE_OPT_IN = os.environ.get("WEATHER_TEST_RETAINED_BENCHMARK_EVIDENCE") == "1"
 
 
 # encode one stable test document
@@ -60,14 +62,34 @@ def reseal_warm(root):
 # build one sealed clean warm cohort
 def warm_fixture(root, *, entered_incomplete=0):
     root.mkdir()
-    source = (
-        REPOSITORY
-        / ".omx/evidence/blueberry-warm-http-60s-master-fresh-20261128-152500"
-    )
-    plan_raw = (source / "plan.json").read_bytes()
-    plan = json.loads(plan_raw)
-    metadata_raw = (source / "plan-metadata.json").read_bytes()
-    metadata = json.loads(metadata_raw)
+    plan = []
+    # preserve the full five-slot denominator and canonical order without real capture data
+    for index in range(MODULE.WARM_ATTEMPTS):
+        slot = f"run-slot-{(index // 1120) + 1:02d}"
+        ordinal = (index % 1120) + 1
+        plan.append({
+            "attemptId": f"planned-functional-v4-r2:{slot}:{ordinal:04d}:page.logs:warm",
+            "body": None,
+            "expectedStatuses": [200],
+            "headers": {},
+            "method": "GET",
+            "operationId": "page.logs",
+            "path": "/logs",
+            "runSlotId": slot,
+            "stratum": "warm",
+            "timeoutMs": 60000,
+        })
+    plan_raw = canonical(plan)
+    metadata = {
+        "planSha256": hashlib.sha256(plan_raw).hexdigest(),
+        "release": MODULE.RELEASE,
+        "sourceRevision": MODULE.SOURCE_REVISION,
+        "total": MODULE.WARM_ATTEMPTS,
+        "timeoutMs": 60000,
+        "concurrency": 1,
+        "interAttemptDelayMs": 500,
+    }
+    metadata_raw = canonical(metadata)
     reviewed_sources = {
         "evaluator.mjs": b"export {};\n",
         "client.mjs": b"export {};\n",
@@ -394,10 +416,14 @@ def local_preflight(temp, *, entered_incomplete=0, live_age=30):
     live_path, live_sha, collector, collector_sha = live_fixture(
         root, binding, now, age_seconds=live_age
     )
-    evidence = (
-        MODULE.Path(MODULE.__file__).resolve().parents[1]
-        / ".omx/evidence/blueberry-native-slot01-db-os-cold-fresh-20990101-000000"
-    )
+    # keep private output namespaces inside this test's disposable repository
+    repository = root / "repository"
+    evidence_parent = repository / ".omx" / "evidence"
+    evidence_parent.mkdir(mode=0o700, parents=True)
+    # point at checked source without copying live evidence into the disposable repository
+    for directory in ("scripts", "config"):
+        (repository / directory).symlink_to(REPOSITORY / directory, target_is_directory=True)
+    evidence = evidence_parent / "blueberry-native-slot01-db-os-cold-fresh-20990101-000000"
     config = MODULE.ControllerConfig(
         evidence_root=evidence,
         warm_root=warm,
@@ -414,7 +440,7 @@ def local_preflight(temp, *, entered_incomplete=0, live_age=30):
         sudo_password_file=root / "unused-secret",
         known_hosts_file=root / "unused-known-hosts",
     )
-    seed = mock.Mock(repository=REPOSITORY)
+    seed = mock.Mock(repository=repository)
     _, master_bundle, master_receipt = MODULE.prepare_master_sources(seed)
     expected_attempt = {
         "attemptId": config.attempt_id,
@@ -429,7 +455,7 @@ def local_preflight(temp, *, entered_incomplete=0, live_age=30):
         "timeoutMs": 30000,
     }
     context = MODULE.ExpectedContext(
-        repository=MODULE.Path(MODULE.__file__).resolve().parents[1],
+        repository=repository,
         warm_root=warm,
         stage_manifest_sha256=hashlib.sha256(
             stage_paths["manifest"].read_bytes()
@@ -517,7 +543,7 @@ def non_db_preflight(temp, completed=0):
         config,
         attempt_id=attempt_id,
         capture_id=f"fresh-{completed}",
-        evidence_root=REPOSITORY
+        evidence_root=context.repository
         / f".omx/evidence/blueberry-native-slot01-{label}-cold-fresh-20990101-000000",
         phase_plan=plan_path,
         phase_prefix_receipt=prefix_path,
@@ -1479,7 +1505,7 @@ class FreshColdControllerTests(unittest.TestCase):
                 MODULE.preflight(skipped, context, now=now)
             wrong_root = replace(
                 config,
-                evidence_root=REPOSITORY
+                evidence_root=context.repository
                 / ".omx/evidence/blueberry-native-slot01-process-pool-cold-fresh-20990101-000000",
             )
             with self.assertRaisesRegex(MODULE.ControllerError, "stratum-bound"):
@@ -1927,6 +1953,7 @@ class FreshColdControllerTests(unittest.TestCase):
         MODULE.smoke_master_source_layout(bundle)
 
     # validate the independently reviewed sixteen-source helper package shape
+    @unittest.skipUnless(RETAINED_EVIDENCE_OPT_IN, "requires opt-in private benchmark evidence")
     def test_actual_helper_stage_bundle_closes_against_its_manifest(self):
         root = (
             REPOSITORY / ".omx/evidence/rust-fresh-fixture-source-stage-20261128-171100"
@@ -2318,6 +2345,7 @@ process.stdout.write(JSON.stringify({{attempt:binding.directConfiguration.attemp
                 MODULE.preflight(config, context, now=now)
 
     # preserve the actual retained HTTP 502 status-only terminal semantics
+    @unittest.skipUnless(RETAINED_EVIDENCE_OPT_IN, "requires opt-in private benchmark evidence")
     def test_actual_warm_http_error_row_is_status_only(self):
         path = (
             REPOSITORY
