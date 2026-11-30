@@ -309,7 +309,7 @@ jobs:
           run_native_suite weather-runtime shadow_metadata_custody
           run_native_suite weather-runtime native_edge_http_transport
           run_native_suite weather-runtime native_edge_process_http
-          run_native_suite weather-runtime native_worker_process
+          run_native_suite weather-runtime native_worker_process --features node-zlib-candidate
           run_native_suite weather-runtime native_worker_health
           run_native_suite weather-runtime native_worker_catalogs
           run_native_suite weather-runtime native_rain_capture_values

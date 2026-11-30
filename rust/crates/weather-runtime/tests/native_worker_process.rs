@@ -1,9 +1,9 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::path::PathBuf;
-use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
+#[cfg(feature = "node-zlib-candidate")]
+use std::{path::PathBuf, process::Command};
 
 use tokio::sync::oneshot;
 use weather_runtime::{
@@ -21,6 +21,7 @@ use weather_worker::{
 type Trace = Rc<RefCell<Vec<String>>>;
 
 /// compare the installed argument refusal to the compiled predecessor command
+#[cfg(feature = "node-zlib-candidate")]
 #[test]
 fn native_worker_argument_refusal_matches_original_process() {
     let original = Command::new("node")

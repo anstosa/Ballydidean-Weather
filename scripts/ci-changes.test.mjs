@@ -334,7 +334,7 @@ test("Check workflow binds selected native jobs to the exact commit", async () =
   assert.match(rust, /run_native_suite weather-runtime native_verify_scorecard_process --features node-zlib-candidate\n/u);
   assert.match(rust, /run_native_lib_suite weather-runtime native_performance_timestamps --features node-zlib-candidate\n/u);
   assert.match(rust, /run_native_suite weather-runtime native_edge_process_http/u);
-  assert.match(rust, /run_native_suite weather-runtime native_worker_process/u);
+  assert.match(rust, /run_native_suite weather-runtime native_worker_process --features node-zlib-candidate\n/u);
   assert.match(rust, /run_native_suite weather-runtime native_worker_health/u);
   assert.match(rust, /cargo test --locked --offline --target aarch64-unknown-linux-gnu -p weather-runtime --bin weather-http-health/u);
   assert.match(rust, /run_native_suite weather-runtime native_worker_catalogs/u);
