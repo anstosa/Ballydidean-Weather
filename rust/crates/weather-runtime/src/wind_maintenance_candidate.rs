@@ -24,8 +24,9 @@ use weather_contracts::{
 };
 use weather_database::Sha256Digest;
 use weather_worker::wind_maintenance_development::{
-    WindAuxiliaryModel, WindDevelopmentQualification, forecast_adjustment_metric_policies,
-    validate_wind_development_fold, wind_development_pair_passes,
+    RetainedDevelopmentQualifiedPair, WindAuxiliaryModel, WindDevelopmentQualification,
+    forecast_adjustment_metric_policies, validate_wind_development_fold,
+    wind_development_pair_passes,
 };
 
 use crate::ApiMaintenanceShadowEvidenceValues;
@@ -51,6 +52,25 @@ pub struct WindMaintenanceCandidateIdentity<'a> {
     pub forecast_identity: &'a ForecastIdentity,
     pub runtime_fingerprint: &'a RuntimeFingerprint,
     pub training_provenance: &'a ForecastAdjustmentTrainingProvenance,
+}
+
+/// Shared content identity for both fitted development artifact families.
+pub(crate) struct DevelopmentArtifactIdentity<'a> {
+    pub(crate) d0: &'a str,
+    pub(crate) d401: &'a str,
+    pub(crate) snapshot_manifest_sha256: &'a Sha256Digest,
+    pub(crate) final_training_cutoff: &'a str,
+    pub(crate) forecast_identity: &'a ForecastIdentity,
+    pub(crate) runtime_fingerprint: &'a RuntimeFingerprint,
+    pub(crate) training_provenance: &'a ForecastAdjustmentTrainingProvenance,
+}
+
+/// Shared bytes and bound documents with no filesystem or holdout authority.
+pub(crate) struct DevelopmentArtifactMaterial {
+    pub(crate) candidate: Candidate,
+    pub(crate) development_report: DevelopmentReport,
+    pub(crate) candidate_bytes: Vec<u8>,
+    pub(crate) development_report_bytes: Vec<u8>,
 }
 
 /// Prepared candidate and development bytes; neither can authorize publication or confirmation.
@@ -105,13 +125,63 @@ pub fn prepare_wind_maintenance_candidate(
         return Err(WindMaintenanceCandidateError::Identity);
     }
     // preserve the original no-development-qualification path
-    let WindDevelopmentQualification::Qualified(mut qualified) = qualification else {
+    let WindDevelopmentQualification::Qualified(qualified) = qualification else {
         return prepare_wind_insufficiency(
             values,
             identity.snapshot_manifest_sha256,
             vec!["development_loso_qualification".to_owned()],
         );
     };
+    let material = prepare_development_artifact_material(
+        values,
+        &DevelopmentArtifactIdentity {
+            d0: identity.d0,
+            d401: identity.d401,
+            snapshot_manifest_sha256: identity.snapshot_manifest_sha256,
+            final_training_cutoff: identity.final_training_cutoff,
+            forecast_identity: identity.forecast_identity,
+            runtime_fingerprint: identity.runtime_fingerprint,
+            training_provenance: identity.training_provenance,
+        },
+        stations,
+        qualified
+            .into_iter()
+            .map(|item| RetainedDevelopmentQualifiedPair {
+                pair: item.pair,
+                folds: item.folds,
+                coefficients: item.coefficients,
+                envelope: Some(item.envelope),
+            })
+            .collect(),
+        true,
+    )?;
+    // an incomplete original recurring mask remains an ordinary insufficient fit
+    let Some(material) = material else {
+        return prepare_wind_insufficiency(
+            values,
+            identity.snapshot_manifest_sha256,
+            vec!["maintenance_exact_thirteen_pairs".to_owned()],
+        );
+    };
+    Ok(PreparedWindMaintenanceCandidate::DevelopmentCandidate(
+        Box::new(WindMaintenanceCandidateArtifacts {
+            candidate: material.candidate,
+            development_report: material.development_report,
+            candidate_bytes: material.candidate_bytes,
+            development_report_bytes: material.development_report_bytes,
+            due_month: identity.due_month.to_owned(),
+        }),
+    ))
+}
+
+/// Bind the exact original unsigned candidate and development report to their input phase.
+pub(crate) fn prepare_development_artifact_material(
+    values: &impl ApiMaintenanceShadowEvidenceValues,
+    identity: &DevelopmentArtifactIdentity<'_>,
+    stations: &[ForecastObservationStation],
+    mut qualified: Vec<RetainedDevelopmentQualifiedPair>,
+    require_recurring_mask: bool,
+) -> Result<Option<DevelopmentArtifactMaterial>, WindMaintenanceCandidateError> {
     qualified.sort_unstable_by_key(|item| pair_key(&item.pair));
     // require the exact original fold identity and promotion before hashing any report
     if qualified.is_empty()
@@ -160,13 +230,9 @@ pub fn prepare_wind_maintenance_candidate(
         .iter()
         .map(|item| item.pair.clone())
         .collect::<Vec<_>>();
-    // an incomplete wind mask cannot become a recurring candidate
-    if !complete_wind_mask(&enabled) {
-        return prepare_wind_insufficiency(
-            values,
-            identity.snapshot_manifest_sha256,
-            vec!["maintenance_exact_thirteen_pairs".to_owned()],
-        );
+    // keep the exact recurring wind mask out of the general retained evaluator
+    if require_recurring_mask && !complete_wind_mask(&enabled) {
+        return Ok(None);
     }
     let mut report = DevelopmentReport {
         contractVersion: DevelopmentVersion,
@@ -181,7 +247,7 @@ pub fn prepare_wind_maintenance_candidate(
     for item in qualified {
         report.folds.extend(item.folds);
         fitted.extend(item.coefficients);
-        envelopes.push(item.envelope);
+        envelopes.extend(item.envelope);
     }
     let mut report_value = unsigned_development_report(&report);
     report.developmentReportSha256 =
@@ -224,15 +290,12 @@ pub fn prepare_wind_maintenance_candidate(
     candidate.candidateArtifactSha256 =
         seal_object(values, &mut candidate_value, "candidateArtifactSha256")?;
     let candidate_bytes = encode(values, &candidate_value)?;
-    Ok(PreparedWindMaintenanceCandidate::DevelopmentCandidate(
-        Box::new(WindMaintenanceCandidateArtifacts {
-            candidate,
-            development_report: report,
-            candidate_bytes,
-            development_report_bytes,
-            due_month: identity.due_month.to_owned(),
-        }),
-    ))
+    Ok(Some(DevelopmentArtifactMaterial {
+        candidate,
+        development_report: report,
+        candidate_bytes,
+        development_report_bytes,
+    }))
 }
 
 /// Emit the exact original bound reason report with no fitted or holdout fields.
@@ -325,7 +388,7 @@ fn encode(
 }
 
 /// Digest the canonical LF-inclusive preimage through the existing owner.
-fn digest(
+pub(crate) fn digest(
     values: &impl ApiMaintenanceShadowEvidenceValues,
     value: &JsonValue,
 ) -> Result<Sha256Digest, WindMaintenanceCandidateError> {
@@ -337,7 +400,7 @@ fn digest(
 }
 
 /// Add exactly one original self-digest after hashing the unsigned object.
-fn seal_object(
+pub(crate) fn seal_object(
     values: &impl ApiMaintenanceShadowEvidenceValues,
     value: &mut JsonValue,
     key: &str,
@@ -529,7 +592,7 @@ fn forecast_identity(identity: &ForecastIdentity) -> JsonValue {
 }
 
 /// Project the exact original observation, aggregation, and weight lineage.
-fn training_provenance(provenance: &ForecastAdjustmentTrainingProvenance) -> JsonValue {
+pub(crate) fn training_provenance(provenance: &ForecastAdjustmentTrainingProvenance) -> JsonValue {
     object([
         (
             "aggregationContractSha256",
@@ -601,6 +664,6 @@ fn envelope(input: &ForecastAdjustmentTrainingEnvelope) -> JsonValue {
 }
 
 /// Project the original order already established by the candidate builder.
-fn metric_bands(values: &[ForecastAdjustmentMetricBand]) -> JsonValue {
+pub(crate) fn metric_bands(values: &[ForecastAdjustmentMetricBand]) -> JsonValue {
     JsonValue::Array(values.iter().map(metric_band).collect())
 }

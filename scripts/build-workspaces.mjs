@@ -1,10 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { copyFileSync } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const repositoryRoot = resolve(import.meta.dirname, "..");
+const contractsPackage = "@weather/contracts";
+const javaScriptExtensions = new Set([".cjs", ".js", ".mjs"]);
 
 // read the declared local workspaces without adding a package dependency
 export async function discoverWorkspaces(root) {
@@ -102,6 +105,49 @@ export async function buildWorkspaces(workspaces, runWorkspace) {
   }
 }
 
+// reject emitted references to the type-only package before building runtime images
+export async function assertNoRuntimeContractImports(workspaces, root = repositoryRoot) {
+  const contractPaths = [
+    join(root, "packages", "contracts"),
+    join(root, "node_modules", contractsPackage),
+  ].map((path) => resolve(path));
+  let checked = 0;
+
+  // scan each real compiler output independently of the source import rules
+  for (const workspace of workspaces) {
+    const entries = await readdir(join(root, workspace.path, "dist"), {
+      recursive: true,
+      withFileTypes: true,
+    });
+    const files = entries
+      .filter((entry) => entry.isFile() && javaScriptExtensions.has(extname(entry.name)))
+      .map((entry) => join(entry.parentPath, entry.name))
+      .sort();
+
+    // use the existing compiler scanner to distinguish imports from strings and comments
+    for (const file of files) {
+      const content = await readFile(file, "utf8");
+      const references = ts.preProcessFile(content, true, true).importedFiles;
+      // include direct package paths as well as relative aliases to its sources or output
+      for (const { fileName: specifier } of references) {
+        const target = specifier.startsWith("file:")
+          ? fileURLToPath(specifier)
+          : isAbsolute(specifier) || specifier.startsWith(".")
+            ? resolve(dirname(file), specifier)
+            : "";
+        // report the concrete output file that needs a type-only source import
+        if (specifier === contractsPackage || specifier.startsWith(contractsPackage + "/") ||
+          contractPaths.some((path) => target === path || target.startsWith(path + sep))) {
+          throw new Error(`${relative(root, file).split(sep).join("/")}: runtime import of the type-only contracts package: ${specifier}`);
+        }
+      }
+      checked++;
+    }
+  }
+
+  return checked;
+}
+
 // copy reviewed non-typescript runtime assets after their workspace compiles
 export function copyWorkspaceRuntimeAssets(workspace, root = repositoryRoot) {
   // keep the public maintenance contract in the web build output
@@ -113,28 +159,43 @@ export function copyWorkspaceRuntimeAssets(workspace, root = repositoryRoot) {
   }
 }
 
-// compile declarations and JavaScript in the same typechecked pass
-function compileWorkspace(workspace) {
-  const compiler = join(repositoryRoot, "node_modules", "typescript", "bin", "tsc");
-  const result = spawnSync(process.execPath, [compiler, "-p", join(workspace.path, "tsconfig.json")], {
+// run one admitted build step in the repository and preserve its failure
+function runBuildStep(args, name) {
+  const result = spawnSync(process.execPath, args, {
     cwd: repositoryRoot,
     stdio: "inherit",
   });
 
-  // preserve compiler failure as the build result
+  // preserve launch failure as the build result
   if (result.error !== undefined) {
     throw result.error;
   }
 
   // stop on a nonzero exit or termination signal
   if (result.status !== 0) {
-    throw new Error(`build failed for ${workspace.name}: ${result.signal ?? result.status}`);
+    throw new Error(`build failed for ${name}: ${result.signal ?? result.status}`);
   }
+}
 
+// compile declarations and JavaScript in the same typechecked pass
+function compileWorkspace(workspace) {
+  const compiler = join(repositoryRoot, "node_modules", "typescript", "bin", "tsc");
+  runBuildStep([compiler, "-p", join(workspace.path, "tsconfig.json")], workspace.name);
   copyWorkspaceRuntimeAssets(workspace);
 }
 
 // run only when invoked as the root build command
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  await buildWorkspaces(await discoverWorkspaces(repositoryRoot), compileWorkspace);
+  const args = process.argv.slice(2);
+  // allow one explicit developer regeneration before the ordinary compilation
+  if (args.length === 1 && args[0] === "--regenerate-contracts") {
+    runBuildStep(["scripts/generate-rust-contracts.mjs", "--write"], "generated Rust contracts");
+  } else if (args.length !== 0) {
+    // reject unknown options before inspecting or writing outputs
+    throw new Error("usage: node scripts/build-workspaces.mjs [--regenerate-contracts]");
+  }
+  const workspaces = await discoverWorkspaces(repositoryRoot);
+  await buildWorkspaces(workspaces, compileWorkspace);
+  const checked = await assertNoRuntimeContractImports(workspaces);
+  process.stdout.write(`Checked ${checked} emitted JavaScript files for runtime contracts imports.\n`);
 }

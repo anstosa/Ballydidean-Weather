@@ -11,7 +11,8 @@ fn main() -> ExitCode {
     match run_native_worker_health_process(output) {
         Ok(status) => ExitCode::from(status),
         Err(error) => {
-            eprintln!("weather-worker-health: {error}");
+            // match the predecessor's unprefixed diagnostic
+            eprintln!("{error}");
             ExitCode::FAILURE
         }
     }

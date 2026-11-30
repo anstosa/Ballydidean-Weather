@@ -11,14 +11,17 @@ use weather_contracts::{
     ForecastObservationStationKey,
 };
 
+use crate::wind_development_station::score_retained_development_stations;
 use crate::wind_moving_block_bootstrap::{
-    WindMovingBlockBootstrapError, WindMovingBlockStartPlan, wind_paired_skill,
+    WindMovingBlockBootstrapError, WindMovingBlockStartPlan, wind_bootstrap_event_loss,
+    wind_paired_skill,
 };
 use crate::wind_training_events::station_key;
 use crate::{
     AdmittedWindDevelopmentFold, ReadyWindMaintenanceTraining, WindBootstrapDateSlot,
     WindBootstrapPairedEvent, WindBootstrapScoredWindow, WindDevelopmentStationError,
-    WindRobustHierarchyError, WindTrainingEvent, create_wind_moving_block_start_plan,
+    WindRobustHierarchyError, WindTrainingEvent, WindTrainingSet,
+    create_wind_moving_block_start_plan, fit_wind_training_event_pair,
     score_wind_development_stations, score_wind_moving_block_bootstrap_plan,
 };
 
@@ -84,6 +87,22 @@ pub struct WindDevelopmentQualifiedPair {
 pub enum WindDevelopmentQualification {
     NoQualifiedPair,
     Qualified(Vec<WindDevelopmentQualifiedPair>),
+}
+
+/// Qualified retained pair with an optional scalar-only training envelope.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetainedDevelopmentQualifiedPair {
+    pub pair: ForecastAdjustmentMetricBand,
+    pub folds: [DevelopmentLosoFoldResultV1; 5],
+    pub coefficients: Vec<ForecastAdjustmentCoefficient>,
+    pub envelope: Option<ForecastAdjustmentTrainingEnvelope>,
+}
+
+/// Full retained development result before report and candidate construction.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RetainedDevelopmentQualification {
+    NoQualifiedPair,
+    Qualified(Vec<RetainedDevelopmentQualifiedPair>),
 }
 
 /// Preserve the ordinary owner or numerical failure at its original boundary.
@@ -200,6 +219,111 @@ pub fn qualify_wind_maintenance_development<E>(
     Ok(WindDevelopmentQualification::Qualified(qualified))
 }
 
+/// Score and refit original five-metric retained development pairs.
+pub fn qualify_retained_development<E>(
+    training: &WindTrainingSet<'_>,
+    stations: &[ForecastObservationStation],
+    dates: &[AdmittedWindDevelopmentDate<'_>; FINAL_TRAINING_DAYS],
+    mut digest: impl FnMut(WindAuxiliaryModel<'_>) -> Result<String, E>,
+) -> Result<RetainedDevelopmentQualification, WindDevelopmentRunError<E>> {
+    let labels = dates.map(|date| date.label);
+    // enforce contiguous chronology and reject events outside final training
+    if dates.windows(2).any(|days| {
+        days[0].label >= days[1].label || days[0].ordinal.checked_add(1) != Some(days[1].ordinal)
+    }) || training
+        .events
+        .iter()
+        .any(|event| labels.binary_search(&event.local_date).is_err())
+    {
+        return Err(WindDevelopmentRunError::Dates);
+    }
+    let plan = create_wind_moving_block_start_plan(&[SCORE_DAYS])
+        .map_err(WindDevelopmentRunError::Bootstrap)?;
+    let mut promoted = Vec::new();
+    // evaluate pair keys in original lexical metric and lead-band order
+    for metric in [
+        ForecastAdjustmentMetric::RelativeHumidityPercent,
+        ForecastAdjustmentMetric::TemperatureC,
+        ForecastAdjustmentMetric::WindDirectionDegrees,
+        ForecastAdjustmentMetric::WindGustMps,
+        ForecastAdjustmentMetric::WindSpeedMps,
+    ] {
+        // retain each observed pair independently
+        for &(_, lead_band) in ForecastLeadBandKey::WIRE_VALUES {
+            let pair = ForecastAdjustmentMetricBand {
+                leadBand: lead_band,
+                metric,
+            };
+            // never fabricate folds for a missing pair
+            if !training
+                .events
+                .iter()
+                .any(|event| matches_pair(event, &pair))
+            {
+                continue;
+            }
+            let mut results = Vec::with_capacity(FOLDS.len());
+            // use fixed rolling expansion, seven embargo dates, and thirty score dates
+            for (index, fold) in FOLDS.into_iter().enumerate() {
+                let end_training = FIRST_TRAINING_DAYS + index * (EMBARGO_DAYS + SCORE_DAYS);
+                let start_score = end_training + EMBARGO_DAYS;
+                let end_score = start_score + SCORE_DAYS;
+                let retained = score_retained_development_stations(
+                    training,
+                    stations,
+                    &pair,
+                    &AdmittedWindDevelopmentFold {
+                        training_local_dates: &labels[..end_training],
+                        score_local_dates: &labels[start_score..end_score],
+                    },
+                )
+                .map_err(WindDevelopmentRunError::Station)?;
+                results.push(score_retained_wind_development_fold(
+                    &pair,
+                    fold,
+                    stations,
+                    retained,
+                    &dates[start_score..end_score],
+                    &plan,
+                    &mut digest,
+                )?);
+            }
+            let folds = results.try_into().map_err(|_| {
+                WindDevelopmentRunError::Fold(WindDevelopmentError::InvalidFoldSequence)
+            })?;
+            // promote only four passing folds including the fifth
+            if wind_development_pair_passes(&pair, &folds).map_err(WindDevelopmentRunError::Fold)? {
+                promoted.push((pair, folds));
+            }
+        }
+    }
+    // retain the literal development insufficiency when no pair qualifies
+    if promoted.is_empty() {
+        return Ok(RetainedDevelopmentQualification::NoQualifiedPair);
+    }
+    let mut qualified = Vec::with_capacity(promoted.len());
+    // finish all folds before fitting final-training coefficients and envelopes
+    for (pair, folds) in promoted {
+        let coefficients = fit_wind_training_event_pair(&training.events, &pair)
+            .map_err(WindDevelopmentRunError::FinalFit)?;
+        let envelope = if pair.metric == ForecastAdjustmentMetric::WindDirectionDegrees {
+            None
+        } else {
+            Some(
+                training_envelope(&training.events, &pair)
+                    .ok_or(WindDevelopmentRunError::TrainingEnvelope)?,
+            )
+        };
+        qualified.push(RetainedDevelopmentQualifiedPair {
+            pair,
+            folds,
+            coefficients,
+            envelope,
+        });
+    }
+    Ok(RetainedDevelopmentQualification::Qualified(qualified))
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 struct WindLossTotal {
     raw_sum: f64,
@@ -208,11 +332,17 @@ struct WindLossTotal {
 }
 
 impl WindLossTotal {
-    /// Accumulate same-event scalar losses in original chronological order.
-    fn add(&mut self, event: WindBootstrapPairedEvent) {
-        self.raw_sum += (event.actual - event.raw_prediction).abs();
-        self.adjusted_sum += (event.actual - event.adjusted_prediction).abs();
+    /// Accumulate same-event scalar or circular losses in original chronological order.
+    fn add(
+        &mut self,
+        event: WindBootstrapPairedEvent,
+        direction: bool,
+    ) -> Result<(), WindMovingBlockBootstrapError> {
+        self.raw_sum += wind_bootstrap_event_loss(event.actual, event.raw_prediction, direction)?;
+        self.adjusted_sum +=
+            wind_bootstrap_event_loss(event.actual, event.adjusted_prediction, direction)?;
         self.count += 1;
+        Ok(())
     }
 
     /// Project one station/day mean or one family/day mean without regrouping addition.
@@ -241,6 +371,7 @@ fn score_retained_wind_development_fold<E>(
             WindDevelopmentError::NoScoreableStations,
         ));
     }
+    let direction = pair.metric == ForecastAdjustmentMetric::WindDirectionDegrees;
     let slots_by_label: HashMap<_, _> = dates
         .iter()
         .enumerate()
@@ -264,8 +395,12 @@ fn score_retained_wind_development_fold<E>(
                 .get(paired.local_date)
                 .copied()
                 .ok_or(WindDevelopmentRunError::Dates)?;
-            point.add(paired.event);
-            daily_totals[index].add(paired.event);
+            point
+                .add(paired.event, direction)
+                .map_err(WindDevelopmentRunError::Bootstrap)?;
+            daily_totals[index]
+                .add(paired.event, direction)
+                .map_err(WindDevelopmentRunError::Bootstrap)?;
             day_events[index].push(paired.event);
         }
         let point = point.mean();
@@ -295,7 +430,9 @@ fn score_retained_wind_development_fold<E>(
         for (families, daily) in family_days.iter_mut().zip(daily_totals) {
             // omit stations with no paired events on this specific local day
             if daily.count > 0 {
-                families[family_index].add(daily.mean());
+                families[family_index]
+                    .add(daily.mean(), false)
+                    .map_err(WindDevelopmentRunError::Bootstrap)?;
             }
         }
         by_station_day.push((key, day_events));
@@ -311,13 +448,14 @@ fn score_retained_wind_development_fold<E>(
                 .collect()
         })
         .collect::<Vec<Vec<_>>>();
-    let bootstrap = bootstrap_wind_days(dates, &balanced, "provider-balanced", plan)
+    let bootstrap = bootstrap_wind_days(dates, &balanced, "provider-balanced", plan, direction)
         .map_err(WindDevelopmentRunError::Bootstrap)?;
     let mut harm = Vec::new();
     // evaluate each original station's harm only after provider-balanced scoring
     for (key, day_events) in by_station_day {
-        let station_bootstrap = bootstrap_wind_days(dates, &day_events, station_key(key), plan)
-            .map_err(WindDevelopmentRunError::Bootstrap)?;
+        let station_bootstrap =
+            bootstrap_wind_days(dates, &day_events, station_key(key), plan, direction)
+                .map_err(WindDevelopmentRunError::Bootstrap)?;
         // retain the literal event count, point skill, and upper-bound thresholds
         if station_bootstrap.event_count >= 100
             && station_bootstrap.skill <= -0.02
@@ -354,6 +492,7 @@ fn bootstrap_wind_days(
     events: &[Vec<WindBootstrapPairedEvent>],
     key: &str,
     plan: &WindMovingBlockStartPlan,
+    direction: bool,
 ) -> Result<
     crate::wind_moving_block_bootstrap::WindMovingBlockBootstrapResult,
     WindMovingBlockBootstrapError,
@@ -372,7 +511,7 @@ fn bootstrap_wind_days(
             key,
         }],
         plan,
-        false,
+        direction,
     )
 }
 
@@ -381,18 +520,32 @@ fn matches_pair(event: &WindTrainingEvent<'_>, pair: &ForecastAdjustmentMetricBa
     event.metric == pair.metric && event.lead_band == pair.leadBand
 }
 
-/// Derive the final unmodified raw-value envelope for the selected scalar pair.
+/// Derive the final unmodified raw-value envelope for one selected scalar pair.
 fn training_envelope(
     events: &[WindTrainingEvent<'_>],
     pair: &ForecastAdjustmentMetricBand,
 ) -> Option<ForecastAdjustmentTrainingEnvelope> {
-    let metric = match pair.metric {
-        ForecastAdjustmentMetric::WindGustMps => {
-            ForecastAdjustmentTrainingEnvelopeMetricEnum::WindGustMps
-        }
-        ForecastAdjustmentMetric::WindSpeedMps => {
-            ForecastAdjustmentTrainingEnvelopeMetricEnum::WindSpeedMps
-        }
+    let (metric, final_minimum, final_maximum) = match pair.metric {
+        ForecastAdjustmentMetric::RelativeHumidityPercent => (
+            ForecastAdjustmentTrainingEnvelopeMetricEnum::RelativeHumidityPercent,
+            0.0,
+            100.0,
+        ),
+        ForecastAdjustmentMetric::TemperatureC => (
+            ForecastAdjustmentTrainingEnvelopeMetricEnum::TemperatureC,
+            -100.0,
+            70.0,
+        ),
+        ForecastAdjustmentMetric::WindGustMps => (
+            ForecastAdjustmentTrainingEnvelopeMetricEnum::WindGustMps,
+            0.0,
+            150.0,
+        ),
+        ForecastAdjustmentMetric::WindSpeedMps => (
+            ForecastAdjustmentTrainingEnvelopeMetricEnum::WindSpeedMps,
+            0.0,
+            150.0,
+        ),
         _ => return None,
     };
     let mut minimum = f64::INFINITY;
@@ -401,7 +554,7 @@ fn training_envelope(
     for event in events.iter().filter(|event| matches_pair(event, pair)) {
         let raw = event.raw_forecast;
         // refuse noncanonical source values rather than fitting an envelope to other rows
-        if !(0.0..=150.0).contains(&raw) {
+        if !(final_minimum..=final_maximum).contains(&raw) {
             return None;
         }
         // use the IEEE order to retain Math.min's negative-zero result
@@ -625,4 +778,34 @@ fn valid_station_score(
         && score.pointSkill.is_finite()
         && wind_paired_skill(score.rawLoss, score.adjustedLoss)
             .is_ok_and(|skill| (skill - score.pointSkill).abs() <= f64::EPSILON * 8.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keep circular event loss separate from plain station-to-family averaging.
+    #[test]
+    fn circular_daily_loss_is_averaged_without_a_second_transform() {
+        let mut station_day = WindLossTotal::default();
+        station_day
+            .add(
+                WindBootstrapPairedEvent {
+                    actual: 350.0,
+                    adjusted_prediction: 0.0,
+                    raw_prediction: 10.0,
+                },
+                true,
+            )
+            .expect("circular paired loss");
+        let station_mean = station_day.mean();
+        assert_eq!(station_mean.raw_prediction, 20.0);
+        assert_eq!(station_mean.adjusted_prediction, 10.0);
+
+        let mut family_day = WindLossTotal::default();
+        family_day
+            .add(station_mean, false)
+            .expect("plain family loss aggregation");
+        assert_eq!(family_day.mean(), station_mean);
+    }
 }

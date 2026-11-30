@@ -81,6 +81,37 @@ publish source rows, provider bodies, credentials or private paths in the admin
 summary. Each temperature run refuses writes above a 64 MiB allocated result
 directory; retained training inputs are separate from that result allocation.
 
+## Native offline checkout dispatcher
+
+For local functional comparison, the original five file-only commands have a
+shared native Rust checkout process. Build it with the already admitted locked
+compression feature:
+
+```bash
+cargo build --manifest-path rust/Cargo.toml --locked --offline \
+  -p weather-runtime --features node-zlib-candidate --bin weather-performance
+
+rust/target/debug/weather-performance <command> <original command options>
+```
+
+The supported commands are `temperature-data`, `wind-requalify`,
+`rain-evaluate`, `scorecard`, and `verify-scorecard`. The shared dispatcher
+constructs only the selected command's real owners. Temperature data and
+verification use stdout; the report and scorecard commands create a new private
+file. The separate command-specific binaries below remain useful for isolated
+differential tests.
+
+This is an offline checkout tool, not a service image or deployment entrypoint.
+The predecessor Node package command and compiled source remain available for
+research, rollback and exact comparison; the Python fitter's bridge is
+unchanged.
+
+Native performance timestamp parsing accepts deterministic four-digit ISO date
+forms and explicit UTC offsets (including compact offsets), with millisecond
+truncation matching Node. Timezone-free date-times, legacy date spellings and
+expanded years are not covered by this compatibility boundary. The archive
+wire timestamp parser remains strict.
+
 ## Temperature refresh
 
 The only arms are the frozen incumbent, month-start expanding fit and month-start
@@ -126,6 +157,21 @@ interval and target availability, and is burned exclusively before target packag
 access. Burned intervals cannot be reopened as untouched confirmation. Opened
 historical data stays development/counterfactual.
 
+For offline functional comparison, the checkout-native fitter input command
+uses the same extracted package arguments and emits canonical data to stdout:
+
+```bash
+cargo build --manifest-path rust/Cargo.toml --locked --offline \
+  -p weather-runtime --features node-zlib-candidate --bin weather-temperature-data
+
+rust/target/debug/weather-temperature-data temperature-data \
+  --forecast-package FORECAST_PACKAGE --adjustment-package ADJUSTMENT_PACKAGE
+```
+
+The native checkout command does not replace the Python fitter's existing
+Node bridge or publish a score. It refuses unsupported locale collation
+material rather than emitting a different target identity.
+
 The primary temperature card uses only one ECMWF baseline and evidence class.
 Exact captured applied incumbent values can be `as_issued`. Native source-run
 replays remain separate prospective/counterfactual private populations in
@@ -148,6 +194,45 @@ node apps/worker/dist/forecast-adjustment-performance-cli.js rain-evaluate \
   --source-revision "$(git rev-parse HEAD)" \
   --output .weather-data/review/rain.json
 ```
+
+The checkout-bound native Rust wind command is available for offline
+functional comparison with the current selected runtime and verified packages:
+
+```bash
+cargo build --manifest-path rust/Cargo.toml --locked --offline \
+  -p weather-runtime --features node-zlib-candidate --bin weather-wind-requalify
+
+rust/target/debug/weather-wind-requalify wind-requalify \
+  --forecast-package FORECAST_PACKAGE --adjustment-package ADJUSTMENT_PACKAGE \
+  --source-revision "$(git rev-parse HEAD)" \
+  --output .weather-data/review/wind-native.json
+```
+
+The candidate preserves the original replay admission, including the current
+predecessor distinction between the forecast export adapter contract and the
+active runtime's served provider adapter. It does not normalize that identity
+or change the serving mask. The qualified maintenance model path needs its
+original installed catalog authority; the current checkout comparison exercises
+the permanent legacy bundle.
+
+The checkout-bound native Rust rain command is also available for offline
+functional comparison. Build it separately from any benchmark, using the
+already admitted compressor feature and locked local dependency graph:
+
+```bash
+cargo build --manifest-path rust/Cargo.toml --locked --offline \
+  -p weather-runtime --features node-zlib-candidate --bin weather-rain-evaluate
+
+rust/target/debug/weather-rain-evaluate rain-evaluate \
+  --forecast-package FORECAST_PACKAGE --adjustment-package ADJUSTMENT_PACKAGE \
+  --source-revision "$(git rev-parse HEAD)" \
+  --output .weather-data/review/rain-native.json
+```
+
+The native command reads the same verified extracted packages and writes only a
+new private report. It is a checkout candidate, not an installed production
+entrypoint or a measured performance result. It is also available through the shared checkout-native dispatcher; the
+predecessor Node research command remains available.
 
 Wind evaluates every currently enabled speed and gust band; the disabled gust
 49–72-hour band stays disabled. All thirteen private `pairReviews` independently
@@ -180,6 +265,39 @@ node apps/worker/dist/forecast-adjustment-performance-cli.js verify-scorecard \
 
 deploy/scripts/publish-adjustment-scorecard.sh .weather-data/review/scorecard.json
 ```
+
+For offline functional comparison, the separate native checkout creator accepts
+the original `scorecard` arguments and writes a new private aggregate file:
+
+```bash
+cargo build --manifest-path rust/Cargo.toml --locked --offline \
+  -p weather-runtime --bin weather-scorecard
+
+rust/target/debug/weather-scorecard scorecard \
+  --forecast-manifest FORECAST_PACKAGE/manifest.json \
+  --adjustment-manifest ADJUSTMENT_PACKAGE/manifest.json \
+  --temperature-report .weather-data/review/temperature.json \
+  --wind-report .weather-data/review/wind.json \
+  --rain-report .weather-data/review/rain.json \
+  --output .weather-data/review/native-scorecard.json
+```
+
+Supply repeated manifest pairs exactly as for the original command when producing
+a multi-package scorecard. The separate native checkout verifier reads
+an existing v1 or v2 scorecard and emits the SHA-256 of its exact bytes. It does
+not publish or modify the input:
+
+```bash
+cargo build --manifest-path rust/Cargo.toml --locked --offline \
+  -p weather-runtime --bin weather-verify-scorecard
+
+rust/target/debug/weather-verify-scorecard verify-scorecard \
+  --input .weather-data/review/scorecard.json
+```
+
+These commands use the native aggregate validator and are also available
+through the shared checkout-native dispatcher. Neither replaces the deployed
+publication path.
 
 Publication installs only the validated aggregate under
 `/var/lib/weather/xweather/adjustment-evidence/scorecards/sha256-HASH.json` and

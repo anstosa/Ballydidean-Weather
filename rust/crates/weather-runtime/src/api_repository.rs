@@ -12,14 +12,15 @@ use weather_database::{
     ActiveSiteDbRow, ActiveSiteRow, AdmittedEcmwfTemperatureCanarySidecarQuery,
     AdmittedEcmwfTemperatureCanaryStatusQuery, AdmittedHealthMigrationAuthorization,
     AdmittedHealthMigrationIdentity, AppliedMigration, CurrentWeatherQueryPlan,
-    DailyPrecipitationReadPlan, EcmwfTemperatureCanaryHourReadRow, EcmwfTemperatureCanaryReadPort,
-    EcmwfTemperatureCanarySidecarHoursReadPlan, EcmwfTemperatureCanarySidecarRunReadPlan,
-    EcmwfTemperatureCanaryStatusReadPlan, EcmwfTemperatureCanaryStatusReadRow,
-    ForecastObservationInputDbRow, ForecastObservationInputReadPlan, ForecastPressureContextPlan,
-    ForecastProvenancePlan, ForecastReadPlan, ForecastRuntimeProvenanceRow,
-    HealthLatestWorkerHeartbeatReadPlan, HealthLatestWorkerHeartbeatRow,
-    HealthMigrationLedgerReadPlan, HealthPingReadPlan, HistoryReadPlan, ListActiveSitesQuery,
-    MigrationScript, RainServingReadPort, StoredEcmwfCanaryRun, TideReadPlan, TrendReadPlan,
+    DailyPrecipitationReadPlan, EcmwfTemperatureCanaryHourReadRow, EcmwfTemperatureCanaryReadError,
+    EcmwfTemperatureCanaryReadPort, EcmwfTemperatureCanarySidecarHoursReadPlan,
+    EcmwfTemperatureCanarySidecarRunReadPlan, EcmwfTemperatureCanaryStatusReadPlan,
+    EcmwfTemperatureCanaryStatusReadRow, ForecastObservationInputDbRow,
+    ForecastObservationInputReadPlan, ForecastPressureContextPlan, ForecastProvenancePlan,
+    ForecastReadPlan, ForecastRuntimeProvenanceRow, HealthLatestWorkerHeartbeatReadPlan,
+    HealthLatestWorkerHeartbeatRow, HealthMigrationLedgerReadPlan, HealthPingReadPlan,
+    HistoryReadPlan, ListActiveSitesQuery, MigrationScript, RainServingReadError,
+    RainServingReadPort, StoredEcmwfCanaryRun, TideReadPlan, TrendReadPlan,
     get_ecmwf_temperature_canary_sidecar, get_ecmwf_temperature_canary_status,
     health_latest_worker_heartbeat_read_plan, health_migration_ledger_read_plan,
     health_ping_read_plan, project_active_site_rows, project_current_weather_rows,
@@ -29,13 +30,21 @@ use weather_database::{
 };
 
 use crate::api_forecast_repository::read_api_forecast;
+use crate::native_runtime_material::temperature_decision_state_digest;
 use crate::{
-    RainRepositoryTimeBoundary, TemperatureCanaryRecentErrorDigestPort,
+    RainRepositoryReadError, RainRepositoryTimeBoundary, TemperatureCanaryRecentErrorDigestPort,
     read_admitted_rain_adjustment_run, read_admitted_rain_collection_status,
 };
 
 /// Injected typed PostgreSQL executor for the exact database-owned read plans.
 pub trait WeatherServicePostgresReadPort: EcmwfTemperatureCanaryReadPort {
+    /// Keep only a supported diagnostic identity at the service boundary.
+    fn repository_error(
+        _error: &<Self as EcmwfTemperatureCanaryReadPort>::Error,
+    ) -> ServiceRepositoryError {
+        ServiceRepositoryError::UNAVAILABLE
+    }
+
     /// Execute active-site discovery and decode raw scalar rows.
     fn query_active_sites(
         &mut self,
@@ -191,7 +200,8 @@ impl<Database, External> PostgresWeatherServiceRepository<Database, External> {
 impl<Database, External> WeatherServiceRepository
     for PostgresWeatherServiceRepository<Database, External>
 where
-    Database: WeatherServicePostgresReadPort + RainServingReadPort,
+    Database: WeatherServicePostgresReadPort
+        + RainServingReadPort<Error = <Database as EcmwfTemperatureCanaryReadPort>::Error>,
     External: WeatherServiceExternalReadPort
         + RainRepositoryTimeBoundary
         + TemperatureCanaryRecentErrorDigestPort,
@@ -204,8 +214,8 @@ where
         let rows = self
             .database
             .query_active_sites(&plan)
-            .map_err(|_| ServiceRepositoryError)?;
-        project_active_site_rows(rows).map_err(|_| ServiceRepositoryError)
+            .map_err(|error| Database::repository_error(&error))?;
+        project_active_site_rows(rows).map_err(|_| ServiceRepositoryError::UNAVAILABLE)
     }
 
     /// Execute and preserve the current-weather row contract.
@@ -216,7 +226,7 @@ where
         let rows = self
             .database
             .query_current(&plan)
-            .map_err(|_| ServiceRepositoryError)?;
+            .map_err(|error| Database::repository_error(&error))?;
         Ok(project_current_weather_rows(rows).rows)
     }
 
@@ -228,7 +238,7 @@ where
         let rows = self
             .database
             .query_history(&plan)
-            .map_err(|_| ServiceRepositoryError)?;
+            .map_err(|error| Database::repository_error(&error))?;
         Ok(project_weather_history_rows(rows).rows)
     }
 
@@ -237,7 +247,7 @@ where
         let rows = self
             .database
             .query_tides(&plan)
-            .map_err(|_| ServiceRepositoryError)?;
+            .map_err(|error| Database::repository_error(&error))?;
         Ok(project_tide_record_rows(rows).rows)
     }
 
@@ -246,7 +256,8 @@ where
         &mut self,
         plan: ForecastReadPlan,
     ) -> Result<Vec<WeatherRecordRow>, ServiceRepositoryError> {
-        read_api_forecast(&mut self.database, &plan).map_err(|_| ServiceRepositoryError)
+        read_api_forecast(&mut self.database, &plan)
+            .map_err(|error| Database::repository_error(&error))
     }
 
     /// Execute and preserve the optional pressure-context order.
@@ -257,7 +268,7 @@ where
         let rows = self
             .database
             .query_forecast_pressure_context(&plan)
-            .map_err(|_| ServiceRepositoryError)?;
+            .map_err(|error| Database::repository_error(&error))?;
         Ok(project_forecast_pressure_context_rows(rows).rows)
     }
 
@@ -269,20 +280,29 @@ where
         let query = self
             .external
             .admit_temperature_sidecar_read(read)
-            .map_err(|_| ServiceRepositoryError)?;
+            .map_err(|_| ServiceRepositoryError::UNAVAILABLE)?;
         let mut port =
             DigestValidatingTemperatureReadPort::new(&mut self.database, &mut self.external);
-        let sidecar = get_ecmwf_temperature_canary_sidecar(&mut port, &query)
-            .map_err(|_| ServiceRepositoryError)?;
+        let sidecar = get_ecmwf_temperature_canary_sidecar(&mut port, &query).map_err(|error| {
+            // preserve a statement failure without assigning SQLSTATE to input or digest errors
+            match error {
+                EcmwfTemperatureCanaryReadError::Query(TemperatureReadAdmissionError::Query(
+                    error,
+                )) => Database::repository_error(&error),
+                _ => ServiceRepositoryError::UNAVAILABLE,
+            }
+        })?;
 
-        // bind the serving material to the exact state digest read with its selected run
+        // project the wire digest separately from the validated storage digest
         match sidecar {
-            Some(sidecar) => Ok(Some(AdmittedTemperatureCanarySidecar {
-                sidecar,
-                recent_error_state_sha256: port
-                    .recent_error_state_sha256
-                    .ok_or(ServiceRepositoryError)?,
-            })),
+            Some(sidecar) => {
+                let digest = temperature_decision_state_digest(&sidecar.run.recentErrorState)
+                    .map_err(|_| ServiceRepositoryError::UNAVAILABLE)?;
+                Ok(Some(AdmittedTemperatureCanarySidecar {
+                    sidecar,
+                    recent_error_state_sha256: digest.as_str().to_owned(),
+                }))
+            }
             None => Ok(None),
         }
     }
@@ -296,7 +316,13 @@ where
             &mut self.database,
             &AdmittedEcmwfTemperatureCanaryStatusQuery::admitted(read.as_of, read.site_slug),
         )
-        .map_err(|_| ServiceRepositoryError)
+        .map_err(|error| {
+            // the optional status path owns its own statement outcome
+            match error {
+                EcmwfTemperatureCanaryReadError::Query(error) => Database::repository_error(&error),
+                EcmwfTemperatureCanaryReadError::Input(_) => ServiceRepositoryError::UNAVAILABLE,
+            }
+        })
     }
 
     /// Execute the typed rain statement and admit every retained canonical timestamp.
@@ -305,7 +331,7 @@ where
         read: ForecastRainAdjustmentRead,
     ) -> Result<Option<AdmittedRainAdjustmentRun>, ServiceRepositoryError> {
         read_admitted_rain_adjustment_run(&mut self.database, &mut self.external, read)
-            .map_err(|_| ServiceRepositoryError)
+            .map_err(|_| ServiceRepositoryError::UNAVAILABLE)
     }
 
     /// Execute and preserve ordered trend rows.
@@ -316,7 +342,7 @@ where
         let rows = self
             .database
             .query_trends(&plan)
-            .map_err(|_| ServiceRepositoryError)?;
+            .map_err(|error| Database::repository_error(&error))?;
         Ok(project_trend_point_rows(rows).rows)
     }
 
@@ -328,7 +354,7 @@ where
         let rows = self
             .database
             .query_daily_precipitation(&plan)
-            .map_err(|_| ServiceRepositoryError)?;
+            .map_err(|error| Database::repository_error(&error))?;
         Ok(project_daily_precipitation_row(rows).row)
     }
 
@@ -393,7 +419,15 @@ where
     ) -> Result<Option<RainCollectionStatus>, ServiceRepositoryError> {
         read_admitted_rain_collection_status(&mut self.database)
             .map(Some)
-            .map_err(|_| ServiceRepositoryError)
+            .map_err(|error| {
+                // retain the statement code without treating contract errors as SQL errors
+                match error {
+                    RainRepositoryReadError::Database(RainServingReadError::Query(error)) => {
+                        Database::repository_error(&error)
+                    }
+                    _ => ServiceRepositoryError::UNAVAILABLE,
+                }
+            })
     }
 
     /// Execute and project the fixed private observation-input statement.
@@ -404,8 +438,9 @@ where
         let rows = self
             .database
             .query_forecast_observation_input(&plan)
-            .map_err(|_| ServiceRepositoryError)?;
-        project_forecast_observation_input_rows(rows).map_err(|_| ServiceRepositoryError)
+            .map_err(|error| Database::repository_error(&error))?;
+        project_forecast_observation_input_rows(rows)
+            .map_err(|_| ServiceRepositoryError::UNAVAILABLE)
     }
 }
 
@@ -420,17 +455,12 @@ enum TemperatureReadAdmissionError<QueryError> {
 struct DigestValidatingTemperatureReadPort<'a, Port, Digest> {
     digest: &'a mut Digest,
     inner: &'a mut Port,
-    recent_error_state_sha256: Option<String>,
 }
 
 impl<'a, Port, Digest> DigestValidatingTemperatureReadPort<'a, Port, Digest> {
     /// Start one two-query read without retained digest state.
     const fn new(inner: &'a mut Port, digest: &'a mut Digest) -> Self {
-        Self {
-            digest,
-            inner,
-            recent_error_state_sha256: None,
-        }
+        Self { digest, inner }
     }
 }
 
@@ -463,7 +493,6 @@ where
             if digest != run.recent_error_state_sha256 {
                 return Err(TemperatureReadAdmissionError::Mismatch);
             }
-            self.recent_error_state_sha256 = Some(digest.as_str().to_owned());
         }
         Ok(row)
     }

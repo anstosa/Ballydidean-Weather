@@ -92,12 +92,26 @@ impl RainPerformanceResultWriter for NativeRainPerformanceResultWriter {
 
     /// Create the final report exclusively with its original owner-only mode.
     fn write_new_result(&mut self, target: Self::Output, bytes: &[u8]) -> io::Result<()> {
-        OpenOptions::new()
+        let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(target.path)?
-            .write_all(bytes)
+            .open(&target.path)
+            .map_err(|error| {
+                // retain the original exclusive-output diagnostic for an existing file
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    io::Error::new(
+                        error.kind(),
+                        format!(
+                            "EEXIST: file already exists, open '{}'",
+                            target.path.display()
+                        ),
+                    )
+                } else {
+                    error
+                }
+            })?;
+        file.write_all(bytes)
     }
 }
 

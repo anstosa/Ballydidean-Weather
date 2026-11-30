@@ -11,8 +11,8 @@ use hyper::{
 use weather_edge::{
     AdmittedAdminMutation, AdmittedAdminOperator, AdmittedAdminRouteInput,
     AdmittedPropertySensorMutation, AdmittedRemoteAgentsPreviewTarget, AdmittedViewerContext,
-    DecodedForecastAdjustmentSettings, EdgeForecastCaptureAdmission, EdgeWireJsonEncoder,
-    EdgeWireReply, ForecastResponseEvidenceStore, WeatherEdgeDispatchBoundary,
+    DecodedForecastAdjustmentSettings, EdgeForecastCaptureActivation, EdgeForecastCaptureAdmission,
+    EdgeWireJsonEncoder, EdgeWireReply, ForecastResponseEvidenceStore, WeatherEdgeDispatchBoundary,
     WeatherEdgeDispatchPortSet, WeatherEdgeDispatchRequest, XweatherMapProxyRequest,
     handle_edge_wire_request, normalize_forecast_evidence_window,
 };
@@ -148,7 +148,7 @@ impl NativeEdgeHttpRequest {
         release: &'a str,
         admissions: NativeEdgeRequestAdmissions<'a>,
         ports: Ports,
-        capture: EdgeForecastCaptureAdmission,
+        capture: EdgeForecastCaptureAdmission<impl EdgeForecastCaptureActivation>,
         store: &mut Store,
         encoder: &mut Encoder,
     ) -> Result<EdgeWireReply<Store::Prepared>, WeatherEdgeDispatchBoundary>

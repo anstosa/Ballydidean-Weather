@@ -3,6 +3,8 @@
 //! HTTP parsing, JSON serialization, and I/O stay in the eventual transport
 //! adapter. This crate owns the application route, method, and query policy.
 
+use std::borrow::Cow;
+
 mod current_projection;
 mod daily_precipitation;
 mod forecast_observation;
@@ -128,9 +130,10 @@ pub use service::{
     DailyPrecipitationServiceBoundary, DecodedServiceRequest, ForecastRainAdjustmentRead,
     ForecastServiceBoundary, ForecastTemperatureAdjustmentBoundary, ForecastTemperatureSidecarRead,
     ForecastTemperatureStatusRead, ForecastWindAdjustmentBoundary, PrivateServiceListenerOwner,
-    ResolvedServiceForecastWindow, ServiceClockError, ServiceRepositoryError, WeatherServiceBody,
-    WeatherServiceBoundaries, WeatherServiceClock, WeatherServiceRepository,
-    WeatherServiceResponse, serve_decoded_request, serve_private_decoded_request,
+    ResolvedServiceForecastWindow, ServiceClockError, ServiceRepositoryError,
+    TemperatureCanaryFallbacks, WeatherServiceBody, WeatherServiceBoundaries, WeatherServiceClock,
+    WeatherServiceRepository, WeatherServiceResponse, serve_decoded_request,
+    serve_private_decoded_request,
 };
 pub use service_wire::*;
 pub use standard_adjustment_startup::{
@@ -301,11 +304,14 @@ pub struct HealthProjection {
 
 const WORKER_FRESH_SECONDS: i64 = 1_800;
 
-/// Dispatch one transport-decoded request target.
+/// The original Compose-private path on the API listener.
+pub const FORECAST_OBSERVATION_INPUT_PATH: &str = "/internal/v1/forecast-observation-input";
+
+/// Dispatch one normalized request target.
 ///
-/// The transport must supply an already decoded pathname and decoded query
-/// names in their submitted order. Query value validation remains with each
-/// route handler.
+/// The transport supplies the WHATWG pathname with percent escapes intact
+/// and decoded query names in submitted order. Query value validation remains
+/// with each route handler.
 pub fn dispatch_decoded_request(method: &str, pathname: &str, query_names: &[&str]) -> Dispatch {
     let route = match_route(pathname);
 
@@ -680,10 +686,10 @@ fn describe_worker_freshness(
     WorkerFreshness::Stale
 }
 
-/// Match only the frozen decoded application path surface.
+/// Match the normalized pathname using the original per-segment decoding.
 fn match_route(pathname: &str) -> Result<Route, ErrorDispatch> {
     // keep the fixed private read outside the public site hierarchy
-    if pathname == "/internal/v1/forecast-observation-input" {
+    if pathname == FORECAST_OBSERVATION_INPUT_PATH {
         return Ok(Route::ForecastObservationInput);
     }
 
@@ -705,7 +711,7 @@ fn match_route(pathname: &str) -> Result<Route, ErrorDispatch> {
     // match one site-specific resource
     if segments.len() == 5 && segments[0] == "api" && segments[1] == "v1" && segments[2] == "sites"
     {
-        let site_slug = segments[3];
+        let site_slug = segments[3].as_ref();
 
         // keep invalid site path segments outside the public surface
         if !is_stable_key(site_slug) {
@@ -715,7 +721,7 @@ fn match_route(pathname: &str) -> Result<Route, ErrorDispatch> {
         let site_slug = site_slug.to_owned();
 
         // map the exact final resource segment
-        return match segments[4] {
+        return match segments[4].as_ref() {
             "current" => Ok(Route::Current { site_slug }),
             "daily-precipitation" => Ok(Route::DailyPrecipitation { site_slug }),
             "forecast" => Ok(Route::Forecast { site_slug }),
@@ -730,24 +736,77 @@ fn match_route(pathname: &str) -> Result<Route, ErrorDispatch> {
     Err(not_found())
 }
 
-/// Split one canonical decoded pathname without performing transport decoding.
-fn canonical_segments(pathname: &str) -> Result<Vec<&str>, ErrorDispatch> {
+/// Split the normalized pathname and decode each segment independently.
+fn canonical_segments(pathname: &str) -> Result<Vec<Cow<'_, str>>, ErrorDispatch> {
     // reject non-canonical separators and trailing slashes
     if !pathname.starts_with('/') || pathname.ends_with('/') || pathname.contains("//") {
         return Err(not_found());
     }
 
-    let segments = pathname[1..].split('/').collect::<Vec<_>>();
+    pathname[1..]
+        .split('/')
+        .map(|segment| {
+            let decoded = decode_path_segment(segment)?;
+            // keep empty or decoded separator segments outside the route grammar
+            if decoded.is_empty() || decoded.contains('/') {
+                return Err(not_found());
+            }
+            Ok(decoded)
+        })
+        .collect()
+}
 
-    // reject empty decoded segments
-    if segments
-        .iter()
-        .any(|segment| segment.is_empty() || segment.contains('/'))
-    {
-        return Err(not_found());
+/// Match decodeURIComponent without allocating for an unescaped segment.
+fn decode_path_segment(segment: &str) -> Result<Cow<'_, str>, ErrorDispatch> {
+    // borrow the original spelling when it contains no escapes
+    let Some(first_escape) = segment.find('%') else {
+        return Ok(Cow::Borrowed(segment));
+    };
+    let (prefix, escaped) = segment.as_bytes().split_at(first_escape);
+    let mut decoded = Vec::with_capacity(segment.len());
+    decoded.extend_from_slice(prefix);
+    let mut bytes = escaped.iter().copied();
+
+    // consume each escape exactly once and leave literal bytes unchanged
+    while let Some(byte) = bytes.next() {
+        // copy literal bytes without interpreting plus as space
+        if byte != b'%' {
+            decoded.push(byte);
+            continue;
+        }
+        let high = bytes
+            .next()
+            .and_then(path_hex_digit)
+            .ok_or_else(invalid_path)?;
+        let low = bytes
+            .next()
+            .and_then(path_hex_digit)
+            .ok_or_else(invalid_path)?;
+        decoded.push((high << 4) | low);
     }
+    String::from_utf8(decoded)
+        .map(Cow::Owned)
+        .map_err(|_| invalid_path())
+}
 
-    Ok(segments)
+/// Read one ASCII hexadecimal digit from a path escape.
+fn path_hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Preserve the original ordinary error for invalid path encoding.
+fn invalid_path() -> ErrorDispatch {
+    ErrorDispatch {
+        status: 400,
+        code: "invalid_path",
+        message: "Path is not valid UTF-8".to_owned(),
+        allow_get_head: false,
+    }
 }
 
 /// Validate the lowercase kebab-case key grammar shared with TypeScript.

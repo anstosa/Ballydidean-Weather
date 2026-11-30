@@ -251,13 +251,14 @@ fn projects_canonical_current_response() {
     let Nullable::Value(provider) = &record.metadata.provider else {
         panic!("provider metadata must be public");
     };
-    assert_eq!(provider.dataset, Nullable::Value("observations".to_owned()));
+    assert_eq!(provider.dataset, Nullable::Value(text("observations")));
     assert_eq!(provider.elevationM, Nullable::Value(42.5));
     let Nullable::Value(sensors) = &provider.propertySensors else {
         panic!("sensor metadata must be public");
     };
     assert_eq!(sensors.len(), 1);
     assert_eq!(sensors[0].key, "pm25-yard");
+    assert_eq!(sensors[0].model, text("WH45"));
     assert_eq!(sensors[0].channel, Nullable::Null);
     assert_eq!(
         sensors[0].readings.0,

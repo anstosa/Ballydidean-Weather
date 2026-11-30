@@ -1,13 +1,14 @@
 //! Borrowed JSON wire views for public and private Weather service replies.
 
 use crate::service::{
-    serve_decoded_request_representation, serve_decoded_request_representation_reporting,
-    serve_private_decoded_request_representation,
+    WeatherServiceFallbacks, public_error, serve_decoded_request_representation,
+    serve_decoded_request_representation_reporting, serve_private_decoded_request_representation,
 };
 use crate::{
     AdmittedPrivateRouteAuthority, DecodedServiceRequest,
-    FORECAST_OBSERVATION_INPUT_MAX_BODY_BYTES, WeatherServiceBody, WeatherServiceBoundaries,
-    WeatherServiceClock, WeatherServiceRepository, WeatherServiceResponse,
+    FORECAST_OBSERVATION_INPUT_MAX_BODY_BYTES, ServiceRepositoryError, TemperatureCanaryFallbacks,
+    WeatherServiceBody, WeatherServiceBoundaries, WeatherServiceClock, WeatherServiceRepository,
+    WeatherServiceResponse,
 };
 
 const APPLICATION_CACHE_CONTROL: &str = "no-store";
@@ -38,6 +39,8 @@ pub struct WeatherServiceWireResponse<'a> {
     pub status: u16,
     pub headers: WeatherServiceWireHeaders,
     pub body: &'a [u8],
+    pub repository_failure: Option<ServiceRepositoryError>,
+    pub temperature_failures: TemperatureCanaryFallbacks,
 }
 
 /// bounded rain fallback detail exposed only to an explicitly supplied reporter
@@ -63,6 +66,8 @@ fn materialize_weather_service_response<'a, Encoder: WeatherServiceWireEncoder>(
             status: response.status,
             headers,
             body: &[],
+            repository_failure: response.repository_failure,
+            temperature_failures: TemperatureCanaryFallbacks::EMPTY,
         };
     };
     let bounded_private_observation =
@@ -79,9 +84,12 @@ fn materialize_weather_service_response<'a, Encoder: WeatherServiceWireEncoder>(
             status: response.status,
             headers,
             body,
+            repository_failure: None,
+            temperature_failures: TemperatureCanaryFallbacks::EMPTY,
         },
         Err(_) => application_internal_error(),
     };
+    wire.repository_failure = response.repository_failure;
     // the source completes serialization before applying head suppression
     if omit_body {
         wire.body = &[];
@@ -102,6 +110,20 @@ pub fn serve_wire_decoded_request<'a, Encoder: WeatherServiceWireEncoder>(
     materialize_weather_service_response(response, omit_body, encoder)
 }
 
+/// Render only a route-matching error, which requires no service clock or repository.
+pub fn serve_wire_unmatched_request<'a, Encoder: WeatherServiceWireEncoder>(
+    method: &str,
+    pathname: &str,
+    encoder: &'a mut Encoder,
+) -> Option<WeatherServiceWireResponse<'a>> {
+    let error = crate::match_route(pathname).err()?;
+    Some(materialize_weather_service_response(
+        public_error(error),
+        method == "HEAD",
+        encoder,
+    ))
+}
+
 /// execute the public service and report one bounded rain fallback after final encoding
 pub fn serve_wire_decoded_request_with_rain_diagnostics<'a, Encoder: WeatherServiceWireEncoder>(
     repository: &mut dyn WeatherServiceRepository,
@@ -112,17 +134,18 @@ pub fn serve_wire_decoded_request_with_rain_diagnostics<'a, Encoder: WeatherServ
     reporter: &mut dyn FnMut(WeatherServiceRainFallbackDiagnostic) -> Result<(), ()>,
 ) -> WeatherServiceWireResponse<'a> {
     let omit_body = request.method == "HEAD";
-    let mut rain_read_failed = false;
+    let mut fallbacks = WeatherServiceFallbacks::default();
     let response = serve_decoded_request_representation_reporting(
         repository,
         clock,
         boundaries,
         request,
-        Some(&mut rain_read_failed),
+        &mut fallbacks,
     );
-    let wire = materialize_weather_service_response(response, omit_body, encoder);
+    let mut wire = materialize_weather_service_response(response, omit_body, encoder);
+    wire.temperature_failures = fallbacks.temperature;
     // report only after encoding fixes the final public status
-    if rain_read_failed {
+    if fallbacks.rain_read_failed {
         let _ = reporter(WeatherServiceRainFallbackDiagnostic {
             error_code: "rain_sidecar_read_failed",
             error_name: "UnknownError",
@@ -174,6 +197,8 @@ const fn application_internal_error() -> WeatherServiceWireResponse<'static> {
             allow: None,
         },
         body: APPLICATION_INTERNAL_ERROR_JSON,
+        repository_failure: None,
+        temperature_failures: TemperatureCanaryFallbacks::EMPTY,
     }
 }
 
@@ -250,6 +275,34 @@ mod tests {
         })
     }
 
+    /// Only unmatched paths can complete without a service worker.
+    #[test]
+    fn unmatched_request_retains_wire_metadata_and_head() {
+        let json = b"{\"error\":{\"code\":\"not_found\",\"message\":\"Endpoint not found\"}}";
+        let mut encoder = FakeEncoder::returning(json);
+        assert!(serve_wire_unmatched_request("GET", "/api/v1/sites", &mut encoder).is_none());
+        assert!(
+            serve_wire_unmatched_request(
+                "GET",
+                crate::FORECAST_OBSERVATION_INPUT_PATH,
+                &mut encoder
+            )
+            .is_none()
+        );
+        assert_eq!(encoder.calls, 0);
+        let missing = "/api/v1/sites/ballydidean/unlisted";
+        let get = serve_wire_unmatched_request("GET", missing, &mut encoder).unwrap();
+        assert_eq!(get.status, 404);
+        assert_eq!(get.headers, application_headers(false));
+        assert_eq!(get.body, json);
+        assert_eq!(get.repository_failure, None);
+        let head = serve_wire_unmatched_request("HEAD", missing, &mut encoder).unwrap();
+        assert_eq!(head.status, 404);
+        assert_eq!(head.headers, application_headers(false));
+        assert!(head.body.is_empty());
+        assert_eq!(encoder.calls, 2);
+    }
+
     /// Construct the private body kind whose encoded representation has a fixed ceiling.
     fn forecast_observation_body() -> WeatherServiceBody {
         WeatherServiceBody::ForecastObservationInput(Box::new(ForecastObservationInputResponse {
@@ -277,6 +330,7 @@ mod tests {
                 status: 404,
                 allow_get_head: false,
                 body: Some(error_body()),
+                repository_failure: None,
             },
             false,
             &mut encoder,
@@ -291,6 +345,25 @@ mod tests {
         assert_eq!(encoder.calls, 1);
     }
 
+    /// Keep the fatal database outcome separate from the exact public error bytes.
+    #[test]
+    fn repository_timeout_metadata_is_not_inserted_into_the_wire_body() {
+        let failure = ServiceRepositoryError::postgres("57014");
+        let mut encoder = FakeEncoder::returning(APPLICATION_INTERNAL_ERROR_JSON);
+        let response = materialize_weather_service_response(
+            WeatherServiceResponse {
+                status: 500,
+                allow_get_head: false,
+                body: Some(error_body()),
+                repository_failure: Some(failure),
+            },
+            false,
+            &mut encoder,
+        );
+        assert_eq!(response.repository_failure, Some(failure));
+        assert_eq!(response.body, APPLICATION_INTERNAL_ERROR_JSON);
+    }
+
     /// Prove successful head suppression happens only after representation encoding.
     #[test]
     fn suppresses_successful_head_after_encoding() {
@@ -301,6 +374,7 @@ mod tests {
                 status: 405,
                 allow_get_head: true,
                 body: Some(error_body()),
+                repository_failure: None,
             },
             true,
             &mut encoder,
@@ -323,6 +397,7 @@ mod tests {
                 status: 200,
                 allow_get_head: false,
                 body: Some(error_body()),
+                repository_failure: None,
             },
             false,
             &mut encoder,
@@ -348,6 +423,7 @@ mod tests {
                 status: 200,
                 allow_get_head: false,
                 body: Some(forecast_observation_body()),
+                repository_failure: None,
             },
             false,
             &mut encoder,
@@ -372,6 +448,7 @@ mod tests {
                 status: 200,
                 allow_get_head: false,
                 body: Some(forecast_observation_body()),
+                repository_failure: None,
             },
             false,
             &mut encoder,
@@ -399,6 +476,7 @@ mod tests {
                     status: 200,
                     allow_get_head: false,
                     body: Some(forecast_observation_body()),
+                    repository_failure: None,
                 },
                 true,
                 &mut encoder,
@@ -421,6 +499,7 @@ mod tests {
                 status: 404,
                 allow_get_head: false,
                 body: Some(error_body()),
+                repository_failure: None,
             },
             false,
             &mut encoder,

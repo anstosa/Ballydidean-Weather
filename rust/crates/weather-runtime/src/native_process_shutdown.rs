@@ -1,6 +1,12 @@
 //! Shared process-level shutdown from the service manager's real Unix signals.
 
-use std::{future::poll_fn, io, task::Poll};
+use std::{
+    future::{Future, poll_fn},
+    io,
+    pin::Pin,
+    task::Poll,
+    time::Duration,
+};
 
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
@@ -35,14 +41,30 @@ impl NativeProcessShutdown {
     }
 }
 
+/// Deliver signals queued during blocking startup before admitting optional work.
+pub(crate) async fn queued_shutdown_before_optional_work(
+    mut shutdown: Pin<&mut impl Future<Output = ()>>,
+) -> bool {
+    // a positive timer lets the current-thread driver publish already queued signals
+    let mut driver_turn = std::pin::pin!(tokio::time::sleep(Duration::from_millis(1)));
+    poll_fn(|context| {
+        // the signal must win if both driver events are ready
+        if shutdown.as_mut().poll(context).is_ready() {
+            return Poll::Ready(true);
+        }
+        driver_turn.as_mut().poll(context).map(|()| false)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{env, process::Command, time::Duration};
+    use std::{env, process::Command};
 
     use super::*;
     use crate::NativeBackendRuntime;
 
-    /// Exercise both real Unix signals in isolated copies of the test process.
+    /// Deliver both real signals already queued before optional startup admission.
     #[test]
     fn process_shutdown_accepts_sigint_and_sigterm() {
         const CHILD_SIGNAL: &str = "WEATHER_TEST_NATIVE_SHUTDOWN_SIGNAL";
@@ -54,9 +76,11 @@ mod tests {
                 let shutdown = NativeProcessShutdown::register().expect("signals registered");
                 // SAFETY: raise acts on this isolated child after both subscriptions exist.
                 assert_eq!(unsafe { libc::raise(signal) }, 0);
-                tokio::time::timeout(Duration::from_secs(2), shutdown.wait())
-                    .await
-                    .expect("process shutdown signal received");
+                let mut shutdown = std::pin::pin!(shutdown.wait());
+                assert!(
+                    queued_shutdown_before_optional_work(shutdown.as_mut()).await,
+                    "queued stop must prevent optional startup work",
+                );
             });
             return;
         }
@@ -77,5 +101,23 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout)
             );
         }
+    }
+
+    /// Ordinary startup proceeds without consuming a later stop notification.
+    #[test]
+    fn optional_startup_leaves_the_unready_shutdown_future_reusable() {
+        let runtime = NativeBackendRuntime::new().expect("runtime");
+        runtime.block_on(async {
+            let (send, receive) = tokio::sync::oneshot::channel();
+            // retain the same signal future across both startup and the retained event loop
+            let mut shutdown = std::pin::pin!(async {
+                receive.await.expect("retained stop");
+            });
+            assert!(!queued_shutdown_before_optional_work(shutdown.as_mut()).await);
+            send.send(()).expect("the original receiver is still owned");
+            tokio::time::timeout(Duration::from_secs(2), shutdown)
+                .await
+                .expect("later stop reached the original shutdown future");
+        });
     }
 }

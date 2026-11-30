@@ -816,7 +816,7 @@ struct NoOtherDispatcher;
 
 impl<Repository> WorkerScheduledSourceDispatcher<Repository> for NoOtherDispatcher {
     /// Reject source families outside the Ecowitt fixture catalog.
-    fn run_source<Clock: FnMut() -> i64>(
+    fn run_source_before_success<Clock: FnMut() -> i64>(
         &mut self,
         _repository: &mut Repository,
         source: &WorkerDueSource,

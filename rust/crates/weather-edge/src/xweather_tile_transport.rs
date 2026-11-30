@@ -110,6 +110,11 @@ pub struct XweatherTileHttpResponseHead {
     pub status_code: u16,
 }
 
+/// Test the original map response contract before retaining any body.
+pub fn xweather_tile_accepts_body(status: u16, content_type: Option<&str>) -> bool {
+    (200..300).contains(&status) && content_type.is_some_and(|value| value.starts_with("image/png"))
+}
+
 /// result of one adapter-owned streaming body read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum XweatherTileBodyReadOutcome {
@@ -323,14 +328,8 @@ where
             }
         };
         let head = response.head();
-        let successful = (200..300).contains(&head.status_code);
-        let png = head
-            .content_type
-            .as_deref()
-            .is_some_and(|value| value.starts_with("image/png"));
-
         // reject status and representation failures before reading any bytes
-        if !successful || !png {
+        if !xweather_tile_accepts_body(head.status_code, head.content_type.as_deref()) {
             let content_type = diagnostic_content_type(head.content_type.as_deref());
             self.diagnostics
                 .response_rejected(head.status_code, content_type);

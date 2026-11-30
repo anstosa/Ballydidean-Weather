@@ -1,6 +1,7 @@
 //! Native API statement execution on the admitted process-owned PostgreSQL pool.
 
 use tokio_postgres::Row;
+use weather_api::ServiceRepositoryError;
 use weather_contracts::*;
 use weather_database::*;
 use weather_edge::RevisionArchiveCanonicalCodec;
@@ -122,6 +123,17 @@ macro_rules! timestamp_text_binds {
 }
 
 impl WeatherServicePostgresReadPort for NativePostgresSession {
+    /// Preserve only a real PostgreSQL server code, omitting messages and driver details.
+    fn repository_error(error: &NativePostgresError) -> ServiceRepositoryError {
+        // only the database server's structured error carries a SQLSTATE
+        if let NativePostgresError::Database(error) = error
+            && let Some(code) = error.code()
+        {
+            return ServiceRepositoryError::postgres(code.code());
+        }
+        ServiceRepositoryError::UNAVAILABLE
+    }
+
     /// Execute exact active-site discovery and map its native scalar aliases.
     fn query_active_sites(
         &mut self,

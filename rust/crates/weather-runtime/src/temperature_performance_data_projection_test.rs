@@ -64,6 +64,11 @@ impl MaintenanceCanonicalJson for Values {
 }
 
 impl TemperaturePerformanceTargetValues for Values {
+    /// Admit the complete finite fixture comparison population.
+    fn admits_js_locale(&self, _: &str) -> bool {
+        true
+    }
+
     /// Preserve ordinary JavaScript locale order for the ASCII fixture.
     fn compare_js_locale(&self, left: &str, right: &str) -> Ordering {
         left.cmp(right)

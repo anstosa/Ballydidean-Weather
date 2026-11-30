@@ -1,0 +1,66 @@
+// Build the same rich forecast upstream fixture for Node and native process checks.
+export function createForecastAdjustmentProxyFixture() {
+  return {
+    adjustmentRuntime: {
+      activationMode: "wind_canary",
+      activeBundle: "wind-bundle",
+      authorizationSha256: "wind-authorization",
+      candidateArtifactSha256: "wind-candidate",
+      enabledMetrics: ["windSpeedMps"],
+      evaluationReportSha256: null,
+      expiresAt: "2026-09-22T00:00:00.000Z",
+      loadedAt: "2026-09-13T00:00:00.000Z",
+      qualificationReceiptSha256: null,
+      reasonCode: null,
+      state: "active",
+      transferReportSha256: "wind-transfer",
+    },
+    temperatureAdjustmentRuntime: {
+      activeBundle: "temperature-bundle",
+      authorizationSha256: "temperature-authorization",
+      expiresAt: "2026-09-22T00:00:00.000Z",
+      loadedAt: "2026-09-13T00:00:00.000Z",
+      reasonCode: null,
+      source: { hourCount: 1 },
+      state: "active",
+    },
+    rainAdjustmentRuntime: {
+      activeBundle: "rain-bundle",
+      loadedAt: "2026-09-13T00:00:00.000Z",
+      reasonCode: null,
+      source: { hourCount: 1 },
+      state: "active",
+    },
+    data: [{
+      metrics: { precipitationMm: 1, temperatureC: 12, windSpeedMps: 3 },
+      provenance: { sourceKey: "fixture-forecast" },
+      adjustment: {
+        adjustedMetrics: { windSpeedMps: 4 },
+        appliedMetrics: ["windSpeedMps"],
+        contractVersion: "forecast-adjustment-decision/v1",
+        reasonCode: null,
+        state: "active",
+      },
+      temperatureAdjustment: {
+        branch: "direct",
+        bundleSha256: "temperature-bundle",
+        contractVersion: "forecast-temperature-canary-decision/v1",
+        correctedTemperatureC: 13,
+        rawBestMatchTemperatureC: 12,
+        reasonCode: null,
+        recentErrorStateSha256: "temperature-error-state",
+        sourceForecast: { rawTemperatureC: 11 },
+        state: "active",
+      },
+      rainAdjustment: {
+        bundleSha256: "rain-bundle",
+        contractVersion: "forecast-rain-adjustment-decision/v1",
+        correctedPrecipitationMm: 1.5,
+        rawBestMatchPrecipitationMm: 1,
+        reasonCode: null,
+        sourceForecast: { rawPrecipitationMm: 1.2 },
+        state: "active",
+      },
+    }],
+  };
+}

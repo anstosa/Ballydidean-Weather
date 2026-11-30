@@ -703,6 +703,11 @@ npm run weather:forecast-adjustment:evidence -- verify \
   --qualification-sha256 "$QUALIFICATION_SHA256"
 ```
 
+To select the native commands, set `WEATHER_RUNTIME_GENERATION=rust-v1` and
+`WEATHER_EVIDENCE_OPERATOR_BIN` to the absolute path of the selected
+`weather-evidence` executable. `node-v1` retains the predecessor for rollback.
+A failed native command never falls back to Node.
+
 Do not use these commands for an `insufficient_data` result. Broken hashes,
 links, ledger history, missing objects, fake redundancy, or a nonpassing receipt
 stop promotion.

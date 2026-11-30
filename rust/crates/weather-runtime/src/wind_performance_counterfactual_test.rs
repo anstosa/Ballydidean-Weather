@@ -65,6 +65,11 @@ impl ForecastTrainingPackageRowTime for Values {
 }
 
 impl TemperaturePerformanceTargetValues for Values {
+    /// Admit the complete finite fixture comparison population.
+    fn admits_js_locale(&self, _: &str) -> bool {
+        true
+    }
+
     /// preserve ordinary ASCII locale ordering in target code
     fn compare_js_locale(&self, left: &str, right: &str) -> Ordering {
         left.cmp(right)

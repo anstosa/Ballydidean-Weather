@@ -28,7 +28,7 @@ use crate::{
     SupplementalPublicStationDatabaseRepository, WorkerIterationDatabaseRepository,
     WorkerNetatmoTransport, WorkerPurpleAirOperation, WorkerPurpleAirTransport,
     WorkerSourceMaterialIdentity, WorkerWundergroundTransport, fetch_worker_netatmo_operation,
-    fetch_worker_wunderground_operation, plan_worker_ingestion_deadlines, provider_task_failure,
+    fetch_worker_wunderground_operation, plan_worker_ingestion_deadlines,
 };
 
 /// An approved SHA-256 boundary for a public station batch's ordered upstream digest material.
@@ -84,18 +84,24 @@ impl SupplementalPublicStationOperationError {
         }
     }
 
-    /// Preserve the existing scheduled worker's bounded attempts and code contract.
+    /// Retain the simple failure for existing callers that do not own a scheduled run.
     pub(crate) fn into_task_failure(self) -> TaskFailure {
+        self.into_scheduled_failure().task
+    }
+
+    /// Preserve the scheduled diagnosis as well as its bounded attempts and code.
+    pub(crate) fn into_scheduled_failure(self) -> weather_worker::ScheduledProviderFailure {
         match self {
             Self::InvalidPayload {
                 scheduled_attempts, ..
             } => TaskFailure {
                 attempts: scheduled_attempts,
                 code: "invalid_payload".to_owned(),
-            },
-            Self::Task(failure) => failure,
-            Self::Normalization(failure) => failure.into_task_failure(),
-            Self::Provider(failure) => provider_task_failure(failure),
+            }
+            .into(),
+            Self::Task(failure) => failure.into(),
+            Self::Normalization(failure) => failure.into_task_failure().into(),
+            Self::Provider(failure) => crate::scheduled_provider_failure(failure),
         }
     }
 
@@ -320,7 +326,7 @@ where
     <Database::Session as ScheduledRunFailureCommandPort>::Error: Display,
 {
     /// Retain one pool from discovery through provider operation, commit, and heartbeat.
-    fn run_source<Clock: FnMut() -> i64>(
+    fn run_source_before_success<Clock: FnMut() -> i64>(
         &mut self,
         repository: &mut WorkerIterationDatabaseRepository<'a, Database, Values>,
         source: &WorkerDueSource,
@@ -328,7 +334,9 @@ where
     ) -> Result<SourceRunResult, TaskFailure> {
         // let other configured providers keep their own start clock
         let WorkerDueSource::PublicStation(source) = source else {
-            return self.other.run_source(repository, source, clock);
+            return self
+                .other
+                .run_source_before_success(repository, source, clock);
         };
         let _execution_started_at = clock();
         let configuration = self
@@ -386,16 +394,17 @@ where
     fn fetch(
         &mut self,
         request: Self::Request,
-    ) -> Result<SupplementalPublicStationBatch, TaskFailure> {
+    ) -> Result<SupplementalPublicStationBatch, weather_worker::ScheduledProviderFailure> {
         // do not bind or send requests without the locked absolute deadline
         let Some(policy) = self.policy else {
             return Err(TaskFailure {
                 attempts: 0,
                 code: "public_station_provider_deadline_missing".to_owned(),
-            });
+            }
+            .into());
         };
         dispatch_supplemental_public_station(self.operations, request, policy)
-            .map_err(SupplementalPublicStationOperationError::into_task_failure)
+            .map_err(SupplementalPublicStationOperationError::into_scheduled_failure)
     }
 }
 

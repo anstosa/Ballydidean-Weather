@@ -5,6 +5,7 @@ mod performance_scorecard_evaluation;
 mod performance_scorecard_rain;
 mod rain_hurdle_wind_features;
 mod rain_portable_model;
+mod retained_holdout;
 mod temperature_mos_inference;
 mod temperature_recent_error;
 mod wind_development;
@@ -36,6 +37,7 @@ pub use rain_hurdle_wind_features::{
     AdmittedRainHurdleWindStations, build_admitted_rain_hurdle_wind_features,
 };
 pub use rain_portable_model::RainHurdleWindPortableModel;
+pub use retained_holdout::*;
 pub use temperature_mos_inference::{
     AdmittedTemperatureMosApplicationInput, AdmittedTemperatureMosCalendar,
     AdmittedTemperatureMosFeatureInput, AdmittedTemperatureMosFeatures,
@@ -49,10 +51,12 @@ pub use temperature_recent_error::{
     TemperatureRecentErrorReductionError, build_admitted_temperature_recent_error_state,
 };
 pub use wind_development::{
-    AdmittedWindDevelopmentDate, WindAuxiliaryModel, WindDevelopmentError,
+    AdmittedWindDevelopmentDate, RetainedDevelopmentQualification,
+    RetainedDevelopmentQualifiedPair, WindAuxiliaryModel, WindDevelopmentError,
     WindDevelopmentQualification, WindDevelopmentQualifiedPair, WindDevelopmentRunError,
-    evaluate_wind_development_loso_fold, qualify_wind_maintenance_development,
-    validate_wind_development_fold, wind_development_pair_passes,
+    evaluate_wind_development_loso_fold, qualify_retained_development,
+    qualify_wind_maintenance_development, validate_wind_development_fold,
+    wind_development_pair_passes,
 };
 pub use wind_development_station::{
     AdmittedWindDevelopmentFold, RetainedWindDevelopmentPairedEvent,
@@ -76,8 +80,9 @@ pub use wind_row_evaluation::{
 pub use wind_training_events::{
     AdmittedWindForecastTrainingRow, AdmittedWindStationTrainingRow, AdmittedWindTrainingRow,
     ReadyWindMaintenanceTraining, WindMaintenanceTrainingPreparation, WindTrainingEvent,
-    WindTrainingEventError, WindTrainingSet, build_retained_wind_training_events,
-    fit_wind_training_event_pair, prepare_wind_maintenance_training, scalar_wind_network_actual,
+    WindTrainingEventError, WindTrainingSet, build_retained_training_events,
+    build_retained_wind_training_events, fit_wind_training_event_pair,
+    prepare_wind_maintenance_training, scalar_wind_network_actual,
 };
 pub use wind_training_support::retained_wind_sufficiency_failures;
 

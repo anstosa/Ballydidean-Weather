@@ -21,6 +21,10 @@ export const BACKEND_PERFORMANCE_DIRECT_FIXTURE_LIFECYCLE_VERSION =
   "weather-backend-performance-direct-fixture-lifecycle/v1";
 export const BACKEND_PERFORMANCE_DIRECT_PHYSICAL_PROOF_VERSION =
   "weather-backend-performance-direct-physical-proof/v1";
+export const BACKEND_PERFORMANCE_DIRECT_EXCLUSIVE_PRESTART_PROOF_VERSION =
+  "weather-backend-native-exclusive-prestart-proof/v1";
+export const BACKEND_PERFORMANCE_DIRECT_APPLICATION_CACHE_COLD_PREPARATION =
+  "fresh-disposable-application-cache";
 
 const PUBLIC_ORIGIN = "https://weather.ballydidean.farm";
 const MAXIMUM_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -39,6 +43,10 @@ const APPROVED_PAUSE_POLICY =
 const SHA256_PATTERN = /^[a-f0-9]{64}$/u;
 const FIXTURE_ID_PATTERN = /^rust-rewrite-[a-f0-9]{16}$/u;
 const MODES = new Set(["disposable-fixture", "warm-public"]);
+const EXCLUSIVE_PRESTART_STRATA = new Set([
+  "application-cache-cold",
+  "process-pool-cold",
+]);
 
 // create one coded client failure
 function fail(code, message) {
@@ -431,6 +439,68 @@ function validateDLoopProof(value, authority) {
   );
 }
 
+// validate one exact non-database cold prestart witness
+export function validateBackendPerformanceDirectExclusivePrestartProof(value, binding) {
+  requireExactKeys(binding, [
+    "attemptId",
+    "cleanupIdentitySha256",
+    "fixtureId",
+    "processIdentitySha256",
+    "sourceReceiptSha256",
+    "startedAt",
+    "stratum",
+  ], "$.preparation.prestartBinding");
+  requireExactKeys(value, [
+    "attemptId",
+    "cleanupIdentitySha256",
+    "completedAt",
+    "contractVersion",
+    "fixtureId",
+    "openingPacketSha256",
+    "processIdentitySha256",
+    "profile",
+    "rawStartSha256",
+    "readyPacketSha256",
+    "sliceRecordSha256",
+    "sourceBindingSha256",
+    "sourceReceiptSha256",
+    "stratum",
+    "webOrdinaryPagePrefetched",
+    "webProductionMountsUsed",
+    "webReadinessPaths",
+  ], "$.preparation.physicalProof.sourceProof");
+  const completedAt = timestamp(
+    value.completedAt,
+    "$.preparation.physicalProof.sourceProof.completedAt",
+  );
+  const startedAt = timestamp(binding.startedAt, "$.preparation.lifecycle.startedAt");
+  requireInvariant(
+    value.contractVersion === BACKEND_PERFORMANCE_DIRECT_EXCLUSIVE_PRESTART_PROOF_VERSION
+      && EXCLUSIVE_PRESTART_STRATA.has(binding.stratum)
+      && value.attemptId === binding.attemptId
+      && value.fixtureId === binding.fixtureId
+      && value.stratum === binding.stratum
+      && value.sourceReceiptSha256 === binding.sourceReceiptSha256
+      && value.processIdentitySha256 === binding.processIdentitySha256
+      && value.cleanupIdentitySha256 === binding.cleanupIdentitySha256
+      && SHA256_PATTERN.test(value.sourceBindingSha256 ?? "")
+      && SHA256_PATTERN.test(value.rawStartSha256 ?? "")
+      && SHA256_PATTERN.test(value.openingPacketSha256 ?? "")
+      && SHA256_PATTERN.test(value.readyPacketSha256 ?? "")
+      && SHA256_PATTERN.test(value.sliceRecordSha256 ?? "")
+      && value.profile === "api-web"
+      && value.webOrdinaryPagePrefetched === false
+      && value.webProductionMountsUsed === false
+      && Array.isArray(value.webReadinessPaths)
+      && value.webReadinessPaths.length === 1
+      && value.webReadinessPaths[0] === "/api/v1/health"
+      && completedAt <= startedAt,
+    "native-http-client.prestart-proof",
+    "non-database cold work requires one exact source-bound exclusive prestart witness",
+  );
+  return value;
+}
+
 // validate one exact preparation evidence bundle
 function validatePreparation(attempt, prepared, authority) {
   requireExactKeys(
@@ -499,13 +569,49 @@ function validatePreparation(attempt, prepared, authority) {
       "native-http-client.d-loop-proof",
       "db-os-cold proof envelope completion differs from the source proof",
     );
-  }
-  // require the evaluator's exact fresh-process classification
-  if (attempt.stratum === "process-pool-cold") {
+  // require the exclusive raw prestart witness for application-cache cold
+  } else if (attempt.stratum === "application-cache-cold") {
+    validateBackendPerformanceDirectExclusivePrestartProof(proof.sourceProof, {
+      attemptId: attempt.attemptId,
+      cleanupIdentitySha256: lifecycle.cleanupIdentitySha256,
+      fixtureId: authority.fixtureId,
+      processIdentitySha256: lifecycle.processIdentitySha256,
+      sourceReceiptSha256: authority.sourceReceiptSha256,
+      startedAt: lifecycle.startedAt,
+      stratum: attempt.stratum,
+    });
     requireInvariant(
-      prepared.classification === BACKEND_PERFORMANCE_DIRECT_PROCESS_COLD_PREPARATION,
+      prepared.classification
+        === BACKEND_PERFORMANCE_DIRECT_APPLICATION_CACHE_COLD_PREPARATION
+        && proof.sourceContractVersion
+          === BACKEND_PERFORMANCE_DIRECT_EXCLUSIVE_PRESTART_PROOF_VERSION
+        && proof.completedAt === proof.sourceProof.completedAt,
+      "native-http-client.application-cache-proof",
+      "application-cache-cold lacks the exact fresh application-cache prestart lifecycle",
+    );
+  // require the exclusive raw prestart witness and exact fresh process classification
+  } else if (attempt.stratum === "process-pool-cold") {
+    validateBackendPerformanceDirectExclusivePrestartProof(proof.sourceProof, {
+      attemptId: attempt.attemptId,
+      cleanupIdentitySha256: lifecycle.cleanupIdentitySha256,
+      fixtureId: authority.fixtureId,
+      processIdentitySha256: lifecycle.processIdentitySha256,
+      sourceReceiptSha256: authority.sourceReceiptSha256,
+      startedAt: lifecycle.startedAt,
+      stratum: attempt.stratum,
+    });
+    requireInvariant(
+      prepared.classification === BACKEND_PERFORMANCE_DIRECT_PROCESS_COLD_PREPARATION
+        && proof.sourceContractVersion
+          === BACKEND_PERFORMANCE_DIRECT_EXCLUSIVE_PRESTART_PROOF_VERSION
+        && proof.completedAt === proof.sourceProof.completedAt,
       "native-http-client.process-proof",
       "process-pool-cold lacks the exact fresh process lifecycle",
+    );
+  } else {
+    fail(
+      "native-http-client.physical-proof",
+      `${attempt.stratum} has no reviewed physical proof contract`,
     );
   }
   return {

@@ -3,6 +3,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, mpsc};
 
+use tokio::sync::watch;
 use url::Url;
 use weather_contracts::JsonValue;
 use weather_database::{SerializedJson, Sha256Digest};
@@ -118,31 +119,33 @@ impl WorkerOpenMeteoForecastTransport for NativeOpenMeteoScheduledTransport {
     type WeatherExchange = OwnedNativeProviderExchange<ForecastWeatherCodec>;
     type AirQualityExchange = OwnedNativeProviderExchange<ForecastAirQualityCodec>;
 
-    /// Settle both independently retried products concurrently and drain both controller lanes.
+    /// Settle both independently retried products and stop the unused sibling on failure.
     fn run_pair<Weather, AirQuality>(
         &mut self,
         location: OpenMeteoWorkerLocation,
         request: &ProviderRequest,
         weather: Weather,
         air_quality: AirQuality,
-    ) -> Result<OpenMeteoForecastPair, TaskFailure>
+    ) -> Result<OpenMeteoForecastPair, weather_worker::ScheduledProviderFailure>
     where
         Weather: FnOnce(
                 &mut Self::WeatherExchange,
-            )
-                -> Result<ProviderResponse<OpenMeteoForecastWeatherProduct>, TaskFailure>
-            + Send
+            ) -> Result<
+                ProviderResponse<OpenMeteoForecastWeatherProduct>,
+                weather_worker::ScheduledProviderFailure,
+            > + Send
             + 'static,
         AirQuality: FnOnce(
                 &mut Self::AirQualityExchange,
-            )
-                -> Result<ProviderResponse<OpenMeteoForecastAirQualityProduct>, TaskFailure>
-            + Send
+            ) -> Result<
+                ProviderResponse<OpenMeteoForecastAirQualityProduct>,
+                weather_worker::ScheduledProviderFailure,
+            > + Send
             + 'static,
     {
         // reject cross-product use before opening either provider lane
         if request.source_kind != OpenMeteoSourceKind::Forecast {
-            return Err(invalid_task());
+            return Err(invalid_task().into());
         }
         let weather_request = forecast_weather_request(
             self.weather_endpoint().map_err(|_| invalid_task())?,
@@ -301,65 +304,87 @@ impl NativeProviderCodec<OpenMeteoForecastAirQualityProduct> for ForecastAirQual
 }
 
 enum PairSettlement {
-    Weather(Result<ProviderResponse<OpenMeteoForecastWeatherProduct>, TaskFailure>),
-    AirQuality(Result<ProviderResponse<OpenMeteoForecastAirQualityProduct>, TaskFailure>),
+    Weather(
+        Result<
+            ProviderResponse<OpenMeteoForecastWeatherProduct>,
+            weather_worker::ScheduledProviderFailure,
+        >,
+    ),
+    AirQuality(
+        Result<
+            ProviderResponse<OpenMeteoForecastAirQualityProduct>,
+            weather_worker::ScheduledProviderFailure,
+        >,
+    ),
 }
 
 /// Run both owned controller lanes concurrently and preserve completion-order failure selection.
 fn settle_pair<Weather, AirQuality>(
-    mut weather_exchange: OwnedNativeProviderExchange<ForecastWeatherCodec>,
-    mut air_quality_exchange: OwnedNativeProviderExchange<ForecastAirQualityCodec>,
+    weather_exchange: OwnedNativeProviderExchange<ForecastWeatherCodec>,
+    air_quality_exchange: OwnedNativeProviderExchange<ForecastAirQualityCodec>,
     weather: Weather,
     air_quality: AirQuality,
-) -> Result<OpenMeteoForecastPair, TaskFailure>
+) -> Result<OpenMeteoForecastPair, weather_worker::ScheduledProviderFailure>
 where
     Weather: FnOnce(
             &mut OwnedNativeProviderExchange<ForecastWeatherCodec>,
-        ) -> Result<ProviderResponse<OpenMeteoForecastWeatherProduct>, TaskFailure>
-        + Send
+        ) -> Result<
+            ProviderResponse<OpenMeteoForecastWeatherProduct>,
+            weather_worker::ScheduledProviderFailure,
+        > + Send
         + 'static,
     AirQuality: FnOnce(
             &mut OwnedNativeProviderExchange<ForecastAirQualityCodec>,
-        ) -> Result<ProviderResponse<OpenMeteoForecastAirQualityProduct>, TaskFailure>
-        + Send
+        ) -> Result<
+            ProviderResponse<OpenMeteoForecastAirQualityProduct>,
+            weather_worker::ScheduledProviderFailure,
+        > + Send
         + 'static,
 {
     let (completed, settlements) = mpsc::sync_channel(2);
-    std::thread::scope(|scope| {
-        let weather_completed = completed.clone();
-        scope.spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| weather(&mut weather_exchange)))
-                .unwrap_or_else(|_| Err(transport_task()));
-            let _ = weather_completed.send(PairSettlement::Weather(result));
-        });
-        let air_quality_completed = completed.clone();
-        scope.spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| air_quality(&mut air_quality_exchange)))
-                .unwrap_or_else(|_| Err(transport_task()));
-            let _ = air_quality_completed.send(PairSettlement::AirQuality(result));
-        });
-        drop(completed);
-    });
-
+    let (cancel, signal) = watch::channel(false);
+    let mut weather_exchange = weather_exchange.with_cancellation(signal.clone());
+    let mut air_quality_exchange = air_quality_exchange.with_cancellation(signal);
     let mut weather_product = None;
     let mut air_quality_product = None;
     let mut first_failure = None;
-    // drain both siblings while retaining the first failure to settle
-    for settlement in settlements {
-        match settlement {
-            PairSettlement::Weather(result) => match result {
-                Ok(product) => weather_product = Some(product),
-                Err(failure) if first_failure.is_none() => first_failure = Some(failure),
-                Err(_) => {}
-            },
-            PairSettlement::AirQuality(result) => match result {
-                Ok(product) => air_quality_product = Some(product),
-                Err(failure) if first_failure.is_none() => first_failure = Some(failure),
-                Err(_) => {}
-            },
+    std::thread::scope(|scope| {
+        let weather_completed = completed.clone();
+        let weather_lane = scope.spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| weather(&mut weather_exchange)))
+                .unwrap_or_else(|_| Err(transport_task().into()));
+            let _ = weather_completed.send(PairSettlement::Weather(result));
+        });
+        let air_quality_completed = completed.clone();
+        let air_quality_lane = scope.spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| air_quality(&mut air_quality_exchange)))
+                .unwrap_or_else(|_| Err(transport_task().into()));
+            let _ = air_quality_completed.send(PairSettlement::AirQuality(result));
+        });
+        drop(completed);
+
+        // receive before joining so an unused sibling cannot hold terminal failure
+        for settlement in settlements {
+            let failure = match settlement {
+                PairSettlement::Weather(result) => result.map(|product| {
+                    weather_product = Some(product);
+                }),
+                PairSettlement::AirQuality(result) => result.map(|product| {
+                    air_quality_product = Some(product);
+                }),
+            };
+            // publish cancellation only after retaining the real first provider failure
+            if first_failure.is_none()
+                && let Err(failure) = failure
+            {
+                first_failure = Some(failure);
+                cancel.send_replace(true);
+                weather_lane.thread().unpark();
+                air_quality_lane.thread().unpark();
+            }
         }
-    }
-    // return the original first-settled controller failure after its sibling drains
+    });
+    // return only the original failure after both scoped controllers have exited
     if let Some(failure) = first_failure {
         return Err(failure);
     }

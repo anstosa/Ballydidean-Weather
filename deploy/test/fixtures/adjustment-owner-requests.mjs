@@ -153,6 +153,34 @@ export function accessRequest() {
   };
 }
 
+// move only disposable fixture clocks while recomputing each distinct identity domain
+export function maturedAccessRequest() {
+  const request = JSON.parse(JSON.stringify(accessRequest()).replaceAll("2027-", "2025-").replaceAll("2028-", "2026-"));
+  const registrationFields = ["candidateKind", "candidateSha256", "cohortLineageSha256", "contractVersion", "family",
+    "firstTargetAt", "gateManifestSha256", "inputHeadSha256", "intervalEndExclusiveLocalDate",
+    "intervalStartLocalDate", "reservedKeySha256", "sourceLineageSha256", "terminalAccessAt"];
+  const unsigned = Object.fromEntries(registrationFields.map(
+    // preserve the journal registration preimage rather than its mutable access fields
+    (key) => [key, request.confirmationRegistration[key]],
+  ));
+  request.confirmationRegistration.registrationSha256 = sha256(unsigned);
+  request.localBurn.registrationSha256 = request.confirmationRegistration.registrationSha256;
+  const { accessSha256: _access, ...burnUnsigned } = request.localBurn;
+  request.localBurn.accessSha256 = sha256(burnUnsigned);
+  const shadow = request.shadowRegistration;
+  shadow.scheduleContractSha256 = "7c17f5d1a8e8249cd0aa4820638169e51f6edb3433017f50ab4c959e44c62f1f";
+  shadow.registrationSha256 = sha256(Buffer.from(["adjustment-shadow-registration/v3",
+    ...["siteKey", "family", "candidateSha256", "artifactSha256", "policySha256", "cohortSha256",
+      "reservedKeySha256", "sourceSha256", "epochWitnessSha256", "scheduleContractSha256",
+      "predecessorRegistrationSha256", "intervalStartAt", "intervalEndAt", "targetCutoffAt", "terminalAt"].map(
+      // retain the nullable predecessor token and terminal newline
+      (key) => shadow[key] ?? "none",
+    )].join("\n") + "\n"));
+  const { acknowledgementSha256: _ack, ...ackUnsigned } = request.acknowledgement;
+  request.acknowledgement.acknowledgementSha256 = sha256(ackUnsigned);
+  return request;
+}
+
 // construct one genuine finalization-proof grammar without a registration alias
 export function finalizationProof(overrides = {}) {
   return {

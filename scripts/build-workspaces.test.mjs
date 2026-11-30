@@ -3,8 +3,10 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
 import {
+  assertNoRuntimeContractImports,
   buildWorkspaces,
   copyWorkspaceRuntimeAssets,
   discoverWorkspaces,
@@ -73,6 +75,40 @@ test("workspace build copies the web runtime contract after compilation", async 
   }
 });
 
+// check emitted module syntax rather than grepping type declarations or strings
+test("workspace build output rejects runtime contract imports", async () => {
+  const root = await mkdtemp(join(tmpdir(), "weather-workspace-emitted-"));
+  try {
+    const workspace = workspaces[0];
+    const leaf = join(root, workspace.path, "dist", "nested");
+    await mkdir(leaf, { recursive: true });
+    await writeFile(join(leaf, "types.d.ts"), 'import type { ApiSite } from "@weather/contracts";\n');
+    const module = join(leaf, "index.mjs");
+    await writeFile(module, 'import "@weather/contracts-other";\nconsole.log("@weather/contracts");\n');
+    assert.equal(await assertNoRuntimeContractImports([workspace], root), 1);
+
+    const contractEntry = join(root, "packages", "contracts", "dist", "index.js");
+    // cover emitted empty bindings, runtime loaders, subpaths and filesystem aliases
+    for (const source of [
+      'import {} from "@weather/contracts";',
+      'export {} from "@weather/contracts";',
+      'import(`@weather/contracts`);',
+      'module.require("@weather/contracts/legacy");',
+      'import "../../../../packages/contracts/dist/index.js";',
+      `import ${JSON.stringify(contractEntry)};`,
+      `export * from ${JSON.stringify(pathToFileURL(contractEntry).href)};`,
+    ]) {
+      await writeFile(module, source + "\n");
+      await assert.rejects(
+        assertNoRuntimeContractImports([workspace], root),
+        /apps\/api\/dist\/nested\/index\.mjs: runtime import of the type-only contracts package/u,
+      );
+    }
+  } finally {
+    await rm(root, { force: true, recursive: true });
+  }
+});
+
 // reject malformed workspace graphs
 test("workspace build rejects cycles, duplicates, and unknown local dependencies", () => {
   assert.throws(
@@ -108,6 +144,10 @@ test("workspace discovery includes all eight production packages", async () => {
     "@weather/forecast-adjustment",
     "@weather/providers",
   ]));
+  const consumer = discovered.find((workspace) => workspace.name === "@weather/api");
+  const contracts = discovered.find((workspace) => workspace.name === "@weather/contracts");
+  assert.ok(consumer.dependencies.includes(contracts.name));
+  assert.ok(ordered.indexOf(contracts) < ordered.indexOf(consumer));
 });
 
 // keep generated Rust contracts ahead of whole-repository compilation

@@ -91,6 +91,7 @@ const PG_MARKER_INPUTS = Object.freeze({
 });
 const PG_MARKER_ENTRY = "__weather_contracts__/pg/index.d.mts";
 const PG_MARKER_TARGET = "__weather_contracts__/pg/index.d.ts";
+const RAW_UTF16_STRING_MAPPING = "raw-utf16-string";
 const SCALAR_RECORD_MAPPINGS = new Set([
   ORDERED_JSON_SCALAR_OBJECT_MAPPING,
   ORDERED_JSON_KEY_OBJECT_MAPPING,
@@ -101,6 +102,7 @@ const FIELD_MAPPING_KINDS = new Set([
   "safe-unsigned-integer",
   "safe-integer",
   "finite-f64",
+  RAW_UTF16_STRING_MAPPING,
   ORDERED_FINITE_NUMBER_RECORD_MAPPING,
   ORDERED_JSON_OBJECT_MAPPING,
   ORDERED_JSON_OBJECT_ARRAY_MAPPING,
@@ -3261,6 +3263,11 @@ function consumeFieldMapping(state, acceptedMappings, typeLabel) {
 
 // describe the reviewed cross-language storage boundary
 function fieldMappingDoc(mapping) {
+  // preserve strings sliced at a JavaScript code unit boundary
+  if (mapping === RAW_UTF16_STRING_MAPPING) {
+    return "wire rule: raw-utf16-string, exact UTF-16 code units including lone surrogates";
+  }
+
   // document fixed records of required unsigned counts
   if (mapping === READONLY_UNSIGNED_COUNTER_RECORD_MAPPING) {
     return "wire rule: readonly-unsigned-counter-record, all named keys required with safe unsigned integer counts";
@@ -8074,10 +8081,10 @@ function renderStringPropertyCatalogRoot(typeNode, state) {
 function renderRustType(typeNode, state) {
   const pathLabel = `${state.rootName}.${state.fieldPath.join(".")}`;
 
-  // preserve primitive string storage and optional UTC metadata
+  // retain raw code units only for explicitly mapped string leaves
   if (typeNode.kind === ts.SyntaxKind.StringKeyword) {
-    consumeFieldMapping(state, new Set(["utc-iso"]), "string");
-    return "String";
+    const mapping = consumeFieldMapping(state, new Set(["utc-iso", RAW_UTF16_STRING_MAPPING]), "string");
+    return mapping === RAW_UTF16_STRING_MAPPING ? "Vec<u16>" : "String";
   }
 
   // preserve primitive boolean storage

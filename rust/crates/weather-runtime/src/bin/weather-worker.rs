@@ -10,6 +10,7 @@ use weather_runtime::{
     NativeBackendRuntime, NativeForecastArchiveCodec, NativeWorkerTaskLimits,
     native_node_gzip_candidate, run_native_installed_worker,
 };
+use weather_worker::parse_worker_process_arguments;
 
 /// Start the installed worker and report only its bounded owning diagnostic.
 fn main() -> ExitCode {
@@ -25,7 +26,10 @@ fn main() -> ExitCode {
 
 /// Bind the proved candidate codec to the actual installed worker composition.
 fn run() -> Result<u8, String> {
-    let arguments = env::args().skip(1).collect::<Vec<_>>();
+    let arguments = env::args_os()
+        .skip(1)
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
     // retain the original archive and forecast-anchor one-shot parser
     if arguments
         .first()
@@ -64,6 +68,15 @@ fn run() -> Result<u8, String> {
         };
         return result.map_err(|failure| failure.code);
     }
+    // reject unsupported controls before creating a runtime or reading configuration
+    let options = match parse_worker_process_arguments(&arguments) {
+        Ok(options) => options,
+        Err(error) => {
+            // preserve the predecessor's exact argument diagnostic and exit status
+            eprintln!("{error}");
+            return Ok(1);
+        }
+    };
     let runtime = NativeBackendRuntime::new().map_err(|error| error.to_string())?;
     let codec =
         NativeForecastArchiveCodec::new(native_node_gzip_candidate as fn(&[u8]) -> Option<Vec<u8>>);
@@ -73,7 +86,7 @@ fn run() -> Result<u8, String> {
     };
     runtime.block_on(async {
         // the installed owner selects one-shot versus signal-aware retained lifecycle exactly once
-        run_native_installed_worker(codec, limits)
+        run_native_installed_worker(options, codec, limits)
             .await
             .map_err(|error| error.to_string())?;
         Ok(0)

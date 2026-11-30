@@ -3,7 +3,8 @@
 use std::cmp::Ordering;
 use std::fmt::{self, Display};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 use weather_contracts::{ForecastAdjustmentPerformancePackageInputs, JsonValue};
@@ -13,9 +14,9 @@ use crate::forecast_scorecard_fields::{member, require_object};
 use crate::maintenance_canonical_json::{field, text};
 use crate::rain_performance_cli::{ParsedOptions, one_option, option_values, parse_options};
 use crate::{
-    FORECAST_SCORECARD_V1, MaintenanceCanonicalJson, NativeForecastTrainingPackageFiles,
-    RainPerformanceCliError, RainPerformanceResultWriter, RainPerformanceTimestampValues,
-    ScorecardContractError, ScorecardContractValues,
+    FORECAST_SCORECARD_MAX_BYTES, FORECAST_SCORECARD_V1, MaintenanceCanonicalJson,
+    NativeForecastTrainingPackageFiles, RainPerformanceCliError, RainPerformanceResultWriter,
+    RainPerformanceTimestampValues, ScorecardContractError, ScorecardContractValues,
     normalize_verified_performance_timestamp_field, parse_forecast_adjustment_scorecard,
     validate_forecast_adjustment_scorecard,
 };
@@ -33,14 +34,59 @@ impl NativeScorecardFiles {
 
     /// read one caller-selected report, manifest, or scorecard unchanged
     pub fn read(&self, raw: &str) -> io::Result<Vec<u8>> {
-        fs::read(self.0.absolute_path(raw)?)
+        let (mut file, path) = self.open_input(raw)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| scorecard_read_error(error, &path, "read"))?;
+        Ok(bytes)
+    }
+
+    /// Read only the supported scorecard bound plus one byte without following a write path.
+    pub fn read_verified_input(&self, raw: &str) -> io::Result<Vec<u8>> {
+        let (file, path) = self.open_input(raw)?;
+        let mut bytes = Vec::new();
+        file.take((FORECAST_SCORECARD_MAX_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| scorecard_read_error(error, &path, "read"))?;
+        Ok(bytes)
+    }
+
+    /// Open the selected input with the original path diagnostics.
+    fn open_input(&self, raw: &str) -> io::Result<(fs::File, String)> {
+        let path = self.0.absolute_path(raw)?;
+        // preserve ordinary symlink resolution while preventing an indefinite FIFO open
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|error| scorecard_read_error(error, &path, "open"))?;
+        Ok((file, path))
     }
 }
 
-/// Approved clock, path, codec, digest, and ordering owners.
-pub trait ScorecardCommandValues:
-    ScorecardContractValues + MaintenanceCanonicalJson + RainPerformanceTimestampValues
-{
+/// Retain ordinary Node file diagnostics for the common Linux read failure classes.
+fn scorecard_read_error(error: io::Error, path: &str, operation: &str) -> io::Error {
+    // map the fixed operating-system error names instead of exposing arbitrary file bytes
+    let (code, description) = match error.raw_os_error() {
+        Some(libc::ENOENT) => ("ENOENT", "no such file or directory"),
+        Some(libc::ENOTDIR) => ("ENOTDIR", "not a directory"),
+        Some(libc::EACCES) => ("EACCES", "permission denied"),
+        Some(libc::EPERM) => ("EPERM", "operation not permitted"),
+        Some(libc::ELOOP) => ("ELOOP", "too many symbolic links encountered"),
+        Some(libc::EISDIR) => ("EISDIR", "illegal operation on a directory"),
+        _ => return error,
+    };
+    // Node's read syscall diagnostic omits the original path
+    let message = if operation == "read" {
+        format!("{code}: {description}, read")
+    } else {
+        format!("{code}: {description}, {operation} '{path}'")
+    };
+    io::Error::new(error.kind(), message)
+}
+
+/// Approved read-only verification clock, path, codec and digest owners.
+pub trait ScorecardVerificationValues: ScorecardContractValues + MaintenanceCanonicalJson {
     type Error: Display;
 
     /// capture the mapped clock once for creation or validation
@@ -48,7 +94,12 @@ pub trait ScorecardCommandValues:
 
     /// read one exact raw input byte population
     fn read_scorecard_file(&mut self, raw: &str) -> Result<Vec<u8>, Self::Error>;
+}
 
+/// Additional original publication ordering and timestamp owners used only by creation.
+pub trait ScorecardCommandValues:
+    ScorecardVerificationValues + RainPerformanceTimestampValues
+{
     /// order the original publication labels with the javascript locale owner
     fn compare_scorecard_labels(&self, left: &str, right: &str) -> Ordering;
 }
@@ -85,24 +136,8 @@ pub fn run_forecast_performance_scorecard_cli(
     let options = parse_options(argv).map_err(ScorecardCliError::Arguments)?;
     // dispatch before capturing the clock or opening any inputs
     match options.command.as_str() {
-        "scorecard" => {
-            let now = values.capture_scorecard_clock().map_err(effect)?;
-            let scorecard = assemble_scorecard(&options, now, values)?;
-            let path =
-                one_option(&options.values, "--output").map_err(ScorecardCliError::Arguments)?;
-            let target = writer.admit_result_path(path).map_err(effect)?;
-            let bytes = canonical(values, &scorecard)?;
-            writer.write_new_result(target, &bytes).map_err(effect)?;
-        }
-        "verify-scorecard" => {
-            let now = values.capture_scorecard_clock().map_err(effect)?;
-            let path =
-                one_option(&options.values, "--input").map_err(ScorecardCliError::Arguments)?;
-            let bytes = values.read_scorecard_file(path).map_err(effect)?;
-            parse_forecast_adjustment_scorecard(&bytes, Some(now), values)
-                .map_err(ScorecardCliError::Contract)?;
-            writeln!(stdout, "{}", digest(values, &bytes)?).map_err(effect)?;
-        }
+        "scorecard" => create_scorecard_options(&options, values, writer)?,
+        "verify-scorecard" => verify_scorecard_options(&options, values, stdout)?,
         other => {
             return Err(ScorecardCliError::Arguments(
                 RainPerformanceCliError::UnsupportedCommand(other.to_owned()),
@@ -110,6 +145,81 @@ pub fn run_forecast_performance_scorecard_cli(
         }
     }
     Ok(0)
+}
+
+/// Validate the closed creation command before constructing process-specific owners.
+pub fn validate_scorecard_creation_command(argv: &[String]) -> Result<(), ScorecardCliError> {
+    parse_scorecard_options(argv, "scorecard").map(|_| ())
+}
+
+/// Run the original creation verb without a stdout or verifier-only owner.
+pub fn run_forecast_scorecard_creation_cli(
+    argv: &[String],
+    values: &mut impl ScorecardCommandValues,
+    writer: &mut impl RainPerformanceResultWriter,
+) -> Result<u8, ScorecardCliError> {
+    let options = parse_scorecard_options(argv, "scorecard")?;
+    create_scorecard_options(&options, values, writer)?;
+    Ok(0)
+}
+
+/// Assemble, admit, encode and write in the original effect order.
+fn create_scorecard_options(
+    options: &ParsedOptions,
+    values: &mut impl ScorecardCommandValues,
+    writer: &mut impl RainPerformanceResultWriter,
+) -> Result<(), ScorecardCliError> {
+    let now = values.capture_scorecard_clock().map_err(effect)?;
+    let scorecard = assemble_scorecard(options, now, values)?;
+    let path = one_option(&options.values, "--output").map_err(ScorecardCliError::Arguments)?;
+    let target = writer.admit_result_path(path).map_err(effect)?;
+    let bytes = canonical(values, &scorecard)?;
+    writer.write_new_result(target, &bytes).map_err(effect)
+}
+
+/// Validate the closed verifier command before constructing process-specific owners.
+pub fn validate_scorecard_verification_command(argv: &[String]) -> Result<(), ScorecardCliError> {
+    parse_scorecard_options(argv, "verify-scorecard").map(|_| ())
+}
+
+/// Run only exact-byte verification without admitting a private result writer.
+pub fn run_forecast_scorecard_verification_cli(
+    argv: &[String],
+    values: &mut impl ScorecardVerificationValues,
+    stdout: &mut impl Write,
+) -> Result<u8, ScorecardCliError> {
+    let options = parse_scorecard_options(argv, "verify-scorecard")?;
+    verify_scorecard_options(&options, values, stdout)?;
+    Ok(0)
+}
+
+/// Admit only the selected original verb through shared option parsing.
+fn parse_scorecard_options(
+    argv: &[String],
+    command: &str,
+) -> Result<ParsedOptions, ScorecardCliError> {
+    let options = parse_options(argv).map_err(ScorecardCliError::Arguments)?;
+    // reject unsupported verbs before any command-specific effect
+    if options.command != command {
+        return Err(ScorecardCliError::Arguments(
+            RainPerformanceCliError::UnsupportedCommand(options.command),
+        ));
+    }
+    Ok(options)
+}
+
+/// Capture one clock and verify the exact bytes before emitting their unchanged digest.
+fn verify_scorecard_options(
+    options: &ParsedOptions,
+    values: &mut impl ScorecardVerificationValues,
+    stdout: &mut impl Write,
+) -> Result<(), ScorecardCliError> {
+    let now = values.capture_scorecard_clock().map_err(effect)?;
+    let path = one_option(&options.values, "--input").map_err(ScorecardCliError::Arguments)?;
+    let bytes = values.read_scorecard_file(path).map_err(effect)?;
+    parse_forecast_adjustment_scorecard(&bytes, Some(now), values)
+        .map_err(ScorecardCliError::Contract)?;
+    writeln!(stdout, "{}", digest(values, &bytes)?).map_err(effect)
 }
 
 struct FamilyReport {
@@ -441,7 +551,7 @@ fn canonical(
 
 /// Hash the supplied bytes without substituting reserialized inputs.
 fn digest(
-    values: &mut impl ScorecardCommandValues,
+    values: &mut impl MaintenanceCanonicalJson,
     bytes: &[u8],
 ) -> Result<String, ScorecardCliError> {
     values

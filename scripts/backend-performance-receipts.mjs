@@ -4343,6 +4343,123 @@ export async function validateSyntheticHistoricalCustodyChain(input) {
   }
 }
 
+// project fixed source identities from already validated retained custody bytes
+function performanceBaselineSourceIdentity(receipt, retained, requireCanonical) {
+  // structural fixture receipts have no deployed source proof
+  if (!requireCanonical && receipt.artifacts.deployedSourceProof === undefined) {
+    return null;
+  }
+  const capture = receipt.captures.find(
+    // select only the fixed Blueberry application host
+    (value) => value.profile === "blueberry-compose" && value.hostRole === "blueberry",
+  );
+  // require actual ARM64 application custody for the production lane
+  if (requireCanonical && (
+    capture?.source?.kind !== "raw-main-custody"
+      || capture?.observation?.identity?.architecture !== "aarch64"
+      || capture?.observation?.authority?.kind !== "physical-host"
+      || capture?.observation?.authority?.liveEligible !== true
+  )) {
+    throw codedError("receipt.authority", "canonical performance baseline lacks physical ARM64 source custody");
+  }
+  const documents = sourceDocumentsFromRetained(receipt, retained);
+  const publication = parseStrictSourceJson(documents.deployed.recertifiedPublicationBytes, "recertified publication");
+  const hostBundle = parseCanonicalReceiptBytes(documents.deployed.hostBundleBytes, "receipt.schema");
+  return {
+    deployedSourceProofSha256: receipt.artifacts.deployedSourceProof.sha256,
+    imageIdentitiesSha256: receiptSha256(capture.observation.docker.images),
+    inventorySha256: receipt.artifacts.inventory.sha256,
+    measurementSourceReceiptSha256: receipt.artifacts.measurementSourceReceipt.sha256,
+    release: capture.observation.release.currentRelease,
+    releaseEnvironmentSha256: hostBundle.releaseEnvironment.raw.sha256,
+    runtimeMapSha256: receipt.artifacts.runtimeMap.sha256,
+    schemaRelease: capture.observation.release.schemaRelease,
+    sourceRevision: publication.targetCommit,
+    targetHostReceiptSha256: capture.observationSha256,
+  };
+}
+
+// read the single baseline member through the existing pinned chain validator
+async function readPerformanceBaselineSource(rootDir, requireCanonical) {
+  const outputDirectory = resolve(rootDir, "live-status");
+  const artifactDirectory = resolve(outputDirectory, "artifacts");
+  const receiptDirectory = resolve(outputDirectory, "receipts");
+  const storage = await pinLiveStatusStorage(rootDir, outputDirectory, artifactDirectory, receiptDirectory);
+
+  try {
+    const rootNames = (await readdir(pinnedDirectoryPath(storage.root))).sort();
+    const artifactNames = (await readdir(pinnedDirectoryPath(storage.artifacts))).sort();
+    const receiptNames = (await readdir(pinnedDirectoryPath(storage.receipts))).sort();
+
+    // retain the production writer's exact root membership
+    if (requireCanonical && canonicalHostJson(rootNames) !== canonicalHostJson([
+      "deployed-source", "incoming", "live-status", "measurement-source-git-capture.json",
+      "measurement-source-receipt.json", "trust",
+    ])) {
+      throw codedError("chain.member", "fixed Main custody root membership differs");
+    }
+    // require the baseline before any pre-cutover or candidate lifecycle receipt
+    if (canonicalHostJson(receiptNames) !== canonicalHostJson(["000000-baseline.json"])) {
+      throw codedError("receipt.phase", "performance target requires exactly the initial baseline receipt");
+    }
+    const chain = await readSyntheticChain(receiptDirectory, artifactDirectory, { requireCanonical }, storage);
+    const receipt = chain.previousReceipt;
+    // bind the source to the immutable node predecessor phase
+    if (receipt?.phase !== "baseline" || receipt.generation !== "node-v1" || receipt.sequence !== 0) {
+      throw codedError("receipt.phase", "performance baseline source identity differs");
+    }
+    const retained = await loadReceiptArtifacts(artifactDirectory, receipt, storage.artifacts);
+    const sourceIdentity = performanceBaselineSourceIdentity(receipt, retained, requireCanonical);
+    await revalidateLiveStatusStorage(storage, artifactNames, receiptNames);
+    // reject root membership drift during the complete historical validation
+    if (canonicalHostJson((await readdir(pinnedDirectoryPath(storage.root))).sort()) !== canonicalHostJson(rootNames)) {
+      throw codedError("chain.member", "fixed baseline custody membership changed during read");
+    }
+    return freezeCanonical({
+      authority: requireCanonical ? "main-fixed-custody-baseline" : "synthetic-test-only",
+      canonicalEligible: requireCanonical,
+      receipt,
+      receiptSha256: receiptSha256(chain.previousBytes),
+      sourceIdentity,
+    });
+  } finally {
+    await closeLiveStatusStorage(storage);
+  }
+}
+
+// read a synthetic baseline source without granting physical custody
+export async function readSyntheticPerformanceBaselineSource(input) {
+  // keep the production root and all authority options outside the test seam
+  if (!hasExactKeys(input, new Set(["rootDir"])) || input.rootDir === PRODUCTION_CUSTODY_ROOT) {
+    throw codedError("receipt.authority", "synthetic baseline source input is invalid");
+  }
+  return readPerformanceBaselineSource(await validatePrivateRoot(input.rootDir), false);
+}
+
+// read only the fixed Main-owned canonical baseline chain before target derivation
+export async function readCanonicalPerformanceBaselineSource() {
+  // reject caller-selected paths, clocks and capture adapters
+  if (arguments.length !== 0) {
+    throw codedError("receipt.authority", "canonical baseline source accepts no caller-selected input");
+  }
+  await validateCustodyAncestors();
+  // enforce the same fixed production principal as the custody writer
+  if (typeof process.getuid !== "function" || BigInt(process.getuid()) !== PRODUCTION_MAIN_UID) {
+    throw codedError("path.owner", "production custody must be owned by Main uid 1000");
+  }
+  try {
+    return await readPerformanceBaselineSource(PRODUCTION_CUSTODY_ROOT, true);
+  } catch (cause) {
+    // preserve the writer's unavailable-root diagnostic without masking invalid history
+    if (["ENOENT", "EACCES"].includes(cause?.code) && cause?.path === PRODUCTION_CUSTODY_ROOT) {
+      const error = codedError("receipt.authority", "fixed Main custody root is unavailable", cause);
+      error.path = PRODUCTION_CUSTODY_ROOT;
+      throw error;
+    }
+    throw cause;
+  }
+}
+
 // validate the fixed production custody principal without granting filesystem authority
 export function validateSyntheticProductionCustodyIdentity(input) {
   // reject open metadata and every principal except fixed Main uid 1000

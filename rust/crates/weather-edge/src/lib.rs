@@ -265,9 +265,9 @@ pub use native_revision_spool::{
     ForecastSchedulerPorts, ForecastSchedulerSlotDecoder, ForecastSchedulerSlotsError,
     ForecastSchedulerSlotsPort, ForecastSchedulerState, ForecastSchedulerStateCodec,
     ForecastSchedulerStateStoreError, ForecastSchedulerTick, ForecastSchedulerTickError,
-    ForecastSchedulerTriggerPort, NativeForecastScheduler, NativeForecastSchedulerStateStore,
-    evaluate_forecast_scheduler_admission, read_committed_scheduler_payload,
-    validate_forecast_scheduler_horizon,
+    ForecastSchedulerTriggerPort, NativeForecastCaptureActivation, NativeForecastScheduler,
+    NativeForecastSchedulerStateStore, evaluate_forecast_scheduler_admission,
+    read_committed_scheduler_payload, validate_forecast_scheduler_horizon,
 };
 #[cfg(all(
     target_os = "linux",

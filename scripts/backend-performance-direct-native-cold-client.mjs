@@ -3,17 +3,22 @@ import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { createConnection, isIP } from "node:net";
 import { isAbsolute } from "node:path";
-import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { setTimeout as pause } from "node:timers/promises";
 
 import {
+  BACKEND_PERFORMANCE_DIRECT_APPLICATION_CACHE_COLD_PREPARATION,
+  BACKEND_PERFORMANCE_DIRECT_EXCLUSIVE_PRESTART_PROOF_VERSION,
   BACKEND_PERFORMANCE_DIRECT_FIXTURE_AUTHORITY_VERSION,
   BACKEND_PERFORMANCE_DIRECT_FIXTURE_LIFECYCLE_VERSION,
   BACKEND_PERFORMANCE_DIRECT_PHYSICAL_PROOF_VERSION,
   buildBackendPerformanceDirectNativeHttpPlan,
   runBackendPerformanceDirectNativeHttpClient,
+  validateBackendPerformanceDirectExclusivePrestartProof,
 } from "./backend-performance-direct-native-http-client.mjs";
+import {
+  BACKEND_PERFORMANCE_DIRECT_PROCESS_COLD_PREPARATION,
+} from "./backend-performance-direct-evaluator.mjs";
 import {
   canonicalReceiptBytes,
   receiptSha256,
@@ -30,9 +35,14 @@ const REMOTE_API_PORT = 3_001;
 const INITIAL_PACKET_TIMEOUT_MS = 60_000;
 const CLEANUP_PACKET_TIMEOUT_MS = 120_000;
 const MAXIMUM_PROOF_BYTES = 16 * 1024 * 1024;
+const MAXIMUM_PROTOCOL_FRAME_BYTES = Math.ceil(MAXIMUM_PROOF_BYTES / 3) * 4 + 16 * 1024;
 const MAXIMUM_KNOWN_HOSTS_BYTES = 64 * 1024;
 const SHA256_PATTERN = /^[a-f0-9]{64}$/u;
 const FIXTURE_ID_PATTERN = /^rust-rewrite-[a-f0-9]{16}$/u;
+const EXCLUSIVE_PRESTART_STRATA = new Set([
+  "application-cache-cold",
+  "process-pool-cold",
+]);
 
 // create one coded cold-client failure
 function fail(code, message) {
@@ -151,20 +161,36 @@ function parseColdProof(value, expectedSha256) {
 
 // validate one initial controller request
 async function validateStartPacket(packet) {
-  requireExactKeys(packet, [
-    "attemptId",
-    "coldProofBase64",
-    "coldProofSha256",
-    "fixtureId",
-    "knownHostsFile",
-    "sourceReceiptSha256",
-    "type",
-  ], "$start");
+  const exclusivePrestart = isRecord(packet)
+    && Object.hasOwn(packet, "preparationKind");
+  // preserve the established database start shape exactly
+  if (!exclusivePrestart) {
+    requireExactKeys(packet, [
+      "attemptId",
+      "coldProofBase64",
+      "coldProofSha256",
+      "fixtureId",
+      "knownHostsFile",
+      "sourceReceiptSha256",
+      "type",
+    ], "$start");
+  } else {
+    requireExactKeys(packet, [
+      "attemptId",
+      "fixtureId",
+      "knownHostsFile",
+      "preparationKind",
+      "sourceReceiptSha256",
+      "type",
+    ], "$start");
+  }
   requireInvariant(
     packet.type === "start"
       && FIXTURE_ID_PATTERN.test(packet.fixtureId ?? "")
       && SHA256_PATTERN.test(packet.sourceReceiptSha256 ?? "")
-      && SHA256_PATTERN.test(packet.coldProofSha256 ?? "")
+      && (exclusivePrestart
+        ? EXCLUSIVE_PRESTART_STRATA.has(packet.preparationKind)
+        : SHA256_PATTERN.test(packet.coldProofSha256 ?? ""))
       && typeof packet.attemptId === "string"
       && packet.attemptId.length > 0,
     "native-cold-client.start",
@@ -172,7 +198,9 @@ async function validateStartPacket(packet) {
   );
   const [knownHosts, coldProof] = await Promise.all([
     validateKnownHostsFile(packet.knownHostsFile),
-    Promise.resolve(parseColdProof(packet.coldProofBase64, packet.coldProofSha256)),
+    Promise.resolve(exclusivePrestart
+      ? null
+      : parseColdProof(packet.coldProofBase64, packet.coldProofSha256)),
   ]);
   const fixtureAuthority = Object.freeze({
     contractVersion: BACKEND_PERFORMANCE_DIRECT_FIXTURE_AUTHORITY_VERSION,
@@ -192,10 +220,12 @@ async function validateStartPacket(packet) {
   requireInvariant(
     plan.attempts.length === 1
       && plan.attempts[0].attemptId === packet.attemptId
-      && plan.attempts[0].stratum === "db-os-cold"
+      && plan.attempts[0].stratum === (exclusivePrestart
+        ? packet.preparationKind
+        : "db-os-cold")
       && plan.attempts[0].timeoutMs === 30_000,
     "native-cold-client.attempt",
-    "start packet must select one approved v4 db-os-cold HTTP attempt",
+    "start packet must select one approved v4 canonical 30-second cold HTTP attempt",
   );
   let remotePort;
   // bind the immutable operation category to one reviewed service profile
@@ -213,9 +243,10 @@ async function validateStartPacket(packet) {
   return {
     attempt: plan.attempts[0],
     coldProof,
-    coldProofSha256: packet.coldProofSha256,
+    coldProofSha256: exclusivePrestart ? null : packet.coldProofSha256,
     fixtureAuthority,
     knownHosts,
+    preparationKind: exclusivePrestart ? packet.preparationKind : null,
     remotePort,
     request,
   };
@@ -233,15 +264,27 @@ function privateBridgeAddress(value) {
     || (octets[0] === 192 && octets[1] === 168);
 }
 
-// validate one reviewed API lifecycle handoff
-function validatePreparedPacket(packet, start) {
-  requireExactKeys(packet, [
-    "api",
-    "attemptId",
-    "fixtureId",
-    "sourceReceiptSha256",
-    "type",
-  ], "$prepared");
+// validate one cleanup-capable reviewed API lifecycle identity
+function validatePreparedPacketIdentity(packet, start) {
+  // preserve the established database prepared shape exactly
+  if (start.preparationKind === null) {
+    requireExactKeys(packet, [
+      "api",
+      "attemptId",
+      "fixtureId",
+      "sourceReceiptSha256",
+      "type",
+    ], "$prepared");
+  } else {
+    requireExactKeys(packet, [
+      "api",
+      "attemptId",
+      "fixtureId",
+      "prestartProof",
+      "sourceReceiptSha256",
+      "type",
+    ], "$prepared");
+  }
   requireExactKeys(packet.api, [
     "bridgeIpv4",
     "cleanupIdentitySha256",
@@ -268,11 +311,33 @@ function validatePreparedPacket(packet, start) {
       && typeof api.readyAt === "string"
       && new Date(api.startedAt).toISOString() === api.startedAt
       && new Date(api.readyAt).toISOString() === api.readyAt
-      && Date.parse(api.readyAt) >= Date.parse(api.startedAt)
-      && Date.parse(api.startedAt) >= Date.parse(start.coldProof.completedAt),
+      && Date.parse(api.readyAt) >= Date.parse(api.startedAt),
     "native-cold-client.prepared",
     "prepared packet is not the exact reviewed fixture API handoff",
   );
+  return packet;
+}
+
+// validate the exact cold-source evidence before opening client traffic
+function validatePreparedPacketEvidence(packet, start) {
+  // retain the established database source chronology
+  if (start.preparationKind === null) {
+    requireInvariant(
+      Date.parse(packet.api.startedAt) >= Date.parse(start.coldProof.completedAt),
+      "native-cold-client.prepared",
+      "prepared packet precedes its exact database cold proof",
+    );
+    return packet;
+  }
+  validateBackendPerformanceDirectExclusivePrestartProof(packet.prestartProof, {
+    attemptId: start.attempt.attemptId,
+    cleanupIdentitySha256: packet.api.cleanupIdentitySha256,
+    fixtureId: start.fixtureAuthority.fixtureId,
+    processIdentitySha256: packet.api.processIdentitySha256,
+    sourceReceiptSha256: start.fixtureAuthority.sourceReceiptSha256,
+    startedAt: packet.api.startedAt,
+    stratum: start.preparationKind,
+  });
   return packet;
 }
 
@@ -493,6 +558,7 @@ export async function runBackendPerformanceDirectNativeColdClient(transport, ada
   const wallNow = adapters.wallNow ?? (() => new Date());
   let tunnel = null;
   let prepared = null;
+  let preparedEvidenceValidated = false;
   let prepareRequested = false;
   let cleanedPacketSha256 = null;
   let requestDeadlineAt = null;
@@ -560,11 +626,13 @@ export async function runBackendPerformanceDirectNativeColdClient(transport, ada
       // a failed write or handoff may still have triggered controller allocation
       prepareRequested = true;
       await transport.writeLine({ type: "prepare", attemptId: start.attempt.attemptId });
-      prepared = validatePreparedPacket(
+      prepared = validatePreparedPacketIdentity(
         await readPacket(transport, requestDeadlineAt, now),
         start,
       );
       try {
+        validatePreparedPacketEvidence(prepared, start);
+        preparedEvidenceValidated = true;
         const knownHostsFile = await revalidateKnownHostsFile(start.knownHosts);
         tunnel = openTunnel(knownHostsFile, prepared.api.bridgeIpv4, start.remotePort);
         await awaitTunnel(tunnel, requestDeadlineAt, now);
@@ -584,15 +652,27 @@ export async function runBackendPerformanceDirectNativeColdClient(transport, ada
       };
       return {
         baseUrl: LOCAL_ORIGIN,
-        classification: "fresh-disposable-db-os-cold-api",
+        classification: start.preparationKind === "application-cache-cold"
+          ? BACKEND_PERFORMANCE_DIRECT_APPLICATION_CACHE_COLD_PREPARATION
+          : start.preparationKind === "process-pool-cold"
+            ? BACKEND_PERFORMANCE_DIRECT_PROCESS_COLD_PREPARATION
+            : "fresh-disposable-db-os-cold-api",
         lifecycle,
         physicalProof: {
           attemptId: start.attempt.attemptId,
-          completedAt: start.coldProof.completedAt,
+          completedAt: start.preparationKind === null
+            ? start.coldProof.completedAt
+            : prepared.prestartProof.completedAt,
           contractVersion: BACKEND_PERFORMANCE_DIRECT_PHYSICAL_PROOF_VERSION,
-          sourceContractVersion: start.coldProof.contractVersion,
-          sourceProof: start.coldProof,
-          sourceProofSha256: receiptSha256(start.coldProof),
+          sourceContractVersion: start.preparationKind === null
+            ? start.coldProof.contractVersion
+            : BACKEND_PERFORMANCE_DIRECT_EXCLUSIVE_PRESTART_PROOF_VERSION,
+          sourceProof: start.preparationKind === null
+            ? start.coldProof
+            : prepared.prestartProof,
+          sourceProofSha256: receiptSha256(start.preparationKind === null
+            ? start.coldProof
+            : prepared.prestartProof),
         },
       };
     },
@@ -614,19 +694,29 @@ export async function runBackendPerformanceDirectNativeColdClient(transport, ada
       stopReason: `fixture cleanup failed: ${cleanupOutcome.message}`,
     })
     : result;
+  const controllerEvidence = prepared === null ? null : {
+    cleanedPacketSha256,
+    endpointIdSha256: prepared.api.endpointIdSha256,
+    knownHostsSha256: start.knownHosts.sha256,
+    networkIdSha256: prepared.api.networkIdSha256,
+    preparedPacketSha256: receiptSha256(prepared),
+    remotePort: start.remotePort,
+    ...(start.preparationKind === null || !preparedEvidenceValidated ? {} : {
+      prestartProofSha256: receiptSha256(prepared.prestartProof),
+    }),
+  };
   const terminal = {
     attemptId: start.attempt.attemptId,
     cleanup: cleanupOutcome,
     coldProofSha256: start.coldProofSha256,
     contractVersion: BACKEND_PERFORMANCE_DIRECT_NATIVE_COLD_CLIENT_VERSION,
-    controllerEvidence: prepared === null ? null : {
-      cleanedPacketSha256,
-      endpointIdSha256: prepared.api.endpointIdSha256,
-      knownHostsSha256: start.knownHosts.sha256,
-      networkIdSha256: prepared.api.networkIdSha256,
-      preparedPacketSha256: receiptSha256(prepared),
-      remotePort: start.remotePort,
-    },
+    controllerEvidence,
+    ...(start.preparationKind === null ? {} : {
+      preparationKind: start.preparationKind,
+      prestartProofSha256: prepared === null || !preparedEvidenceValidated
+        ? null
+        : receiptSha256(prepared.prestartProof),
+    }),
     result: terminalResult,
     type: "terminal",
   };
@@ -634,77 +724,237 @@ export async function runBackendPerformanceDirectNativeColdClient(transport, ada
   return terminal;
 }
 
-// create one queued json-lines transport
-function createJsonLineTransport(input, output) {
-  const reader = createInterface({ input, crlfDelay: Infinity });
-  const queue = [];
-  const waiters = [];
+// create one bounded serial json-lines transport
+export function createJsonLineTransport(input, output) {
+  let frame = Buffer.alloc(4096);
+  let frameBytes = 0;
+  let queued = null;
+  let reader = null;
+  let writer = null;
+  let failure = null;
+  let outputFailure = null;
   let ended = false;
-  reader.on("line", (line) => {
-    const waiter = waiters.shift();
-    // deliver directly to one bounded reader
-    if (waiter !== undefined) {
-      clearTimeout(waiter.timer);
-      waiter.resolve(line);
+  let closed = false;
+
+  // classify a stream failure without exposing arbitrary bytes
+  function protocolError(message) {
+    const error = new Error(message);
+    error.code = "native-cold-client.protocol";
+    return error;
+  }
+
+  // settle one pending reader and retain the terminal input failure
+  function failInput(error) {
+    // preserve the first failure
+    if (failure === null) {
+      failure = error;
+    }
+    queued = null;
+    frameBytes = 0;
+    input.pause();
+    // reject an entered reader immediately
+    if (reader !== null) {
+      const pending = reader;
+      reader = null;
+      clearTimeout(pending.timer);
+      pending.reject(failure);
+    }
+  }
+
+  // deliver one exact complete frame to the serial reader
+  function deliver(text) {
+    // resolve the one pending read before allowing a queued frame
+    if (reader !== null) {
+      const pending = reader;
+      reader = null;
+      clearTimeout(pending.timer);
+      pending.resolve(text);
+    } else if (queued === null) {
+      queued = text;
+    } else {
+      failInput(protocolError("unexpected queued controller frame"));
+    }
+  }
+
+  // append one fragment without quadratic concatenation or an unbounded line
+  function appendFragment(chunk, start, end) {
+    const required = frameBytes + end - start;
+    // refuse an oversized frame before allocating its bytes
+    if (required > MAXIMUM_PROTOCOL_FRAME_BYTES) {
+      failInput(protocolError("controller frame exceeds its byte bound"));
+      return false;
+    }
+    // keep at most one bounded frame buffer
+    if (required > frame.length) {
+      const capacity = Math.min(MAXIMUM_PROTOCOL_FRAME_BYTES, Math.max(required, frame.length * 2));
+      const expanded = Buffer.allocUnsafe(capacity);
+      frame.copy(expanded, 0, 0, frameBytes);
+      frame = expanded;
+    }
+    chunk.copy(frame, frameBytes, start, end);
+    frameBytes = required;
+    return true;
+  }
+
+  // consume only newline-terminated binary frames
+  function onData(chunk) {
+    // stop processing immediately after a protocol failure
+    if (failure !== null || closed) {
       return;
     }
-    queue.push(line);
-  });
-  reader.on("close", () => {
-    ended = true;
-    // reject every pending bounded reader
-    for (const waiter of waiters.splice(0)) {
-      clearTimeout(waiter.timer);
-      waiter.reject(new Error("controller input closed"));
+    // the controller uses an exact UTF-8 byte stream
+    if (!Buffer.isBuffer(chunk)) {
+      failInput(protocolError("controller stream is not binary"));
+      return;
     }
-  });
+    let offset = 0;
+    // split complete lines while retaining one bounded partial frame
+    while (offset < chunk.length && failure === null) {
+      const newline = chunk.indexOf(0x0a, offset);
+      const end = newline === -1 ? chunk.length : newline;
+      // stop before delivering an over-limit packet
+      if (!appendFragment(chunk, offset, end)) {
+        return;
+      }
+      // retain the fragment until its LF arrives
+      if (newline === -1) {
+        return;
+      }
+      let text;
+      try {
+        text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(frame.subarray(0, frameBytes));
+      } catch {
+        failInput(protocolError("controller frame is not UTF-8"));
+        return;
+      }
+      frame = Buffer.alloc(4096);
+      frameBytes = 0;
+      deliver(text);
+      offset = newline + 1;
+    }
+  }
+
+  // distinguish a complete stream end from a truncated last frame
+  function onEnd() {
+    ended = true;
+    // a complete JSON string is still incomplete without its delimiter
+    if (frameBytes !== 0) {
+      failInput(protocolError("incomplete controller frame at EOF"));
+    } else if (reader !== null) {
+      failInput(protocolError("controller input is closed"));
+    }
+  }
+
+  // preserve an input stream error as a protocol failure
+  function onInputError() {
+    failInput(protocolError("controller input stream failed"));
+  }
+
+  // finish one pending output write without allowing a second settlement
+  function finishWrite(error) {
+    // preserve the result of the first write completion or error
+    if (writer !== null) {
+      const pending = writer;
+      writer = null;
+      // route a failed write to the caller
+      if (error !== null) {
+        pending.reject(error);
+      } else {
+        pending.resolve();
+      }
+    }
+  }
+
+  // handle an emitted stream error even after a failed write callback
+  function onOutputError() {
+    outputFailure ??= protocolError("controller output stream failed");
+    finishWrite(outputFailure);
+    failInput(outputFailure);
+  }
+
+  input.on("data", onData);
+  input.on("end", onEnd);
+  input.on("error", onInputError);
+  input.on("close", onEnd);
+  output.on("error", onOutputError);
+  // keep the write error handler until the underlying stream closes
+  output.once("close", () => output.off("error", onOutputError));
+
   return {
-    // close only this input interface
+    // close the input interface without ending the caller-owned output stream
     close() {
-      reader.close();
+      // close exactly once
+      if (closed) {
+        return;
+      }
+      closed = true;
+      failInput(protocolError("controller transport closed"));
+      finishWrite(protocolError("controller transport closed"));
+      input.off("data", onData);
+      input.off("end", onEnd);
+      input.off("error", onInputError);
+      input.off("close", onEnd);
     },
-    // read one bounded json line
+
+    // read one complete bounded JSON packet
     async readLine(timeoutMs) {
-      let line;
-      // consume one already queued line
-      if (queue.length > 0) {
-        line = queue.shift();
+      // refuse a concurrent or previously failed reader
+      if (failure !== null) {
+        throw failure;
+      }
+      requireInvariant(!closed && reader === null, "native-cold-client.protocol", "controller reader is unavailable");
+      requireInvariant(Number.isFinite(timeoutMs) && timeoutMs > 0, "native-cold-client.protocol", "controller packet timeout is invalid");
+      let text;
+      // consume one exact already framed packet
+      if (queued !== null) {
+        text = queued;
+        queued = null;
       } else {
         requireInvariant(!ended, "native-cold-client.protocol", "controller input is closed");
-        line = await new Promise((resolve, reject) => {
-          const waiter = { reject, resolve, timer: null };
-          waiter.timer = setTimeout(
-            // remove one expired packet waiter
-            () => {
-              const index = waiters.indexOf(waiter);
-              // remove only the same pending waiter
-              if (index >= 0) {
-                waiters.splice(index, 1);
-              }
-              reject(new Error("controller packet timeout"));
-            },
-            timeoutMs,
-          );
-          waiters.push(waiter);
+        text = await new Promise((resolve, reject) => {
+          reader = {
+            reject,
+            resolve,
+            // terminate the read rather than accepting a late replacement packet
+            timer: setTimeout(() => failInput(protocolError("controller packet timeout")), timeoutMs),
+          };
         });
+      }
+      // a stream may have failed after delivery but before the read resumed
+      if (failure !== null) {
+        throw failure;
       }
       try {
-        return JSON.parse(line);
+        return JSON.parse(text);
       } catch {
-        fail("native-cold-client.protocol", "controller line is not JSON");
+        const error = protocolError("controller line is not JSON");
+        failInput(error);
+        throw error;
       }
     },
-    // write one complete json packet
+
+    // write one complete JSON frame and observe callback and stream failures
     async writeLine(packet) {
+      // refuse output after a prior write failure
+      if (outputFailure !== null) {
+        throw outputFailure;
+      }
+      requireInvariant(!closed && writer === null, "native-cold-client.protocol", "controller writer is unavailable");
       await new Promise((resolve, reject) => {
-        output.write(`${JSON.stringify(packet)}\n`, (error) => {
-          // reject one output write failure
-          if (error !== null && error !== undefined) {
-            reject(error);
-            return;
-          }
-          resolve();
-        });
+        writer = { reject, resolve };
+        try {
+          // retain one callback until the output acknowledges the full frame
+          output.write(`${JSON.stringify(packet)}\n`, (error) => {
+            // classify a callback failure even if the stream event arrives later
+            if (error !== null && error !== undefined) {
+              onOutputError();
+            } else {
+              finishWrite(null);
+            }
+          });
+        } catch {
+          onOutputError();
+        }
       });
     },
   };
@@ -720,13 +970,18 @@ async function runCli() {
       process.exitCode = 1;
     }
   } catch (error) {
-    await transport.writeLine({
-      code: error?.code ?? "native-cold-client.error",
-      message: error instanceof Error ? error.message : String(error),
-      status: "error",
-      type: "terminal",
-    });
     process.exitCode = 1;
+    try {
+      await transport.writeLine({
+        code: error?.code ?? "native-cold-client.error",
+        message: error instanceof Error ? error.message : String(error),
+        status: "error",
+        type: "terminal",
+      });
+    } catch {
+      // no terminal packet can be credited when the controller output is broken
+      process.stderr.write("native-cold-client.protocol: terminal transport failed\n");
+    }
   } finally {
     transport.close();
   }

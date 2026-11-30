@@ -193,7 +193,10 @@ pub enum PrivateRevisionPublishReceipt {
 pub enum PrivateArchiveReceipt {
     RainControlStateStaged(RainMaintenanceControlStateStageReceipt),
     RainControlStateGapRecorded(RainMaintenanceControlStateGapReceipt),
-    RainFixedGaugeTargetGapRecorded(RainFixedGaugeTargetGapReceipt),
+    RainFixedGaugeTargetGapRecorded {
+        receipt: RainFixedGaugeTargetGapReceipt,
+        fresh: bool,
+    },
     RainFixedGaugeTargetGapStatus(RainFixedGaugeTargetGapStatus),
     ShadowRevisionStaged(AdjustmentMaintenanceStageReceipt),
     ShadowRevisionPublished(AdjustmentMaintenancePublishReceipt),
@@ -238,11 +241,11 @@ pub trait PrivateArchiveRainControlStore {
 
 /// separately bindable permanent fixed-gauge storage operations.
 pub trait PrivateArchiveFixedGaugeStore {
-    /// record one admitted permanent fixed-gauge target gap.
+    /// record a permanent gap and report whether it was newly written.
     fn record_rain_fixed_gauge_target_gap(
         &mut self,
         input: RainFixedGaugeTargetGapInput,
-    ) -> Result<RainFixedGaugeTargetGapReceipt, PrivateArchiveStorageError>;
+    ) -> Result<(RainFixedGaugeTargetGapReceipt, bool), PrivateArchiveStorageError>;
 
     /// read one admitted fixed-gauge target gap status.
     fn read_rain_fixed_gauge_target_gap(
@@ -522,7 +525,13 @@ fn dispatch_private_archive_operation<Storage: PrivateArchiveStorage>(
         ) => storage
             .fixed_gauge_gap_store()
             .record_rain_fixed_gauge_target_gap(input)
-            .map(PrivateArchiveReceipt::RainFixedGaugeTargetGapRecorded),
+            // distinguish the first receipt from an exact durable replay
+            .map(
+                |(receipt, fresh)| PrivateArchiveReceipt::RainFixedGaugeTargetGapRecorded {
+                    receipt,
+                    fresh,
+                },
+            ),
         (
             PrivateArchiveOperation::ReadRainFixedGaugeTargetGap,
             PrivateArchiveInput::ReadRainFixedGaugeTargetGap(input),

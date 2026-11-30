@@ -27,7 +27,7 @@ pub trait RainPerformanceCliEnvironment:
     type Error: Display;
 
     /// Capture the command clock once as one canonical UTC instant.
-    fn capture_generated_at(&mut self) -> String;
+    fn capture_generated_at(&mut self) -> Result<String, Self::Error>;
 
     /// Resolve the bounded repository HEAD when no immutable revision was supplied.
     fn repository_head(&mut self) -> Result<String, Self::Error>;
@@ -50,6 +50,7 @@ pub enum RainPerformanceCliError {
     OptionsInvalid,
     UnsupportedCommand(String),
     MatchedPackagesRequired,
+    Clock(String),
     PackageLoad(String),
     Composition(RainPerformancePackageCompositionError),
     Materialization(RainPerformancePackageMaterializationError),
@@ -79,7 +80,7 @@ impl Display for RainPerformanceCliError {
             ),
             Self::MatchedPackagesRequired => formatter
                 .write_str("rain evaluation requires matched forecast and adjustment packages"),
-            Self::PackageLoad(message) | Self::SourceRevision(message) => {
+            Self::Clock(message) | Self::PackageLoad(message) | Self::SourceRevision(message) => {
                 formatter.write_str(message)
             }
             Self::Composition(error) => formatter.write_str(composition_error_message(*error)),
@@ -198,13 +199,7 @@ where
     Writer: RainPerformanceResultWriter,
     LoadError: Display,
 {
-    let parsed = parse_options(argv)?;
-    // dispatch only the migrated file-only command
-    if parsed.command != RAIN_EVALUATE_COMMAND {
-        return Err(RainPerformanceCliError::UnsupportedCommand(
-            parsed.command.to_owned(),
-        ));
-    }
+    let parsed = parse_rain_command(argv)?;
     run_rain_evaluate_command(
         &parsed.values,
         environment,
@@ -247,7 +242,9 @@ where
     Writer: RainPerformanceResultWriter,
     LoadError: Display,
 {
-    let generated_at = environment.capture_generated_at();
+    let generated_at = environment
+        .capture_generated_at()
+        .map_err(|error| RainPerformanceCliError::Clock(error.to_string()))?;
     let forecast_packages = option_values(values, "--forecast-package");
     let adjustment_packages = values
         .get("--adjustment-package")
@@ -297,6 +294,21 @@ where
         .write_new_result(target, &bytes)
         .map_err(|error| RainPerformanceCliError::ResultWrite(error.to_string()))?;
     Ok(())
+}
+
+/// Validate the closed command arguments before constructing any process-specific owners.
+pub fn validate_rain_performance_command(argv: &[String]) -> Result<(), RainPerformanceCliError> {
+    parse_rain_command(argv).map(|_| ())
+}
+
+/// Admit only the migrated file-only command through the shared parser.
+fn parse_rain_command(argv: &[String]) -> Result<ParsedOptions, RainPerformanceCliError> {
+    let parsed = parse_options(argv)?;
+    // reject unsupported commands before package or clock effects
+    if parsed.command != RAIN_EVALUATE_COMMAND {
+        return Err(RainPerformanceCliError::UnsupportedCommand(parsed.command));
+    }
+    Ok(parsed)
 }
 
 /// Parsed command and repeated named values retained in argument order.

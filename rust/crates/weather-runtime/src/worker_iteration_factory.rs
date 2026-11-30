@@ -5,6 +5,7 @@ use weather_worker::{
     WorkerSidecarPhase,
 };
 
+use crate::worker_process::WorkerDiagnosticSink;
 use crate::{
     DatabaseWorkerProcessIteration, OpenMeteoRuntimeValues, WorkerIterationDatabasePort,
     WorkerIterationDatabaseRepository, WorkerIterationDrainPort,
@@ -19,6 +20,7 @@ pub struct AdmittedDatabaseWorkerIteration<Dispatcher, Phase> {
 /// Retain the process clock, canonical value owner, and drain across all worker iterations.
 pub struct DatabaseWorkerProcessIterationFactory<Values, Clock, Drain> {
     clock: Clock,
+    diagnostics: Option<WorkerDiagnosticSink>,
     drain: Drain,
     values: Values,
 }
@@ -28,9 +30,16 @@ impl<Values, Clock, Drain> DatabaseWorkerProcessIterationFactory<Values, Clock, 
     pub const fn new(values: Values, clock: Clock, drain: Drain) -> Self {
         Self {
             clock,
+            diagnostics: None,
             drain,
             values,
         }
+    }
+
+    /// Bind the native process's single iteration diagnostic writer.
+    pub(crate) fn with_diagnostics(mut self, diagnostics: WorkerDiagnosticSink) -> Self {
+        self.diagnostics = Some(diagnostics);
+        self
     }
 }
 
@@ -64,6 +73,7 @@ where
             self.clock,
             self.drain,
         )
-        .with_sidecar_phase(runtime.sidecar_phase))
+        .with_sidecar_phase(runtime.sidecar_phase)
+        .with_diagnostics(self.diagnostics))
     }
 }

@@ -1,5 +1,6 @@
 //! Execute typed API statements through the retained PostgreSQL pool.
 
+use weather_api::ServiceRepositoryError;
 use weather_contracts::{
     CurrentWeatherRecordRow, DailyPrecipitationRow, TideRecordRow, TrendPointRow, WeatherRecordRow,
 };
@@ -183,6 +184,11 @@ impl<Pool: WeatherApiReadPool> EcmwfTemperatureCanaryReadPort for PooledWeatherA
 }
 
 impl<Pool: WeatherApiReadPool> WeatherServicePostgresReadPort for PooledWeatherApiReads<Pool> {
+    /// Preserve the checked-out driver's diagnostic through the pooled adapter.
+    fn repository_error(error: &Pool::Error) -> ServiceRepositoryError {
+        <Pool::Session<'_> as WeatherServicePostgresReadPort>::repository_error(error)
+    }
+
     pooled_queries! {
         query_active_sites(ListActiveSitesQuery) -> Vec<ActiveSiteDbRow>;
         query_current(CurrentWeatherQueryPlan) -> Vec<CurrentWeatherRecordRow>;

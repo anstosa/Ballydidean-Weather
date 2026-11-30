@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 import { GIT_ADAPTER_VERSION } from "./predecessor-rust-transition-git.mjs";
 import {
@@ -28,6 +28,7 @@ import {
   sha256,
   treeSha256,
 } from "./predecessor-rust-transition.mjs";
+import { createGitTransitionRepository } from "./predecessor-rust-transition-test-helpers.mjs";
 
 const TRANSITION_FIXTURE = new URL("./predecessor-rust-transition.fixture.json", import.meta.url);
 const INSTALLER = new URL("./install-schema-preserving-release.sh", import.meta.url);
@@ -93,68 +94,6 @@ function run(command, args, cwd = undefined) {
   const result = spawnSync(command, args, { cwd, encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.trim();
-}
-
-// write one disposable repository member with all parent directories
-function writeRepositoryMember(repository, path) {
-  const destination = join(repository, path);
-  mkdirSync(dirname(destination), { recursive: true });
-  writeFileSync(destination, `${path}\n`);
-}
-
-// create the smallest real Git-object transition admitted by the fixed adapter
-function createGitTransitionRepository(root) {
-  const repository = join(root, "repository");
-  mkdirSync(repository, { mode: 0o700 });
-  run("git", ["init", "--quiet", "--object-format=sha1"], repository);
-  run("git", ["config", "user.name", "fixture"], repository);
-  run("git", ["config", "user.email", "fixture@example.invalid"], repository);
-  const retained = [
-    "Dockerfile",
-    "deploy/scripts/common.sh",
-    "deploy/scripts/update.sh",
-    "package-lock.json",
-    "packages/database/migrations/0020_adjustment_revision_frontier.sql",
-    "packages/database/migrations/0023_forecast_product_read_index.sql",
-    "packages/forecast-adjustment/src/maintenance-capture-epoch.ts",
-  ];
-  // populate the complete predecessor sentinel surface
-  for (const path of retained) {
-    writeRepositoryMember(repository, path);
-  }
-  run("git", ["add", "--all"], repository);
-  run("git", [
-    "-c", "commit.gpgsign=false",
-    "-c", "core.hooksPath=/dev/null",
-    "commit", "--quiet", "-m", "predecessor",
-  ], repository);
-  const predecessorCommit = run("git", ["rev-parse", "HEAD"], repository);
-  const additions = [
-    "config/backend-runtime-inventory.json",
-    "rust/Cargo.lock",
-    "rust/Cargo.toml",
-    "rust/rust-toolchain.toml",
-    "scripts/check-backend-runtime-inventory.mjs",
-    "scripts/generate-rust-contracts.mjs",
-    "packages/contracts/src/api.ts",
-    "rust/apps/weather-migrate/src/lib.rs",
-    "rust/crates/weather-adjustment/src/lib.rs",
-    "rust/crates/weather-contracts/src/lib.rs",
-    "rust/crates/weather-database/src/lib.rs",
-    "rust/crates/weather-domain/src/lib.rs",
-  ];
-  // populate every fixed target-only file and root
-  for (const path of additions) {
-    writeRepositoryMember(repository, path);
-  }
-  run("git", ["add", "--all"], repository);
-  run("git", [
-    "-c", "commit.gpgsign=false",
-    "-c", "core.hooksPath=/dev/null",
-    "commit", "--quiet", "-m", "target",
-  ], repository);
-  const targetCommit = run("git", ["rev-parse", "HEAD"], repository);
-  return { predecessorCommit, repository, targetCommit };
 }
 
 // produce only an offline ineligible artifact from exact evidence

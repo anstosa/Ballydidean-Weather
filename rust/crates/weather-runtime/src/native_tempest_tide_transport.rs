@@ -21,6 +21,7 @@ use weather_worker::{
 
 use crate::native_noaa_tide_transport::{NativeNoaaTideCodec, bind_native_noaa_request};
 use crate::native_open_meteo_transport::{decode_provider_json, json_get};
+use crate::native_open_meteo_values::load_named_timezone;
 use crate::native_outbound_http::{
     NativeOutboundHttp, NativeOutboundHttpError, NativeOutboundHttpRequest,
     NativeOutboundHttpResponse, NativeProviderCodec, OwnedNativeProviderExchange,
@@ -199,8 +200,8 @@ impl TempestBackfillProvider for NativeTempestTideTransport {
             WorkerTempestTransport::bind_request(self, &request).map_err(backfill_task_failure)?;
         let mut provider =
             RetryingTempestProvider::new(exchange, production_controls(), Some(deadline_at_ms));
-        let batch =
-            ScheduledProvider::fetch(&mut provider, request).map_err(backfill_task_failure)?;
+        let batch = ScheduledProvider::fetch(&mut provider, request)
+            .map_err(|failure| backfill_task_failure(failure.task))?;
         Ok(ProviderBatch {
             attempts: batch.attempts,
             provider_cursor: batch.provider_cursor.map(|cursor| cursor.valid_at_ms),
@@ -231,7 +232,8 @@ impl TideBackfillProvider for NativeTempestTideTransport {
             production_controls(),
             Some(request.deadline_at_ms),
         );
-        ScheduledProvider::fetch(&mut provider, request.range).map_err(backfill_task_failure)
+        ScheduledProvider::fetch(&mut provider, request.range)
+            .map_err(|failure| backfill_task_failure(failure.task))
     }
 }
 
@@ -375,10 +377,10 @@ fn decode_tempest_location(
     let bounded_number = |key: &str, lower: f64, upper: f64| matches!(field(location, key), Some(JsonValue::Number(number)) if (lower..=upper).contains(number));
     bounded_text(location, "name", 160)?;
     let timezone = bounded_text(location, "timezone", 64)?;
-    // use the retained native IANA calendar and ensure the original range bounds
+    // use host tzif data because the pinned jiff build has no timezone database
     if !bounded_number("latitude", -90.0, 90.0)
         || !bounded_number("longitude", -180.0, 180.0)
-        || jiff::tz::TimeZone::get(&timezone).is_err()
+        || load_named_timezone(&timezone).is_none()
     {
         return Err(invalid());
     }

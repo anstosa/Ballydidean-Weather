@@ -112,7 +112,7 @@ where
         time: archive_time,
         diagnostics,
     } = backfill;
-    start_worker_process(
+    let started = start_worker_process(
         options,
         WorkerProcessPorts {
             backfill: PublicStationStartupBackfill::new(
@@ -127,5 +127,10 @@ where
             pool_factory,
             scheduler,
         },
-    )
+    )?;
+    // preserve immediate optional work for this synchronous caller
+    if let weather_worker::WorkerProcessStartResult::Running(process) = &started {
+        process.start_startup_backfill();
+    }
+    Ok(started)
 }

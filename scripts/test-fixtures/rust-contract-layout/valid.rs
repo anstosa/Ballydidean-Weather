@@ -58,14 +58,15 @@ pub fn sensor_snapshots() -> [ApiPropertySensorSnapshot; 3] {
             airQuality: FieldPresence::Missing,
             channel: Nullable::Null,
             key: String::new(),
-            model: String::new(),
+            // retain the lone high surrogate from a truncated public model name
+            model: vec![0xd83d],
             readings: OrderedFiniteNumberRecord(Vec::new()),
         },
         ApiPropertySensorSnapshot {
             airQuality: FieldPresence::Value(Nullable::Null),
             channel: Nullable::Value(0),
             key: String::new(),
-            model: String::new(),
+            model: Vec::new(),
             readings: OrderedFiniteNumberRecord(Vec::new()),
         },
         ApiPropertySensorSnapshot {
@@ -75,7 +76,7 @@ pub fn sensor_snapshots() -> [ApiPropertySensorSnapshot; 3] {
             })),
             channel: Nullable::Value(7),
             key: String::new(),
-            model: String::new(),
+            model: Vec::new(),
             readings: OrderedFiniteNumberRecord(Vec::new()),
         },
     ]

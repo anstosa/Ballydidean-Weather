@@ -10,7 +10,8 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 SCRIPT = Path(__file__).with_name('native-benchmark-fixture-restore.py')
 SPEC = importlib.util.spec_from_file_location('native_fixture_restore', SCRIPT)
@@ -60,10 +61,66 @@ class FixtureRestoreRegression(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
+    # bind the exposed helper digest to the exact adjacent bytes executed
+    def test_retention_helper_digest_matches_adjacent_source(self):
+        helper = SCRIPT.with_name('native-benchmark-retention-extension.py')
+        self.assertEqual(
+            restore.RETENTION_HELPER_SHA256,
+            hashlib.sha256(helper.read_bytes()).hexdigest(),
+        )
+
+    # reject a consumed bundle whose admitted helper differs from executed bytes
+    def test_consumed_source_bundle_binds_executed_retention_helper(self):
+        helper_name = 'native-benchmark-retention-extension.py'
+        helper_raw = SCRIPT.with_name(helper_name).read_bytes()
+        sources = {
+            name: helper_raw if name == helper_name else name.encode('utf-8')
+            for name in restore.CONSUMED_RESTORE_SOURCE_FILES
+        }
+        with patch.object(
+                restore, 'read_consumed_restore_source', side_effect=sources.__getitem__):
+            bundle = restore.consumed_restore_source_bundle()
+        self.assertEqual(bundle[helper_name], restore.RETENTION_HELPER_SHA256)
+        sources[helper_name] = b'changed helper bytes'
+        with (
+            patch.object(
+                restore,
+                'read_consumed_restore_source',
+                side_effect=sources.__getitem__,
+            ),
+            self.assertRaisesRegex(restore.RestoreError, 'executed bytes'),
+        ):
+            restore.consumed_restore_source_bundle()
+
     # write one private json object
     def write_private(self, path, payload):
         path.write_text(json.dumps(payload, sort_keys=True) + '\n', encoding='utf-8')
         path.chmod(0o600)
+
+    # build one consumed-worker command namespace
+    def consumed_args(self, **overrides):
+        values = {
+            'fixture_root': str(self.fixture_root),
+            'target_volume': f'weather-native-benchmark-{self.fixture_id}-slot-01',
+            'image': 'postgres@sha256:' + '1' * 64,
+            'expected_image_id': 'sha256:' + '2' * 64,
+            'expectation': str(self.fixture_root / 'expectation.json'),
+            'expectation_sha256': '3' * 64,
+            'entrypoint': str(self.fixture_root / 'entrypoint.sh'),
+            'roles_init': str(self.fixture_root / 'roles-init.sh'),
+            'runtime_acl': str(self.fixture_root / 'runtime-acl.sql'),
+            'restore_timeout_seconds': 3600,
+            'ready_timeout_seconds': 120,
+            'max_admission_age_seconds': 300,
+            'resume_verification_failure_sha256': None,
+            'consumed_worker_guard_sha256': '4' * 64,
+            'prior_restore_handoff_sha256': '5' * 64,
+            'reset_consumed_worker': False,
+            'reset_admission_sha256': None,
+            'finalize_consumed_worker_restore': False,
+        }
+        values.update(overrides)
+        return argparse.Namespace(**values)
 
     # verify the exact approved marker contract
     def test_marker_binds_fixed_namespace_without_symlinks(self):
@@ -166,15 +223,135 @@ class FixtureRestoreRegression(unittest.TestCase):
             'admitted': True,
         }
         self.write_private(self.fixture_root / restore.ADMISSION_NAME, receipt)
-        with self.assertRaisesRegex(restore.RestoreError, 'stale'):
+        with (
+            patch.object(
+                restore.retention_extension,
+                'effective_retention_expiry',
+                return_value=expires_at,
+            ),
+            self.assertRaisesRegex(restore.RestoreError, 'stale'),
+        ):
             restore.validate_admission(
                 self.marker,
                 marker_sha256,
                 self.fixture_root,
                 300,
                 now=approved_at + timedelta(seconds=301),
-                command=lambda *_args, **_kwargs: self.fail('stale receipt reached host probes'),
+                command=lambda *_args, **_kwargs: self.fail(
+                    'stale receipt reached host probes'
+                ),
                 authority_owner=self.owner,
+            )
+        extended_now = expires_at + timedelta(seconds=1)
+        receipt['capturedAt'] = extended_now.strftime('%Y-%m-%dT%H:%M:%SZ')
+        self.write_private(self.fixture_root / restore.ADMISSION_NAME, receipt)
+        # accept current and captured timestamps inside the approved extension
+        with (
+            patch.object(
+                restore.retention_extension,
+                'effective_retention_expiry',
+                return_value=expires_at + timedelta(hours=48),
+            ),
+            self.assertRaisesRegex(restore.RestoreError, 'arithmetic differs'),
+        ):
+            restore.validate_admission(
+                self.marker,
+                marker_sha256,
+                self.fixture_root,
+                300,
+                now=extended_now,
+                command=lambda *_args, **_kwargs: self.fail(
+                    'invalid receipt arithmetic reached host probes'
+                ),
+                authority_owner=self.owner,
+            )
+        # preserve original expiry when no extension authority is returned
+        with (
+            patch.object(
+                restore.retention_extension,
+                'effective_retention_expiry',
+                return_value=expires_at,
+            ),
+            self.assertRaisesRegex(restore.RestoreError, 'not currently valid'),
+        ):
+            restore.validate_admission(
+                self.marker,
+                marker_sha256,
+                self.fixture_root,
+                300,
+                now=extended_now,
+                command=lambda *_args, **_kwargs: self.fail(
+                    'expired approval reached host probes'
+                ),
+                authority_owner=self.owner,
+            )
+
+    # apply the effective expiry only after every immutable authority hash matches
+    def test_unchanged_authority_uses_effective_retention_expiry(self):
+        marker_sha256 = 'a' * 64
+        approval_sha256 = 'b' * 64
+        admission_sha256 = 'c' * 64
+        expectation_sha256 = 'd' * 64
+        approved_at = datetime(2026, 11, 27, 15, 0, tzinfo=timezone.utc)
+        expires_at = approved_at + timedelta(days=1)
+        approval = {
+            'fixtureId': self.fixture_id,
+            'fixtureRoot': str(self.fixture_root),
+            'approvedAt': approved_at.strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'expiresAt': expires_at.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        }
+        authority_reads = [
+            ({}, marker_sha256),
+            ({}, approval_sha256),
+            ({}, admission_sha256),
+            ({}, expectation_sha256),
+        ]
+        with (
+            patch.object(restore, 'read_private_json', side_effect=authority_reads),
+            patch.object(restore, 'utc_now', return_value=expires_at + timedelta(seconds=1)),
+            patch.object(
+                restore.retention_extension,
+                'effective_retention_expiry',
+                return_value=expires_at + timedelta(hours=48),
+            ) as resolver,
+        ):
+            restore.require_unchanged_authority(
+                self.fixture_root,
+                self.fixture_root / 'expectation.json',
+                marker_sha256,
+                approval_sha256,
+                admission_sha256,
+                expectation_sha256,
+                approval,
+            )
+        resolver.assert_called_once_with(
+            self.fixture_id,
+            self.fixture_root,
+            marker_sha256,
+            approval_sha256,
+            approved_at,
+            expires_at,
+            authority_owner=(0, 0),
+        )
+        # preserve the original failure when extension authority is absent
+        with (
+            patch.object(restore, 'read_private_json', side_effect=authority_reads),
+            patch.object(restore, 'utc_now', return_value=expires_at),
+            patch.object(
+                restore.retention_extension,
+                'effective_retention_expiry',
+                return_value=expires_at,
+            ),
+            self.assertRaisesRegex(restore.RestoreError, 'changed or expired'),
+        ):
+            restore.require_unchanged_authority(
+                self.fixture_root,
+                self.fixture_root / 'expectation.json',
+                marker_sha256,
+                approval_sha256,
+                admission_sha256,
+                expectation_sha256,
+                approval,
             )
 
     # retain exact approved reserves for an already populated resume target
@@ -1034,6 +1211,481 @@ class FixtureRestoreRegression(unittest.TestCase):
         self.assertEqual(calls[-1], [restore.DOCKER, 'rm', container_id])
         # exclude every production data path
         self.assertTrue(all('/var/lib/weather/postgres' not in ' '.join(call) for call in calls))
+
+    # require one explicit consumed-worker lifecycle mode
+    def test_consumed_restore_mode_requires_exact_digest_pair_without_resume_bypass(self):
+        self.assertIsNone(restore.consumed_restore_mode(self.consumed_args(
+            consumed_worker_guard_sha256=None,
+            prior_restore_handoff_sha256=None,
+        )))
+        self.assertEqual(restore.consumed_restore_mode(self.consumed_args()), 'restore')
+        self.assertEqual(restore.consumed_restore_mode(self.consumed_args(
+            reset_consumed_worker=True,
+            reset_admission_sha256='6' * 64,
+        )), 'reset')
+        self.assertEqual(restore.consumed_restore_mode(self.consumed_args(
+            finalize_consumed_worker_restore=True,
+        )), 'finalize')
+        invalid = (
+            self.consumed_args(prior_restore_handoff_sha256=None),
+            self.consumed_args(consumed_worker_guard_sha256='short'),
+            self.consumed_args(reset_consumed_worker=True),
+            self.consumed_args(reset_admission_sha256='6' * 64),
+            self.consumed_args(resume_verification_failure_sha256='7' * 64),
+            self.consumed_args(
+                reset_consumed_worker=True,
+                reset_admission_sha256='6' * 64,
+                finalize_consumed_worker_restore=True,
+            ),
+        )
+        # reject every incomplete or mixed authority selection
+        for args in invalid:
+            with self.subTest(args=args), self.assertRaises(restore.RestoreError):
+                restore.consumed_restore_mode(args)
+
+    # preserve the guarded reset ordering through its deletion callback
+    def test_consumed_reset_persists_intent_then_revalidates_before_completion(self):
+        args = self.consumed_args(
+            reset_consumed_worker=True,
+            reset_admission_sha256='6' * 64,
+        )
+        events = []
+        volume_device = self.volume_root / args.target_volume
+        plan = SimpleNamespace(plan_sha256='7' * 64)
+        sources = {'restore': '8' * 64}
+        cleanup = {'bootId': 'boot', 'fixtureMount': 'mount', 'cgroupMount': 'cgroup'}
+        inventory = {'entryCount': 1}
+        prior = {'admissionReceiptSha256': '9' * 64}
+        context = {
+            'historyState': 'guarded',
+            'rootHandoffState': 'prior',
+            'priorHandoff': prior,
+            'guard': {'fixtureId': self.fixture_id},
+            'guardSha256': args.consumed_worker_guard_sha256,
+            'historyPaths': {'resetIntent': self.fixture_root / 'reset-intent.json'},
+        }
+        current_context = {**context, 'historyState': 'reset-intent-recorded'}
+        admission = {'capturedAt': '2026-11-27T16:00:00Z'}
+        approval = {'expiresAt': '2026-11-28T16:00:00Z'}
+        history = MagicMock()
+        history.archive_consumed_worker.side_effect = lambda _context: events.append('archive')
+        history.record_reset_intent.side_effect = (
+            lambda *_args: events.append('intent') or 'a' * 64
+        )
+        history.admit_consumed_worker.side_effect = (
+            lambda *_args: events.append('read-current') or current_context
+        )
+        history.read_private_json_raw.side_effect = lambda *_args: (
+            events.append('read-intent') or ({
+                'producerSourceSha256s': sources,
+                'inventoryProof': inventory,
+            }, b'intent', 'a' * 64)
+        )
+        history.record_reset_complete.side_effect = (
+            lambda *_args: events.append('complete') or 'b' * 64
+        )
+        reset_kernel = MagicMock()
+        reset_kernel.observe_consumed_runtime_cleanup.side_effect = (
+            lambda *_args: events.append('cleanup') or cleanup
+        )
+        reset_kernel.inspect_consumed_pgdata.side_effect = (
+            lambda *_args: events.append('plan') or plan
+        )
+        reset_kernel.describe_consumed_pgdata.side_effect = (
+            lambda *_args: events.append('describe') or inventory
+        )
+
+        # invoke the real deletion-boundary callback before reporting reset success
+        def reset_pgdata(selected_plan, _marker, revalidate):
+            events.append('kernel-before-callback')
+            callback_proof = revalidate(selected_plan)
+            events.append('kernel-after-callback')
+            self.assertEqual(callback_proof['planSha256'], plan.plan_sha256)
+            return {
+                'rootEmpty': True,
+                'rootPreserved': True,
+                'planSha256': plan.plan_sha256,
+                'prospectiveCleanupCreditBytes': 0,
+                'volumeDevice': str(volume_device),
+            }
+
+        reset_kernel.reset_consumed_pgdata.side_effect = reset_pgdata
+
+        # retain call order while returning the mocked admission
+        def admission_probe(*_args, **_kwargs):
+            events.append('admission')
+            return admission, Path('receipt'), args.reset_admission_sha256, approval
+
+        # retain call order while returning immutable restore inputs
+        def input_probe(_args):
+            events.append('inputs')
+            return {'expectation': {}}
+
+        # retain call order while returning the exact selected volume
+        def volume_probe(*_args, **_kwargs):
+            events.append('volume')
+            return volume_device
+
+        with (
+            patch.object(restore, 'consumed_worker_context', return_value=(
+                self.fixture_root, self.marker, 'c' * 64, sources,
+                history, reset_kernel, context,
+            )),
+            patch.object(restore, 'validate_admission', side_effect=admission_probe),
+            patch.object(restore, 'prepare_restore_inputs', side_effect=input_probe),
+            patch.object(restore, 'inspect_volume_set', side_effect=volume_probe),
+            patch.object(restore, 'validate_consumed_handoff_binding',
+                         side_effect=lambda *_args: events.append('source-binding')),
+            patch.object(restore, 'validate_consumed_credential_manifest',
+                         side_effect=lambda *_args: events.append('prior-credentials')),
+            patch.object(restore, 'validate_marker',
+                         side_effect=lambda *_args: (
+                             events.append('marker') or (self.marker, Path('marker'), 'c' * 64)
+                         )),
+            patch.object(restore, 'consumed_restore_source_bundle', return_value=sources),
+            patch.object(restore, 'print', side_effect=BrokenPipeError),
+        ):
+            self.assertEqual(restore.reset_consumed_worker(args), 0)
+
+        self.assertLess(events.index('source-binding'), events.index('cleanup'))
+        self.assertLess(events.index('cleanup'), events.index('plan'))
+        self.assertLess(events.index('plan'), events.index('archive'))
+        self.assertLess(events.index('archive'), events.index('intent'))
+        self.assertLess(events.index('intent'), events.index('kernel-before-callback'))
+        self.assertLess(events.index('kernel-after-callback'), events.index('complete'))
+        self.assertEqual(events.count('admission'), 2)
+        history.record_consumed_failure.assert_not_called()
+
+    # refuse to replay an entered reset before any new host probe
+    def test_consumed_reset_replay_retains_guard_without_mutation(self):
+        args = self.consumed_args(
+            reset_consumed_worker=True,
+            reset_admission_sha256='6' * 64,
+        )
+        history = MagicMock()
+        context = {'historyState': 'reset-intent-recorded', 'rootHandoffState': 'prior'}
+        with (
+            patch.object(restore, 'consumed_worker_context', return_value=(
+                self.fixture_root, self.marker, 'c' * 64, {}, history, MagicMock(), context,
+            )),
+            patch.object(restore, 'validate_admission') as admission_probe,
+            self.assertRaisesRegex(restore.RestoreError, 'already entered'),
+        ):
+            restore.reset_consumed_worker(args)
+        admission_probe.assert_not_called()
+        history.record_reset_complete.assert_not_called()
+
+    # retain guarded failure evidence when reset mutation cannot complete
+    def test_consumed_reset_failure_never_writes_completion_or_clears_guard(self):
+        args = self.consumed_args(
+            reset_consumed_worker=True,
+            reset_admission_sha256='6' * 64,
+        )
+        volume_device = self.volume_root / args.target_volume
+        plan = SimpleNamespace(plan_sha256='7' * 64)
+        sources = {'restore': '8' * 64}
+        context = {
+            'historyState': 'guarded',
+            'rootHandoffState': 'prior',
+            'priorHandoff': {'admissionReceiptSha256': '9' * 64},
+            'guard': {'fixtureId': self.fixture_id},
+            'guardSha256': args.consumed_worker_guard_sha256,
+        }
+        history = MagicMock()
+        history.record_reset_intent.return_value = 'a' * 64
+        reset_kernel = MagicMock()
+        reset_kernel.observe_consumed_runtime_cleanup.return_value = {
+            'bootId': 'boot', 'fixtureMount': 'mount', 'cgroupMount': 'cgroup',
+        }
+        reset_kernel.inspect_consumed_pgdata.return_value = plan
+        reset_kernel.describe_consumed_pgdata.return_value = {'entryCount': 1}
+        reset_kernel.reset_consumed_pgdata.side_effect = OSError('injected reset failure')
+        with (
+            patch.object(restore, 'consumed_worker_context', return_value=(
+                self.fixture_root, self.marker, 'c' * 64, sources,
+                history, reset_kernel, context,
+            )),
+            patch.object(restore, 'validate_admission', return_value=(
+                {}, Path('receipt'), args.reset_admission_sha256, {},
+            )),
+            patch.object(restore, 'prepare_restore_inputs', return_value={}),
+            patch.object(restore, 'inspect_volume_set', return_value=volume_device),
+            patch.object(restore, 'validate_consumed_handoff_binding'),
+            patch.object(restore, 'validate_consumed_credential_manifest'),
+            self.assertRaisesRegex(restore.RestoreError, 'guard retained'),
+        ):
+            restore.reset_consumed_worker(args)
+        history.record_consumed_failure.assert_called_once()
+        history.record_reset_complete.assert_not_called()
+        history.finalize_verified_restore.assert_not_called()
+
+    # reject reset state or stale admission before creating credentials
+    def test_consumed_restore_rejects_incomplete_reset_or_stale_admission_before_credentials(self):
+        args = self.consumed_args()
+        sources = {'restore': '8' * 64}
+        history = MagicMock()
+        reset_kernel = MagicMock()
+        incomplete = {'historyState': 'guarded', 'rootHandoffState': 'prior'}
+        with (
+            patch.object(restore, 'consumed_worker_context', return_value=(
+                self.fixture_root, self.marker, 'c' * 64, sources,
+                history, reset_kernel, incomplete,
+            )),
+            patch.object(restore, 'validate_admission') as admission_probe,
+            patch.object(restore, 'create_credentials') as create_credentials,
+            self.assertRaisesRegex(restore.RestoreError, 'lacks completed reset'),
+        ):
+            restore.restore_fixture(args, consumed=True)
+        admission_probe.assert_not_called()
+        create_credentials.assert_not_called()
+
+        prior = {'admissionReceiptSha256': '9' * 64}
+        complete = {
+            'historyState': 'reset-complete',
+            'rootHandoffState': 'prior',
+            'priorHandoff': prior,
+        }
+        volume_device = self.volume_root / args.target_volume
+        reset_complete = {
+            'completedAt': '2026-11-27T16:00:00Z',
+            'resetResult': {
+                'rootEmpty': True, 'rootPreserved': True,
+                'volumeDevice': str(volume_device),
+            },
+        }
+        history.require_reset_complete.return_value = (reset_complete, 'd' * 64)
+        with (
+            patch.object(restore, 'consumed_worker_context', return_value=(
+                self.fixture_root, self.marker, 'c' * 64, sources,
+                history, reset_kernel, complete,
+            )),
+            patch.object(restore, 'validate_admission', return_value=(
+                {'capturedAt': '2026-11-27T15:59:59Z'}, Path('receipt'), 'e' * 64,
+                {'expiresAt': '2026-11-28T16:00:00Z'},
+            )),
+            patch.object(restore, 'prepare_restore_inputs', return_value={
+                'expectation': {}, 'expectedMigrations': [], 'expectationSha256': '1' * 64,
+                'expectedLedgerSha256': '2' * 64, 'entrypoint': Path('entrypoint'),
+                'rolesInit': Path('roles'), 'runtimeAcl': Path('acl'), 'configHashes': {},
+            }),
+            patch.object(restore, 'inspect_volume_set', return_value=volume_device),
+            patch.object(restore, 'create_credentials') as create_credentials,
+            self.assertRaisesRegex(restore.RestoreError, 'fresh post-reset admission'),
+        ):
+            restore.restore_fixture(args, consumed=True)
+        create_credentials.assert_not_called()
+        history.record_restore_intent.assert_not_called()
+
+    # persist restore intent before allocation and retain guarded failure history
+    def test_consumed_restore_records_intent_before_mutation_and_failure(self):
+        args = self.consumed_args()
+        events = []
+        sources = {'restore': '8' * 64}
+        volume_device = self.volume_root / args.target_volume
+        volume_device.mkdir(parents=True)
+        prior = {'admissionReceiptSha256': '9' * 64}
+        context = {
+            'historyState': 'reset-complete',
+            'rootHandoffState': 'prior',
+            'priorHandoff': prior,
+        }
+        reset_complete = {
+            'completedAt': '2026-11-27T16:00:00Z',
+            'resetResult': {
+                'rootEmpty': True, 'rootPreserved': True,
+                'volumeDevice': str(volume_device),
+            },
+        }
+        admission = {
+            'capturedAt': '2026-11-27T16:00:01Z',
+            'approvedCapSha256': 'a' * 64,
+        }
+        inputs = {
+            'expectation': {}, 'expectedMigrations': [], 'expectationSha256': '1' * 64,
+            'expectedLedgerSha256': '2' * 64, 'entrypoint': Path('entrypoint'),
+            'rolesInit': Path('roles'), 'runtimeAcl': Path('acl'), 'configHashes': {},
+        }
+        history = MagicMock()
+        history.require_reset_complete.return_value = (reset_complete, 'b' * 64)
+        history.record_restore_intent.side_effect = lambda *_args: events.append('intent')
+        history.record_consumed_failure.side_effect = lambda *_args: events.append('failure')
+        reset_kernel = MagicMock()
+        reset_kernel.inspect_consumed_pgdata.return_value = object()
+        reset_kernel.describe_consumed_pgdata.return_value = {'entryCount': 0}
+
+        # fail at the first allocation after durable intent
+        def create_failure(*_args):
+            events.append('credentials')
+            raise OSError('injected credential failure')
+
+        with (
+            patch.object(restore, 'consumed_worker_context', return_value=(
+                self.fixture_root, self.marker, 'c' * 64, sources,
+                history, reset_kernel, context,
+            )),
+            patch.object(restore, 'validate_admission', return_value=(
+                admission, Path('receipt'), 'd' * 64,
+                {'expiresAt': '2026-11-28T16:00:00Z'},
+            )),
+            patch.object(restore, 'prepare_restore_inputs', return_value=inputs),
+            patch.object(restore, 'inspect_volume_set', return_value=volume_device),
+            patch.object(restore, 'validate_consumed_handoff_binding'),
+            patch.object(restore, 'validate_consumed_reset_boundary',
+                         return_value={'bootId': 'boot'}),
+            patch.object(restore, 'consumed_restore_source_bundle', return_value=sources),
+            patch.object(restore, 'create_credentials', side_effect=create_failure),
+            self.assertRaisesRegex(restore.RestoreError, 'credentials failed'),
+        ):
+            restore.restore_fixture(args, consumed=True)
+
+        self.assertEqual(events, ['intent', 'credentials', 'failure'])
+        history.record_verified_restore.assert_not_called()
+
+    # reserve atomic recovery metadata before any guarded completion can allocate it
+    def test_consumed_outer_cap_preserves_metadata_reserve_without_cleanup_credit(self):
+        reserve = restore.CONSUMED_METADATA_RESERVE_BYTES
+        backing = 16 * reserve
+        current_other = 3 * reserve
+        current_total = backing + current_other
+        probe = MagicMock(return_value=result(
+            stdout=f'{current_total}\t{self.fixture_root}\n'.encode(),
+        ))
+        self.assertEqual(restore.validate_live_outer_footprint(
+            self.fixture_root, backing, current_other + reserve,
+            current_total + reserve, probe, metadata_reserve_bytes=reserve,
+        ), current_total)
+        # deny both other-budget exhaustion and aggregate-cap exhaustion
+        for other_cap, aggregate_cap in (
+            (current_other + reserve - 1, current_total + reserve),
+            (current_other + reserve, current_total + reserve - 1),
+        ):
+            with self.subTest(other_cap=other_cap, aggregate_cap=aggregate_cap), self.assertRaisesRegex(
+                restore.RestoreError, 'exceeds approved cap',
+            ):
+                restore.validate_live_outer_footprint(
+                    self.fixture_root, backing, other_cap, aggregate_cap, probe,
+                    metadata_reserve_bytes=reserve,
+                )
+
+    # contain untrusted command output in consumed preflight and recovery errors
+    def test_consumed_cli_redacts_untrusted_failure_text(self):
+        args = self.consumed_args(finalize_consumed_worker_restore=True)
+        descriptor = os.open(self.fixture_root, os.O_RDONLY | os.O_DIRECTORY)
+        untrusted = 'unexpected host output: private value'
+        with (
+            patch.object(restore.os, 'geteuid', return_value=0),
+            patch.object(restore, 'parse_args', return_value=args),
+            patch.object(restore, 'validate_marker'),
+            patch.object(restore, 'lock_consumed_fixture', return_value=descriptor),
+            patch.object(restore, 'finalize_consumed_worker_restore',
+                         side_effect=restore.RestoreError(untrusted)),
+            self.assertRaises(restore.ConsumedRestoreFailure) as caught,
+        ):
+            restore.main([])
+        self.assertNotIn(untrusted, str(caught.exception))
+        self.assertIn(hashlib.sha256(untrusted.encode()).hexdigest(), str(caught.exception))
+
+    # retain the exact fixture-root lock through normal and resume dispatch
+    def test_main_fixture_lock_excludes_competing_lifecycle_and_releases(self):
+        identity = self.fixture_root.stat()
+        cases = ((None, 'restore_fixture'), ('6' * 64, 'resume_verification'))
+        # prove both legacy entry paths share the same outer lock
+        for resume_sha256, dispatcher_name in cases:
+            with self.subTest(dispatcher=dispatcher_name):
+                args = self.consumed_args(
+                    consumed_worker_guard_sha256=None,
+                    prior_restore_handoff_sha256=None,
+                    resume_verification_failure_sha256=resume_sha256,
+                )
+                observations = []
+
+                # reject a competing lifecycle while the dispatcher is active
+                def dispatch(_args, observations=observations, **_kwargs):
+                    with self.assertRaises(BlockingIOError):
+                        restore.lock_consumed_fixture(self.fixture_root)
+                    observations.append('dispatched-under-lock')
+                    return 0
+
+                with (
+                    patch.object(restore.os, 'geteuid', return_value=0),
+                    patch.object(restore, 'parse_args', return_value=args),
+                    patch.object(restore, 'require_path', return_value=identity),
+                    patch.object(restore, dispatcher_name, side_effect=dispatch),
+                ):
+                    self.assertEqual(restore.main([]), 0)
+                    descriptor = restore.lock_consumed_fixture(self.fixture_root)
+                    os.close(descriptor)
+
+                self.assertEqual(observations, ['dispatched-under-lock'])
+
+    # clear the guard only after current detached restore validation
+    def test_consumed_finalize_validates_current_restore_without_replaying_it(self):
+        args = self.consumed_args(finalize_consumed_worker_restore=True)
+        events = []
+        sources = {'restore': '8' * 64}
+        volume_device = self.volume_root / args.target_volume
+        volume_device.mkdir(parents=True)
+        (volume_device / 'PG_VERSION').write_text('17\n', encoding='ascii')
+        restored = {
+            'admissionReceiptSha256': 'd' * 64,
+            'credentialDirectory': str(self.fixture_root / '.restore-secrets-0123456789abcdef'),
+            'credentialManifestSha256': 'e' * 64,
+        }
+        context = {
+            'restoredHandoffSha256': None,
+            'verifiedStorageSha256': 'f' * 64,
+            'priorHandoff': {
+                'credentialDirectory': str(self.fixture_root / '.restore-secrets-fedcba9876543210'),
+                'credentialManifestSha256': '0' * 64,
+            },
+            'historyPaths': {'restoredHandoff': self.fixture_root / 'restored-handoff.json'},
+        }
+        history = MagicMock()
+        history.read_verified_handoff.side_effect = lambda *_args: (
+            events.append('archived-handoff') or (restored, b'restored', 'f' * 64)
+        )
+        history.finalize_verified_restore.side_effect = (
+            lambda *_args: events.append('finalize')
+        )
+        reset_kernel = MagicMock()
+        detached_proof = {'inventorySha256': '7' * 64}
+        reset_kernel.inspect_consumed_pgdata.side_effect = lambda *_args: events.append('inspect-detached') or 'plan'
+        reset_kernel.describe_consumed_pgdata.side_effect = lambda *_args: events.append('describe-detached') or detached_proof
+
+        # retain the current admission check in the ordering evidence
+        def admission_probe(*_args, **kwargs):
+            self.assertTrue(kwargs['restored_fixture'])
+            events.append('admission')
+            return {}, Path('receipt'), 'd' * 64, {}
+
+        with (
+            patch.object(restore, 'consumed_worker_context', return_value=(
+                self.fixture_root, self.marker, 'c' * 64, sources,
+                history, reset_kernel, context,
+            )),
+            patch.object(restore, 'validate_admission', side_effect=admission_probe),
+            patch.object(restore, 'prepare_restore_inputs',
+                         side_effect=lambda _args: events.append('inputs') or {}),
+            patch.object(restore, 'inspect_volume_set',
+                         side_effect=lambda *_args, **_kwargs: events.append('volume') or volume_device),
+            patch.object(restore, 'validate_consumed_handoff_binding',
+                         side_effect=lambda *_args: events.append('source-binding')),
+            patch.object(restore, 'consumed_restore_source_bundle', return_value=sources),
+            patch.object(restore, 'validate_consumed_credential_manifest',
+                         side_effect=lambda *_args: events.append('credentials')),
+            patch.object(restore, 'validate_consumed_reset_boundary',
+                         side_effect=lambda *_args: events.append('detach-boundary')),
+            patch.object(restore, 'create_credentials') as create_credentials,
+            patch.object(restore, 'print'),
+        ):
+            self.assertEqual(restore.finalize_consumed_worker_restore(args), 0)
+
+        self.assertEqual(events, [
+            'archived-handoff', 'admission', 'inputs', 'volume', 'source-binding',
+            'credentials', 'detach-boundary', 'inspect-detached', 'describe-detached', 'finalize',
+        ])
+        create_credentials.assert_not_called()
+        history.finalize_verified_restore.assert_called_once_with(context, detached_proof, sources)
 
 
 # run the focused regression suite

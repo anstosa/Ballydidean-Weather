@@ -708,6 +708,9 @@ mod native_open_meteo_values;
 mod native_outbound_http;
 #[cfg(test)]
 mod native_outbound_http_test;
+mod native_performance_process;
+mod native_performance_process_context;
+mod native_performance_timestamps;
 mod native_postgres_api_capture_ports;
 mod native_postgres_api_maintenance;
 mod native_postgres_api_read;
@@ -745,8 +748,36 @@ mod native_process_shutdown;
 mod native_public_backfill_time;
 mod native_public_station_startup_values;
 mod native_purpleair_transport;
+#[cfg(feature = "node-zlib-candidate")]
+mod native_rain_adjustment_package_values;
 mod native_rain_capture_values;
 mod native_rain_collection_transport;
+mod native_rain_performance_package_values;
+mod native_rain_report_environment;
+#[cfg(target_os = "linux")]
+mod native_retained_development;
+#[cfg(target_os = "linux")]
+mod native_retained_development_fit;
+#[cfg(all(test, target_os = "linux"))]
+mod native_retained_development_fit_test;
+#[cfg(all(test, target_os = "linux"))]
+mod native_retained_development_test;
+#[cfg(target_os = "linux")]
+mod native_retained_evidence_verify;
+#[cfg(target_os = "linux")]
+mod native_retained_holdout;
+#[cfg(target_os = "linux")]
+mod native_retained_holdout_ledger;
+#[cfg(all(test, target_os = "linux"))]
+mod native_retained_holdout_test;
+#[cfg(target_os = "linux")]
+mod native_retained_promotion;
+#[cfg(target_os = "linux")]
+mod native_retained_replica;
+#[cfg(target_os = "linux")]
+mod native_retained_snapshot_input;
+#[cfg(all(test, target_os = "linux"))]
+mod native_retained_snapshot_input_test;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -774,8 +805,15 @@ mod native_scheduled_values;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod native_scheduler_capture;
+mod native_scorecard_creation_values;
+mod native_scorecard_verification_values;
 mod native_shadow_producer_codec;
+#[cfg(target_os = "linux")]
+mod native_snapshot_evaluation;
+#[cfg(target_os = "linux")]
+mod native_snapshot_files;
 mod native_temperature_canary_provider;
+mod native_temperature_performance_values;
 mod native_tempest_tide_transport;
 #[cfg(all(
     target_os = "linux",
@@ -788,6 +826,7 @@ mod native_unsupported_terminal_proof;
 ))]
 mod native_unsupported_terminal_proof_install;
 mod native_widget_forecast_admission;
+mod native_wind_performance_values;
 mod native_wire_primitives;
 mod native_worker_backfill_owner;
 mod native_worker_configuration;
@@ -837,6 +876,8 @@ mod shadow_metadata_custody_preparation;
 mod shadow_metadata_custody_proof;
 mod shadow_metadata_custody_publish;
 mod shadow_metadata_custody_write_files;
+#[cfg(target_os = "linux")]
+mod snapshot_evaluation;
 mod supplemental_public_station_repository;
 mod temperature_canary_persistence;
 mod temperature_performance_cli;
@@ -1004,7 +1045,17 @@ pub use maintenance_anchor_status::*;
 pub use maintenance_canonical_json::MaintenanceCanonicalJson;
 pub use migration_bootstrap_pool::*;
 pub use migration_command::*;
+pub use native_performance_process::*;
+pub use native_performance_process_context::*;
+#[cfg(feature = "node-zlib-candidate")]
+pub use native_rain_adjustment_package_values::*;
+pub use native_rain_performance_package_values::*;
+pub use native_rain_report_environment::*;
+pub use native_scorecard_creation_values::*;
+pub use native_scorecard_verification_values::*;
 pub use native_shadow_producer_codec::*;
+pub use native_temperature_performance_values::*;
+pub use native_wind_performance_values::*;
 pub use open_meteo_archive_backfill_database::*;
 pub use open_meteo_archive_provider::*;
 pub use open_meteo_backfill_application::*;
@@ -1122,8 +1173,9 @@ use std::fmt::Display;
 use std::marker::PhantomData;
 
 use weather_contracts::{
-    CanonicalWeatherMetrics, DeviceMetadata, FieldPresence, JsonValue, NormalizedWeatherRecord,
-    Nullable, ScheduledCheckpointState, SourceKind, WeatherRecordMetadata,
+    CanonicalWeatherMetrics, DeviceMetadata, FieldPresence, IngestionError,
+    IngestionErrorClassification, JsonValue, NormalizedWeatherRecord, Nullable,
+    ScheduledCheckpointState, SourceKind, WeatherRecordMetadata,
 };
 use weather_database::{
     AdmittedAdapterVersion, AdmittedIngestionError, AdmittedScheduledRunTimes,
@@ -1136,7 +1188,8 @@ use weather_database::{
 };
 use weather_providers::{
     DEFAULT_PROVIDER_MAX_ATTEMPTS, DEFAULT_PROVIDER_TIMEOUT_MS, MAX_PROVIDER_BODY_BYTES,
-    ProviderControls, ProviderIo, ProviderRequestPolicy, ProviderRunError, run_provider_request,
+    ProviderControls, ProviderFailureClassification, ProviderIo, ProviderRequestPolicy,
+    ProviderRunError, run_provider_request,
 };
 use weather_worker::{
     AmbientWeatherPayload, AmbientWeatherProviderCursor, AmbientWeatherProviderMetadata,
@@ -1152,7 +1205,8 @@ use weather_worker::{
     NormalizedOpenMeteoRecord, NormalizedTempestRecord, OpenMeteoCursor, OpenMeteoEnvelope,
     OpenMeteoProvenance, OpenMeteoSourceKind, OpenMeteoWeatherSample, ProviderBatch,
     ProviderRequest, ScheduledCheckpoint, ScheduledCompletion, ScheduledProvider,
-    ScheduledProviderResult, ScheduledRunRepository, ScheduledRunStart, TaskFailure,
+    ScheduledProviderFailure, ScheduledProviderFailureEvidence, ScheduledProviderResult,
+    ScheduledRunFailure, ScheduledRunRepository, ScheduledRunStart, TaskFailure,
     TempestObservationEnvelope, TempestObservationRequest, TempestProviderCursor,
     TempestProviderMetadata, TempestQualityFlag, TempestQualityMetadata, TempestResponseMetadata,
     WorkerDueSource, WorkerHeartbeat, WorkerIterationRepository, normalize_ambient_weather_range,
@@ -1218,7 +1272,8 @@ where
             return Err(TaskFailure {
                 attempts: 0,
                 code: "invalid_payload".to_owned(),
-            });
+            }
+            .into());
         }
         let response = run_provider_request(
             ProviderRequestPolicy {
@@ -1227,7 +1282,7 @@ where
             },
             &mut self.io,
         )
-        .map_err(provider_task_failure)?;
+        .map_err(scheduled_provider_failure)?;
         let payload = response.body;
         let normalized = normalize_open_meteo_current(
             payload.product.envelope,
@@ -1259,6 +1314,34 @@ fn provider_task_failure(error: ProviderRunError) -> TaskFailure {
             attempts: u32::from(failure.attempts.max(1)),
             code: failure.error.code,
         },
+    }
+}
+
+/// Keep the terminal controller diagnosis for a committed scheduled run.
+fn scheduled_provider_failure(error: ProviderRunError) -> ScheduledProviderFailure {
+    // invalid controller configuration has no upstream response
+    let ProviderRunError::Provider(failure) = error else {
+        return provider_task_failure(error).into();
+    };
+    // preserve the provider's classification instead of inferring it from its code
+    let classification = match failure.error.classification {
+        ProviderFailureClassification::Retryable => IngestionErrorClassification::Retryable,
+        ProviderFailureClassification::RateLimited => IngestionErrorClassification::RateLimited,
+        ProviderFailureClassification::Permanent => IngestionErrorClassification::Permanent,
+        ProviderFailureClassification::InvalidPayload => {
+            IngestionErrorClassification::InvalidPayload
+        }
+    };
+    ScheduledProviderFailure {
+        task: TaskFailure {
+            attempts: u32::from(failure.attempts.max(1)),
+            code: failure.error.code,
+        },
+        evidence: Some(Box::new(ScheduledProviderFailureEvidence {
+            classification,
+            message: failure.error.message,
+            http_status: failure.status,
+        })),
     }
 }
 
@@ -1314,7 +1397,7 @@ where
             },
             &mut self.io,
         )
-        .map_err(provider_task_failure)?;
+        .map_err(scheduled_provider_failure)?;
         let payload = response.body;
         let normalized = normalize_tempest_observations(
             payload.envelope,
@@ -1404,7 +1487,7 @@ where
             },
             &mut self.io,
         )
-        .map_err(provider_task_failure)?;
+        .map_err(scheduled_provider_failure)?;
         let payload = response.body;
         let normalized = normalize_noaa_tide_range(
             &payload.payload,
@@ -1495,7 +1578,7 @@ where
             },
             &mut self.io,
         )
-        .map_err(provider_task_failure)?;
+        .map_err(scheduled_provider_failure)?;
         let payload = response.body;
         let normalized = normalize_ambient_weather_range(
             &payload.payload,
@@ -1636,7 +1719,7 @@ where
             },
             &mut self.io,
         )
-        .map_err(provider_task_failure)?;
+        .map_err(scheduled_provider_failure)?;
         // require the identity endpoint's typed product
         let gateway_mac = match identity.body.product {
             EcowittParsedProduct::GatewayIdentity { gateway_mac } => gateway_mac,
@@ -1644,7 +1727,8 @@ where
                 return Err(TaskFailure {
                     attempts: u32::from(identity.attempts),
                     code: "invalid_payload".to_owned(),
-                });
+                }
+                .into());
             }
         };
 
@@ -1658,7 +1742,7 @@ where
             },
             &mut self.io,
         )
-        .map_err(provider_task_failure)?;
+        .map_err(scheduled_provider_failure)?;
         // require the live endpoint's typed product
         let (payload, received_at_ms, upstream_response_checksum) = match live.body.product {
             EcowittParsedProduct::LiveData {
@@ -1674,7 +1758,8 @@ where
                 return Err(TaskFailure {
                     attempts: u32::from(live.attempts),
                     code: "invalid_payload".to_owned(),
-                });
+                }
+                .into());
             }
         };
         // retain prior rain counter state for interval normalization
@@ -1863,6 +1948,7 @@ pub trait EcowittRuntimeValues: OpenMeteoRuntimeValues {
 pub enum WorkerScheduledCompletionError<CommandError> {
     Transaction(ScheduledIngestionExecutionError<CommandError>),
     Task(TaskFailure),
+    Classified(ScheduledRunFailure),
 }
 
 impl<CommandError: Display> Display for WorkerScheduledCompletionError<CommandError> {
@@ -1872,6 +1958,7 @@ impl<CommandError: Display> Display for WorkerScheduledCompletionError<CommandEr
         match self {
             Self::Transaction(error) => Display::fmt(error, formatter),
             Self::Task(error) => formatter.write_str(&error.code),
+            Self::Classified(error) => formatter.write_str(&error.task.code),
         }
     }
 }
@@ -2187,7 +2274,7 @@ where
             Adapter::ResponseMetadata,
             Adapter::Cursor,
         >,
-    ) -> Result<(), TaskFailure> {
+    ) -> Result<(), ScheduledRunFailure> {
         let mut records = Vec::with_capacity(completion.records.len());
 
         // preserve provider order through the storage bind plan
@@ -2224,9 +2311,13 @@ where
         };
         self.database
             .complete_scheduled_ingestion(&input, session)
-            .map_err(|error| {
-                self.values
-                    .persistence_failure(RuntimePersistenceOperation::Complete, &error.to_string())
+            // keep exact classified failures separate from generic persistence codes
+            .map_err(|error| match error {
+                WorkerScheduledCompletionError::Classified(failure) => failure,
+                other => self
+                    .values
+                    .persistence_failure(RuntimePersistenceOperation::Complete, &other.to_string())
+                    .into(),
             })
     }
 
@@ -2236,11 +2327,38 @@ where
         session: &mut Self::Session,
         run_id: &str,
         failure: &TaskFailure,
+        provider_evidence: Option<&ScheduledProviderFailureEvidence>,
     ) -> Result<(), TaskFailure> {
+        // validate the original code through the established value boundary
+        let base = self.values.ingestion_error(failure)?;
+        let (error, response_metadata_json) = match provider_evidence {
+            Some(evidence) => {
+                // retain the predecessor's bounded message rather than the symbolic code
+                if evidence.message.trim().is_empty()
+                    || evidence.message.encode_utf16().count() > 512
+                {
+                    return Err(TaskFailure {
+                        attempts: failure.attempts,
+                        code: "invalid_ingestion_error".to_owned(),
+                    });
+                }
+                let error = AdmittedIngestionError::admitted(IngestionError {
+                    classification: evidence.classification,
+                    code: base.value().code.clone(),
+                    message: evidence.message.clone(),
+                    metadata: FieldPresence::Missing,
+                });
+                let status = evidence.http_status.map(|status| {
+                    SerializedJson::admitted(format!(r#"{{"http_status":{status}}}"#))
+                });
+                (error, status)
+            }
+            None => (base, None),
+        };
         let input = FailScheduledIngestion {
             attempts: u64::from(failure.attempts),
-            error: self.values.ingestion_error(failure)?,
-            response_metadata_json: None,
+            error,
+            response_metadata_json,
             run_id: run_id.to_owned(),
         };
         fail_scheduled_ingestion(&input, session).map_err(|error| {
@@ -3656,6 +3774,22 @@ pub use native_public_backfill_time::*;
 pub use native_purpleair_transport::*;
 pub use native_rain_capture_values::*;
 pub use native_rain_collection_transport::*;
+#[cfg(target_os = "linux")]
+pub use native_retained_development::*;
+#[cfg(target_os = "linux")]
+pub use native_retained_development_fit::*;
+#[cfg(target_os = "linux")]
+pub use native_retained_evidence_verify::{
+    NativeRetainedEvidenceSelection, build_native_retained_bundle,
+    promote_native_retained_evidence, stage_native_retained_bundle,
+    verify_native_retained_evidence,
+};
+#[cfg(target_os = "linux")]
+pub use native_retained_holdout::*;
+#[cfg(target_os = "linux")]
+pub use native_retained_promotion::evaluate_and_promote_native_retained_snapshot;
+#[cfg(target_os = "linux")]
+pub use native_retained_snapshot_input::*;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -3668,6 +3802,10 @@ pub use native_scheduled_values::*;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use native_scheduler_capture::*;
+#[cfg(target_os = "linux")]
+pub use native_snapshot_evaluation::{
+    evaluate_native_local_snapshot_command, native_snapshot_evaluation_process_main,
+};
 pub use native_temperature_canary_provider::*;
 pub use native_tempest_tide_transport::*;
 #[cfg(all(
@@ -4959,14 +5097,6 @@ pub use native_family_release_installed::*;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod native_family_release_installed_test;
-
-#[cfg(all(
-    test,
-    feature = "node-zlib-candidate",
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-mod native_forecast_training_export_differential_test;
 
 #[cfg(all(
     target_os = "linux",

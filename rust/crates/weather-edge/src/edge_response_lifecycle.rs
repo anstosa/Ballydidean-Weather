@@ -8,9 +8,22 @@ use crate::{
     WeatherEdgeDispatchRequest, dispatch_weather_edge_request, observe_forecast_response_terminal,
 };
 
-/// Snapshot the owning scheduler and its admitted association with this request.
-pub struct EdgeForecastCaptureAdmission {
-    pub channel_bound_capture_active: bool,
+/// Read the scheduler status when the response is ready for evidence preparation.
+pub trait EdgeForecastCaptureActivation {
+    /// Report whether the owning scheduler authorizes channel-bound capture.
+    fn channel_bound_active(&self) -> bool;
+}
+
+impl EdgeForecastCaptureActivation for bool {
+    /// Allow callers with an already fixed activation to use the same dispatch.
+    fn channel_bound_active(&self) -> bool {
+        *self
+    }
+}
+
+/// Retain the owning scheduler's activation and its admitted request association.
+pub struct EdgeForecastCaptureAdmission<Activation = bool> {
+    pub channel_bound_capture_active: Activation,
     pub scheduled_capture: Option<AdmittedForecastScheduleCapture>,
 }
 
@@ -38,7 +51,7 @@ impl<Prepared> EdgeForecastTerminalObserver<Prepared> {
 pub fn dispatch_edge_reply<Ports, Store>(
     request: WeatherEdgeDispatchRequest<'_>,
     ports: Ports,
-    capture: EdgeForecastCaptureAdmission,
+    capture: EdgeForecastCaptureAdmission<impl EdgeForecastCaptureActivation>,
     normalize_window: impl FnOnce(&str) -> Option<ForecastEvidenceWindow>,
     store: &mut Store,
 ) -> (
@@ -60,7 +73,7 @@ where
                 response,
                 None,
                 normalize_window(admitted_search),
-                capture.channel_bound_capture_active,
+                capture.channel_bound_capture_active.channel_bound_active(),
                 capture.scheduled_capture,
                 store,
             )

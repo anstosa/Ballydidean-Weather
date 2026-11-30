@@ -142,7 +142,7 @@ struct Dispatcher {
 
 impl<Repository> WorkerScheduledSourceDispatcher<Repository> for Dispatcher {
     /// retain any accidental provider dispatch for a non-dispatchable row.
-    fn run_source<C: FnMut() -> i64>(
+    fn run_source_before_success<C: FnMut() -> i64>(
         &mut self,
         _repository: &mut Repository,
         source: &WorkerDueSource,

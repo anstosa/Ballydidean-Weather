@@ -29,8 +29,13 @@ test("release publication selects one immutable runtime generation", () => {
 test("native publication proves selected images before publishing", () => {
   const extraction = workflow.indexOf("name: Extract independent native runtime material");
   const inspection = workflow.indexOf("name: Inspect native ARM64 image configuration and material");
+  const startup = workflow.indexOf("name: Boot the inspected native release images");
   const publication = workflow.indexOf("name: Publish validated selected ARM64 images");
-  assert.ok(extraction > 0 && inspection > extraction && publication > inspection);
+  assert.ok(extraction > 0 && inspection > extraction && startup > inspection && publication > startup);
+  assert.match(
+    workflow,
+    /name: Boot the inspected native release images\n\s+if: needs\.validate-release\.outputs\.generation == 'rust-v1'\n\s+timeout-minutes: 2\n\s+run: bash scripts\/verify-native-runtime-image-startup\.sh --publication/u,
+  );
   assert.match(workflow, /--target native-runtime-material-build/u);
   assert.match(workflow, /rust-runtime-image-material\.mjs --inspect/u);
   assert.match(workflow, /docker image inspect weather-server:inspect/u);

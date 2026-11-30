@@ -123,7 +123,7 @@ where
     <Database::Session as ScheduledRunFailureCommandPort>::Error: Display,
 {
     /// Execute Tempest through one source session and delegate every other family unchanged.
-    fn run_source<C: FnMut() -> i64>(
+    fn run_source_before_success<C: FnMut() -> i64>(
         &mut self,
         repository: &mut WorkerIterationDatabaseRepository<'a, Database, Values>,
         source: &WorkerDueSource,
@@ -131,7 +131,9 @@ where
     ) -> Result<SourceRunResult, TaskFailure> {
         // preserve fallback routing without consuming an execution clock
         let WorkerDueSource::Tempest(source) = source else {
-            return self.other.run_source(repository, source, clock);
+            return self
+                .other
+                .run_source_before_success(repository, source, clock);
         };
         let _execution_started_at_ms = clock();
         let configuration = self
@@ -190,13 +192,15 @@ impl<Transport: WorkerTempestTransport> ScheduledProvider
             return Err(TaskFailure {
                 attempts: 0,
                 code: "tempest_provider_deadline_missing".to_owned(),
-            });
+            }
+            .into());
         };
         let Some(transport) = self.transport.as_mut() else {
             return Err(TaskFailure {
                 attempts: 0,
                 code: "provider_unavailable".to_owned(),
-            });
+            }
+            .into());
         };
         let io = transport.bind_request(&request)?;
         RetryingTempestProvider::new(io, self.controls, Some(deadline_at_ms)).fetch(request)

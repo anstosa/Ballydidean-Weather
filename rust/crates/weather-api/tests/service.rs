@@ -790,7 +790,7 @@ impl WeatherServiceRepository for FixtureRepository {
 
         // expose only the final ordinary repository failure
         if self.fail_history {
-            return Err(ServiceRepositoryError);
+            return Err(ServiceRepositoryError::UNAVAILABLE);
         }
         Ok(Vec::new())
     }
@@ -856,7 +856,7 @@ impl WeatherServiceRepository for FixtureRepository {
 
         // preserve forecast availability when optional pressure context fails
         if self.fail_pressure {
-            return Err(ServiceRepositoryError);
+            return Err(ServiceRepositoryError::UNAVAILABLE);
         }
         // expose one optional context row only for the active-wind integration case
         if self.pressure_available {
@@ -878,7 +878,7 @@ impl WeatherServiceRepository for FixtureRepository {
 
         // contain the optional sidecar read independently from forecast serving
         if self.fail_temperature_sidecar {
-            return Err(ServiceRepositoryError);
+            return Err(ServiceRepositoryError::UNAVAILABLE);
         }
         Ok(Some(AdmittedTemperatureCanarySidecar {
             sidecar: temperature_sidecar(),
@@ -896,7 +896,7 @@ impl WeatherServiceRepository for FixtureRepository {
 
         // contain optional monitoring failure independently from row application
         if self.fail_temperature_status {
-            return Err(ServiceRepositoryError);
+            return Err(ServiceRepositoryError::UNAVAILABLE);
         }
         Ok(Some(temperature_status()))
     }
@@ -911,7 +911,7 @@ impl WeatherServiceRepository for FixtureRepository {
 
         // contain optional retained-output failure independently from forecast serving
         if self.fail_rain_adjustment {
-            return Err(ServiceRepositoryError);
+            return Err(ServiceRepositoryError::UNAVAILABLE);
         }
         // preserve an ordinary absent retained run distinctly from read failure
         if !self.rain_adjustment_available {
@@ -960,7 +960,7 @@ impl WeatherServiceRepository for FixtureRepository {
 
         // preserve the handler's unavailable fallback on repository failure
         if self.fail_health {
-            return Err(ServiceRepositoryError);
+            return Err(ServiceRepositoryError::UNAVAILABLE);
         }
         Ok(HealthSnapshot {
             database: DatabaseStatus::Ready,
@@ -993,7 +993,7 @@ impl WeatherServiceRepository for FixtureRepository {
 
         // preserve ordinary repository failure and missing-input categories
         if self.fail_observation {
-            return Err(ServiceRepositoryError);
+            return Err(ServiceRepositoryError::UNAVAILABLE);
         }
         if !self.observation_available {
             return Ok(None);
@@ -2695,6 +2695,7 @@ fn matches_compiled_node_service_dispatch() {
     );
     let stdout = String::from_utf8(output.stdout).expect("Node oracle UTF-8");
     assert!(stdout.contains("statuses=200|200|200|200|405|404|404|400|500"));
+    assert!(stdout.contains("path-encoding=200|400"));
 
     let boundary = FixtureBoundary;
     let mut repository = FixtureRepository::default();
@@ -2712,12 +2713,27 @@ fn matches_compiled_node_service_dispatch() {
         &mut clock,
         &boundary,
         "GET",
-        "/api/v1/sites/ballydidean/current",
+        "/api/v1/sites/%62allydidean/%63urrent",
         &[QueryParameter {
             name: "source",
             value: "11",
         }],
     );
+    // preserve the path error before requesting a clock or repository checkout
+    let invalid_path = request(
+        &mut repository,
+        &mut clock,
+        &boundary,
+        "GET",
+        "/api/v1/sit%C3",
+        &[],
+    );
+    assert_eq!(invalid_path.status, 400);
+    let Some(WeatherServiceBody::Error(invalid_path_body)) = invalid_path.body else {
+        panic!("path failure must contain the original JSON error body");
+    };
+    assert_eq!(invalid_path_body.error.code, "invalid_path");
+    assert_eq!(invalid_path_body.error.message, "Path is not valid UTF-8");
     let tides = request(
         &mut repository,
         &mut clock,

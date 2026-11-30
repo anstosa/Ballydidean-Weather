@@ -21,7 +21,10 @@ const ECOWITT_STATION_KEY: &str = "ballydidean-ecowitt";
 pub trait TemperaturePerformanceTargetValues:
     MaintenanceCanonicalJson + ForecastTrainingPackageRowTime
 {
-    /// compare two strings with the original `localeCompare` ordering
+    /// Admit a string within the supplied predecessor collation profile.
+    fn admits_js_locale(&self, value: &str) -> bool;
+
+    /// compare two admitted strings with the original `localeCompare` ordering
     fn compare_js_locale(&self, left: &str, right: &str) -> Ordering;
 }
 
@@ -40,6 +43,7 @@ pub enum TemperaturePerformanceTargetError {
     DuplicatedStation,
     InvalidRow,
     InvalidStationValue,
+    UnsupportedCollation,
     UnknownStation,
 }
 
@@ -53,6 +57,7 @@ impl Display for TemperaturePerformanceTargetError {
             Self::InvalidRow => "temperature target row is invalid",
             Self::InvalidStationValue => "spatial station values are invalid or duplicated",
             Self::UnknownStation => "physical station target identity is unknown",
+            Self::UnsupportedCollation => "temperature target locale collation is unsupported",
         })
     }
 }
@@ -232,6 +237,13 @@ fn scalar_network_actual(
     {
         return Ok(None);
     }
+    // refuse any unproved station key before the original summation ordering
+    if stations
+        .iter()
+        .any(|station| !values.admits_js_locale(&station.station_key))
+    {
+        return Err(TemperaturePerformanceTargetError::UnsupportedCollation);
+    }
     let mut normalized = stations.to_vec();
     normalized
         .sort_by(|left, right| values.compare_js_locale(&left.station_key, &right.station_key));
@@ -339,7 +351,17 @@ fn target_revision_evidence(
             matched.push((payload.clone(), canonical));
         }
     }
-    matched.sort_by(|left, right| values.compare_js_locale(&left.1, &right.1));
+    // a singleton needs no locale ordering, even outside the finite profile
+    if matched.len() > 1 {
+        // refuse unproved canonical text before comparing revision identities
+        if matched
+            .iter()
+            .any(|(_, canonical)| !values.admits_js_locale(canonical))
+        {
+            return Err(TemperaturePerformanceTargetError::UnsupportedCollation);
+        }
+        matched.sort_by(|left, right| values.compare_js_locale(&left.1, &right.1));
+    }
     Ok(matched.into_iter().map(|(payload, _)| payload).collect())
 }
 

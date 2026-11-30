@@ -145,7 +145,7 @@ where
     <Database::Session as ScheduledRunFailureCommandPort>::Error: Display,
 {
     /// Execute NOAA through the shared source session and delegate every other family unchanged.
-    fn run_source<C: FnMut() -> i64>(
+    fn run_source_before_success<C: FnMut() -> i64>(
         &mut self,
         repository: &mut WorkerIterationDatabaseRepository<'a, Database, Values>,
         source: &WorkerDueSource,
@@ -153,7 +153,9 @@ where
     ) -> Result<SourceRunResult, TaskFailure> {
         // preserve fallback routing without consuming an execution clock
         let WorkerDueSource::NoaaTide(source) = source else {
-            return self.other.run_source(repository, source, clock);
+            return self
+                .other
+                .run_source_before_success(repository, source, clock);
         };
         let _execution_started_at_ms = clock();
         let configuration = self
@@ -212,7 +214,8 @@ impl<Transport: WorkerNoaaTideTransport> ScheduledProvider
             return Err(TaskFailure {
                 attempts: 0,
                 code: "noaa_tide_provider_deadline_missing".to_owned(),
-            });
+            }
+            .into());
         };
         let io = self.transport.bind_request(&request)?;
         RetryingNoaaTideProvider::with_controls(io, self.controls, Some(deadline_at_ms))

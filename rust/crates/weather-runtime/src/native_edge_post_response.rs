@@ -457,12 +457,28 @@ async fn run_native_edge_post_response_lane<Store, Archive>(
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
+    use std::{
+        convert::Infallible, future::poll_fn, sync::mpsc as sync_mpsc, task::Poll, time::Duration,
+    };
+
+    use weather_edge::{
+        ForecastEvidenceOutcome, PublicServingApplicationBody, PublicServingApplicationHeaders,
+        PublicServingApplicationResponse, PublicServingHeaderProfile,
+        observe_forecast_response_terminal, prepare_forecast_response_capture,
+    };
 
     use super::*;
 
+    const FINISHED_AT: &str = "2026-10-07T00:06:00.000Z";
+    const TEST_DEADLINE: Duration = Duration::from_secs(5);
+
+    struct FixtureCommitGate {
+        entered: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<sync_mpsc::Receiver<()>>,
+    }
+
     #[derive(Clone, Default)]
-    struct FixtureStore;
+    struct FixtureStore(Option<Arc<FixtureCommitGate>>);
 
     impl ForecastResponseEvidenceStore for FixtureStore {
         type Prepared = ();
@@ -482,8 +498,24 @@ mod tests {
         fn commit(
             &mut self,
             _prepared: &Self::Prepared,
-            _first_edge_committed_at: &str,
+            first_edge_committed_at: &str,
         ) -> Result<weather_edge::ForecastEvidenceOutcome, Self::Error> {
+            // keep the admitted receipt pending until the test observes shutdown
+            if let Some(gate) = &self.0 {
+                assert_eq!(first_edge_committed_at, FINISHED_AT);
+                gate.entered
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("exactly one commit starts")
+                    .send(())
+                    .expect("notify commit entry");
+                gate.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(TEST_DEADLINE)
+                    .expect("release the admitted commit");
+            }
             Ok(weather_edge::ForecastEvidenceOutcome::Created)
         }
 
@@ -517,10 +549,94 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let lane = NativeEdgePostResponseLane::<FixtureStore, FixtureArchive>::new(
-                FixtureStore,
+                FixtureStore::default(),
                 NativeEdgePostResponseArchive::Disabled,
             );
             assert_eq!(lane.close_and_drain().await, Ok(()));
         });
+    }
+
+    /// Close admissions without returning before the already-finished response is saved.
+    #[test]
+    fn shutdown_waits_for_the_in_flight_forecast_commit() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (entered, entered_wait) = oneshot::channel();
+            let (release, release_wait) = sync_mpsc::channel();
+            let mut store = FixtureStore(Some(Arc::new(FixtureCommitGate {
+                entered: Mutex::new(Some(entered)),
+                release: Mutex::new(release_wait),
+            })));
+            let lane = NativeEdgePostResponseLane::<FixtureStore, FixtureArchive>::new(
+                store.clone(),
+                NativeEdgePostResponseArchive::Disabled,
+            );
+            let receipt = lane
+                .submit(finished_forecast_work(&mut store))
+                .expect("admit finished response before stop");
+            tokio::time::timeout(TEST_DEADLINE, entered_wait)
+                .await
+                .expect("worker reached storage")
+                .expect("storage signaled entry");
+            let mut drain = Box::pin(lane.close_and_drain());
+            // poll shutdown once while the prior filesystem commit is still held
+            assert!(
+                poll_fn(|context| Poll::Ready(drain.as_mut().poll(context).is_pending())).await
+            );
+            assert!(lane.submit(finished_forecast_work(&mut store)).is_err());
+            release
+                .send(())
+                .expect("finish the already-admitted commit");
+            assert_eq!(
+                tokio::time::timeout(TEST_DEADLINE, drain)
+                    .await
+                    .expect("drain after finished receipt commit"),
+                Ok(()),
+            );
+            assert_eq!(
+                tokio::time::timeout(TEST_DEADLINE, receipt.completion())
+                    .await
+                    .expect("read the committed receipt"),
+                Ok(CompletedForecastResponseCapture {
+                    evidence: ForecastEvidenceOutcome::Created,
+                    scheduled: None,
+                }),
+            );
+        });
+    }
+
+    /// Prepare ordinary finish work through the same typed evidence boundary.
+    fn finished_forecast_work(store: &mut FixtureStore) -> ForecastPostResponseWork<()> {
+        let response = PublicServingApplicationResponse {
+            body: PublicServingApplicationBody::Bytes(Some(b"{}".to_vec())),
+            header_profile: PublicServingHeaderProfile::Standard,
+            headers: PublicServingApplicationHeaders {
+                allow: None,
+                cache_control: "no-store".to_owned(),
+                content_length: 2,
+                content_type: "application/json; charset=utf-8".to_owned(),
+                vary: Some("Accept"),
+            },
+            status_code: 200,
+            track_successful_forecast_response: true,
+        };
+        let mut pending = prepare_forecast_response_capture(
+            &response,
+            None,
+            &[("days", "1")],
+            false,
+            None,
+            store,
+        );
+        observe_forecast_response_terminal(
+            &mut pending,
+            ForecastResponseTerminal::Finished,
+            &mut NativeEdgeFixedTerminalClock(Some(FINISHED_AT.to_owned())),
+            store,
+        )
+        .expect("observe the first finished forecast response")
     }
 }

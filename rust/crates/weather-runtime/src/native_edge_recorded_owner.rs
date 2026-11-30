@@ -319,7 +319,8 @@ impl From<NativeOutboundHttpError> for NativeForecastRecordedHttpError {
             | NativeOutboundHttpError::InvalidRedirect
             | NativeOutboundHttpError::TooManyRedirects => Self::InvalidRequest,
             NativeOutboundHttpError::QueueSaturated => Self::Queue,
-            NativeOutboundHttpError::RuntimeStart(_)
+            NativeOutboundHttpError::Cancelled
+            | NativeOutboundHttpError::RuntimeStart(_)
             | NativeOutboundHttpError::RuntimeStopped
             | NativeOutboundHttpError::ThreadStart(_)
             | NativeOutboundHttpError::TlsConfiguration(_)

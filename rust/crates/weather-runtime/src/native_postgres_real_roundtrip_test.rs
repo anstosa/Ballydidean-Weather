@@ -5,12 +5,14 @@ use std::error::Error;
 use std::net::IpAddr;
 
 use serde_json::value::RawValue;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, Json, Type};
 use uuid::Uuid;
 use weather_database::DatabasePoolConfiguration;
 
 use crate::{
-    NativePostgresParameter as Parameter, NativePostgresPool, NativePostgresType as ParameterType,
+    NativePostgresError, NativePostgresParameter as Parameter, NativePostgresPool,
+    NativePostgresType as ParameterType,
 };
 
 const APPLICATION_NAME: &str = "weather-native-postgres-real-roundtrip";
@@ -47,7 +49,7 @@ impl<'a> FromSql<'a> for PostgresDateDays {
     }
 }
 
-/// exercise real typed binds, rows, readiness, and cleanup.
+/// exercise real typed binds, bounded pool admission, contention and cleanup
 #[test]
 #[ignore = "requires an explicitly provisioned loopback PostgreSQL 16 fixture"]
 fn native_pool_roundtrips_typed_values_against_postgres_16() {
@@ -180,6 +182,113 @@ fn native_pool_roundtrips_typed_values_against_postgres_16() {
         .expect("rollback read-only fixture transaction");
     session.release().expect("release real PostgreSQL session");
     pool.close().expect("close real PostgreSQL pool");
+    assert_pool_timeout_and_session_override();
+    assert_contended_transactions_roll_back_before_reuse();
+}
+
+/// bound a full pool while preserving PostgreSQL session timeout overrides
+fn assert_pool_timeout_and_session_override() {
+    let mut configuration = fixture_configuration();
+    configuration.max = 1;
+    configuration.statement_timeout = 350;
+    let pool = NativePostgresPool::new(configuration).expect("construct a one-slot pool");
+    let mut first = pool.checkout().expect("acquire the only fixture slot");
+    let first_pid = first
+        .query("SELECT pg_backend_pid()", &[])
+        .expect("identify the leased backend")[0]
+        .get::<_, i32>(0);
+    first
+        .query(
+            "SELECT set_config('statement_timeout', '600000ms', false)",
+            &[],
+        )
+        .expect("apply the ordinary migration-style session timeout");
+    first
+        .query("SELECT pg_sleep(0.45)", &[])
+        .expect("preserve a query allowed by the real PostgreSQL session timeout");
+    assert!(matches!(
+        pool.checkout(),
+        Err(NativePostgresError::AcquisitionTimedOut)
+    ));
+    first.release().expect("release the only fixture slot");
+    let mut recovered = pool.checkout().expect("reacquire after a bounded wait");
+    let rows = recovered
+        .query(
+            "SELECT pg_backend_pid(), current_setting('statement_timeout')",
+            &[],
+        )
+        .expect("inspect the reused session");
+    assert_eq!(rows[0].get::<_, i32>(0), first_pid);
+    assert_eq!(rows[0].get::<_, String>(1), "10min");
+    recovered.release().expect("release the recovered slot");
+    pool.close().expect("drain the fixture pool normally");
+}
+
+/// preserve server lock/statement cancellation and recycle clean sessions
+fn assert_contended_transactions_roll_back_before_reuse() {
+    const KEY: &[Parameter] = &[Parameter::I64(8_411_306)];
+    const LOCK: &str = "SELECT pg_advisory_xact_lock($1::bigint)";
+    let pool = NativePostgresPool::new(fixture_configuration()).expect("construct fixture pool");
+    let mut holder = pool.checkout().expect("acquire lock holder");
+    let mut blocked = pool.checkout().expect("acquire contending session");
+    let pid = blocked
+        .query("SELECT pg_backend_pid()", &[])
+        .expect("identify contending session")[0]
+        .get::<_, i32>(0);
+
+    holder.begin().expect("begin lock holder transaction");
+    holder
+        .query(LOCK, KEY)
+        .expect("hold fixture transaction lock");
+    blocked.begin().expect("begin contending transaction");
+    blocked
+        .batch_execute("SET LOCAL lock_timeout = '150ms'")
+        .expect("set contending transaction lock timeout");
+    let lock_error = blocked
+        .query(LOCK, KEY)
+        .expect_err("server must time out lock wait");
+    assert!(matches!(lock_error, NativePostgresError::Database(error)
+        if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE)));
+    blocked.release().expect("roll back after lock timeout");
+
+    let mut second = pool.checkout().expect("reuse after lock timeout");
+    second.begin().expect("begin statement timeout transaction");
+    second
+        .batch_execute("SET LOCAL statement_timeout = '150ms'")
+        .expect("set transaction-local statement timeout");
+    let statement_error = second
+        .query("SELECT pg_sleep(0.45)", &[])
+        .expect_err("server must cancel statement");
+    assert!(
+        matches!(statement_error, NativePostgresError::Database(error)
+        if error.code() == Some(&SqlState::QUERY_CANCELED))
+    );
+    second
+        .release()
+        .expect("roll back after statement cancellation");
+
+    let mut recovered = pool.checkout().expect("reuse after statement cancellation");
+    let rows = recovered
+        .query(
+            "SELECT pg_backend_pid(), current_setting('statement_timeout')",
+            &[],
+        )
+        .expect("inspect clean session after automatic rollback");
+    assert_eq!(rows[0].get::<_, i32>(0), pid);
+    assert_eq!(rows[0].get::<_, String>(1), "5s");
+    holder.rollback().expect("release transaction lock");
+    recovered
+        .begin()
+        .expect("start clean recovered transaction");
+    recovered.query(LOCK, KEY).expect("acquire released lock");
+    recovered
+        .rollback()
+        .expect("roll back recovered transaction");
+    recovered
+        .release()
+        .expect("release clean recovered session");
+    holder.release().expect("release original holder");
+    pool.close().expect("drain both fixture sessions");
 }
 
 /// read explicit loopback fixture settings.

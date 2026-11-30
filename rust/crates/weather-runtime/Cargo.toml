@@ -53,3 +53,37 @@ required-features = ["node-zlib-candidate"]
 [[bin]]
 name = "weather-migrate"
 path = "../../apps/weather-migrate/src/main.rs"
+
+# run the verified file-only native rain report with the admitted Node gzip compatibility owner
+[[bin]]
+name = "weather-rain-evaluate"
+path = "src/bin/weather-rain-evaluate.rs"
+required-features = ["node-zlib-candidate"]
+
+# run the original read-only scorecard verification without creation-only owners
+[[bin]]
+name = "weather-verify-scorecard"
+path = "src/bin/weather-verify-scorecard.rs"
+
+# run the original private scorecard creation with actual process owners
+[[bin]]
+name = "weather-scorecard"
+path = "src/bin/weather-scorecard.rs"
+
+# run the original verified temperature-data projection to stdout
+[[bin]]
+name = "weather-temperature-data"
+path = "src/bin/weather-temperature-data.rs"
+required-features = ["node-zlib-candidate"]
+
+# run the original active wind requalification against strict verified packages
+[[bin]]
+name = "weather-wind-requalify"
+path = "src/bin/weather-wind-requalify.rs"
+required-features = ["node-zlib-candidate"]
+
+# run all five original file-only performance verbs through one native process
+[[bin]]
+name = "weather-performance"
+path = "src/bin/weather-performance.rs"
+required-features = ["node-zlib-candidate"]

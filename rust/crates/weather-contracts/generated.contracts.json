@@ -12,7 +12,7 @@
     "utilityDeclarationsSha256": "bcd24271a113971ba9eb71ff8cb01bc6b0f872a85c23fdbe5d93065b375933cd"
   },
   "config": {
-    "sha256": "7bcc5172f0ce99e8c7115469f53cce2d4dd226556305959991b838659a52195f"
+    "sha256": "b9ca21c04356784fbe1cee1a07c799decf1bd5fc0c7cf8d5a3e7259330a4445f"
   },
   "sources": [
     {
@@ -4547,6 +4547,6 @@
   ],
   "output": {
     "path": "rust/crates/weather-contracts/src/generated.rs",
-    "sha256": "4538177a8559e60935fbac48f50e765be995e5266179ab641fa35e65a31ea8b7"
+    "sha256": "e10ff6e94dcb2fab9e42449e68b79ed9370fb8cecb9e4340938f8733a5abbd0c"
   }
 }

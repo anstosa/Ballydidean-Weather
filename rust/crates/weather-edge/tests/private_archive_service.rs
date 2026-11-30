@@ -160,7 +160,7 @@ impl PrivateArchiveFixedGaugeStore for FixtureStorage {
     fn record_rain_fixed_gauge_target_gap(
         &mut self,
         _input: RainFixedGaugeTargetGapInput,
-    ) -> Result<RainFixedGaugeTargetGapReceipt, PrivateArchiveStorageError> {
+    ) -> Result<(RainFixedGaugeTargetGapReceipt, bool), PrivateArchiveStorageError> {
         unreachable!("fixed-gauge gap write is not selected")
     }
 

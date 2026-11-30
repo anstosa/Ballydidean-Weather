@@ -270,9 +270,14 @@ fn decode_success<P: ArchiveWirePrimitives>(
         ApiMaintenanceArchiveRequest::RainControlStateStage(_) => codec
             .decode_rain_stage_value(value)
             .map(ApiMaintenanceArchiveResponse::RainControlStateStage),
-        ApiMaintenanceArchiveRequest::RainFixedGaugeTargetGap(_) => codec
-            .decode_fixed_gauge_gap_value(value)
-            .map(ApiMaintenanceArchiveResponse::RainFixedGaugeTargetGap),
+        ApiMaintenanceArchiveRequest::RainFixedGaugeTargetGap(_) => {
+            let receipt = codec.decode_fixed_gauge_gap_value(value)?;
+            // both archive generations append the digest only on the first write
+            let fresh = matches!(value, JsonValue::Object(fields) if fields.last().is_some_and(
+                |(key, _)| key.iter().copied().eq("gapSha256".encode_utf16())
+            ));
+            Some(ApiMaintenanceArchiveResponse::RainFixedGaugeTargetGap { receipt, fresh })
+        }
         ApiMaintenanceArchiveRequest::RainFixedGaugeTargetGapStatus(_) => codec
             .decode_fixed_gauge_status_value(value)
             .map(ApiMaintenanceArchiveResponse::RainFixedGaugeTargetGapStatus),

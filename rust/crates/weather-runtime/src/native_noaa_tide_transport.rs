@@ -92,7 +92,8 @@ impl TideBackfillProvider for NativeNoaaTideTransport {
             production_controls(),
             Some(request.deadline_at_ms),
         );
-        ScheduledProvider::fetch(&mut provider, request.range).map_err(backfill_task_failure)
+        ScheduledProvider::fetch(&mut provider, request.range)
+            .map_err(|failure| backfill_task_failure(failure.task))
     }
 }
 

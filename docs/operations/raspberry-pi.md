@@ -254,7 +254,39 @@ handoff does not recreate containers, pull images, or change database, model,
 capture-epoch, or backup data. Afterward, exercise the new helper's
 `system-recover` and verify retained container identities and service health.
 
-Use the installed, content-addressed helper for the entire lifecycle:
+For an ordinary native Rust descendant, prepare the reviewed request to a
+root-private file, then install that exact document into the release controller's
+fixed namespace before invoking `stage` or `yolo`:
+
+```bash
+umask 077
+node scripts/prepare-native-descendant-publication.mjs \
+  /absolute/root/private/request.json \
+  >/absolute/root/private/publication.json
+publication_sha=$(sha256sum /absolute/root/private/publication.json | awk '{print $1}')
+sudo scripts/install-native-descendant-publication.sh \
+  /absolute/root/private/publication.json "$publication_sha" BUNDLE_SHA256
+```
+
+`BUNDLE_SHA256` names the already installed content-addressed
+`schema-preserving-release` operator. The installer validates the ordinary
+descendant with that bundle, verifies the document's validator and operator
+identities, and publishes only `publication.json` plus its exact checksum below
+`/opt/weather/operators/native-publications/by-release/TARGET_RELEASE/`. It does
+not stage or activate a release. An identical retry is accepted; different bytes
+for an existing release are refused.
+
+From the repository checkout, use the native remote dispatcher for ordinary
+descendants so staging consumes the exact installed publication:
+
+```bash
+npm run remote:stage -- TARGET_RELEASE
+npm run remote:deploy -- TARGET_RELEASE
+```
+
+The direct operator commands below describe the separate historical
+schema-preserving lane. Do not pass an ordinary descendant's caller-owned
+publication file to direct staging:
 
 ```bash
 operator=/opt/weather/operators/schema-preserving-release/BUNDLE_SHA256/schema-preserving-release.sh

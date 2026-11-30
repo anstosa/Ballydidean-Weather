@@ -8,9 +8,7 @@ use std::{
 };
 
 use weather_edge::ForecastEvidenceMaterialCodec;
-use weather_worker::{
-    WorkerProcessArgumentsError, WorkerProcessOptions, parse_worker_process_arguments,
-};
+use weather_worker::WorkerProcessOptions;
 
 use crate::{
     NativeComposedWorkerError, NativeComposedWorkerResult, NativeProcessShutdown,
@@ -19,20 +17,18 @@ use crate::{
 
 const WORKER_RELEASE_ENVIRONMENT: &str = "WEATHER_RELEASE";
 
-/// Installed CLI, release selection, signal registration, or worker lifecycle failure.
+/// installed release selection, signal registration, or worker lifecycle failure
 #[derive(Debug)]
 pub enum NativeInstalledWorkerProcessError {
-    Arguments(WorkerProcessArgumentsError),
     Release,
     SignalRegistration(io::Error),
     Worker(NativeComposedWorkerError),
 }
 
 impl Display for NativeInstalledWorkerProcessError {
-    /// Render only the source diagnostic or its bounded owning process phase.
+    /// render only the source diagnostic or its bounded owning process phase
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Arguments(error) => Display::fmt(error, formatter),
             Self::Release => formatter.write_str("WEATHER_RELEASE must be non-empty and bounded"),
             Self::SignalRegistration(_) => {
                 formatter.write_str("worker shutdown signal registration failed")
@@ -48,10 +44,9 @@ impl Display for NativeInstalledWorkerProcessError {
 }
 
 impl Error for NativeInstalledWorkerProcessError {
-    /// Preserve typed local causes without exposing configuration or provider material.
+    /// preserve typed local causes without exposing configuration or provider material
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Arguments(error) => Some(error),
             Self::Release => None,
             Self::SignalRegistration(error) => Some(error),
             Self::Worker(NativeComposedWorkerError::Startup(error)) => Some(error),
@@ -60,15 +55,15 @@ impl Error for NativeInstalledWorkerProcessError {
     }
 }
 
-/// Run the current installed worker with one explicitly admitted evidence codec.
+/// run the installed worker after command admission with an explicit evidence codec
 pub async fn run_native_installed_worker<Codec>(
+    options: WorkerProcessOptions,
     codec: Codec,
     limits: NativeWorkerTaskLimits,
 ) -> Result<NativeComposedWorkerResult, NativeInstalledWorkerProcessError>
 where
     Codec: ForecastEvidenceMaterialCodec,
 {
-    let options = current_process_options()?;
     let release = current_process_release()?;
     // preserve one-shot startup without installing retained process signal handlers
     if options.once {
@@ -82,15 +77,6 @@ where
     run_composed_native_worker(release, codec, limits, options, shutdown.wait())
         .await
         .map_err(NativeInstalledWorkerProcessError::Worker)
-}
-
-/// Decode the source entrypoint's current arguments through its existing exact parser.
-fn current_process_options() -> Result<WorkerProcessOptions, NativeInstalledWorkerProcessError> {
-    let arguments = env::args_os()
-        .skip(1)
-        .map(|argument| argument.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    parse_worker_process_arguments(&arguments).map_err(NativeInstalledWorkerProcessError::Arguments)
 }
 
 /// Select and admit the scheduler release exactly like the full process configuration.
@@ -111,23 +97,6 @@ fn admit_process_release(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Reuse the source parser's absent, duplicate once, and unknown-control behavior.
-    #[test]
-    fn installed_arguments_preserve_original_once_grammar() {
-        assert_eq!(
-            parse_worker_process_arguments(&[]),
-            Ok(WorkerProcessOptions { once: false })
-        );
-        assert_eq!(
-            parse_worker_process_arguments(&["--once".to_owned(), "--once".to_owned()]),
-            Ok(WorkerProcessOptions { once: true })
-        );
-        assert_eq!(
-            parse_worker_process_arguments(&["--watch".to_owned()]),
-            Err(WorkerProcessArgumentsError)
-        );
-    }
 
     /// Preserve the original default and exact UTF-16 release admission.
     #[test]

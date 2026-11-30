@@ -408,7 +408,7 @@ fn project_history_metadata(
     Ok(ApiWeatherRecordMetadata {
         device,
         provider: project_provider(&row.providerMetadata, None, time_resolver)?,
-        quality: project_quality(&row.qualityMetadata)?,
+        quality: project_quality(&row.qualityMetadata),
         upstream: ApiWeatherRecordMetadataUpstream {
             model: row.upstreamModel.clone(),
             timezone: row.upstreamTimezone.clone(),

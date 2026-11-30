@@ -29,6 +29,7 @@ const REVISION: &str = "cccccccccccccccccccccccccccccccccccccccc";
 pub(crate) struct FixtureEnvironment {
     events: Rc<RefCell<Vec<String>>>,
     last_report: Option<JsonValue>,
+    clock_failed: bool,
 }
 
 impl FixtureEnvironment {
@@ -37,6 +38,7 @@ impl FixtureEnvironment {
         Self {
             events,
             last_report: None,
+            clock_failed: false,
         }
     }
 
@@ -87,9 +89,13 @@ impl RainPerformanceCliEnvironment for FixtureEnvironment {
     type Error = &'static str;
 
     /// Capture one deterministic clock and expose its position.
-    fn capture_generated_at(&mut self) -> String {
+    fn capture_generated_at(&mut self) -> Result<String, Self::Error> {
         self.record("clock");
-        GENERATED_AT.to_owned()
+        // inject only the explicit clock failure for its isolated regression
+        if self.clock_failed {
+            return Err("clock unavailable");
+        }
+        Ok(GENERATED_AT.to_owned())
     }
 
     /// Resolve one full immutable fixture HEAD.
@@ -492,6 +498,29 @@ fn rain_performance_cli_output_singleton_follows_report_construction() {
     );
     assert!(!events.iter().any(|event| event == "head"));
     assert!(!events.iter().any(|event| event.starts_with("admit:")));
+}
+
+/// Propagate a failed real clock without package loading or output effects.
+#[test]
+fn rain_performance_cli_clock_failure_is_an_ordinary_error() {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut environment = FixtureEnvironment::with_events(Rc::clone(&events));
+    environment.clock_failed = true;
+    let mut writer = FixtureWriter::with_events(Rc::clone(&events));
+    let result = run_forecast_adjustment_performance_cli(
+        &arguments(&["rain-evaluate"]),
+        &mut environment,
+        &mut FixtureAdmission,
+        &mut FixtureReplayTime,
+        &mut writer,
+    );
+    assert_eq!(
+        result,
+        Err(RainPerformanceCliError::Clock(
+            "clock unavailable".to_owned()
+        ))
+    );
+    assert_eq!(&*events.borrow(), &["clock"]);
 }
 
 /// Preserve repeated pair order and admit the private target before final serialization.

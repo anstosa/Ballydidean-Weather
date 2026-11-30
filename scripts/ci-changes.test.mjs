@@ -290,6 +290,9 @@ test("Check gates compilation on the current runtime inventory", async () => {
     "          npm run runtime-inventory:check -- --generation mixed --phase pre-cutover",
     "          npm run runtime-inventory:check -- --generation rust-v1 --phase pre-cutover",
   ]);
+  // keep both canonical layout compilers in the exact-commit quality gate
+  assert.match(quality, /node scripts\/test-fixtures\/rust-contract-layout\/check-typescript\.mjs/u);
+  assert.match(quality, /node scripts\/test-fixtures\/rust-contract-layout\/check-rust\.mjs "\$\{rustc_bin\}" "\$\{contract_layout\}"/u);
 });
 
 // workflow wiring keeps native lanes parallel and the aggregate fail closed
@@ -310,12 +313,26 @@ test("Check workflow binds selected native jobs to the exact commit", async () =
   assert.match(quality, /cargo test --workspace --all-targets --locked --offline --features weather-runtime\/node-zlib-candidate/u);
   assert.match(rust, /cargo test --locked --offline --target aarch64-unknown-linux-gnu -p weather-runtime --features node-zlib-candidate --lib native_node_gzip_candidate/u);
   assert.match(rust, /run_native_suite weather-runtime native_cold_custody_command private_archive_native_http_transport_matches_node/u);
+  // preserve the private wire regressions in the native lane
+  assert.match(rust, /run_native_suite weather-runtime native_cold_custody_command native_api_maintenance_schedule_wire_matches_original_node/u);
+  assert.match(rust, /run_native_suite weather-runtime native_cold_custody_command native_api_state_and_gap_relay_matches_original_node/u);
   assert.match(rust, /run_native_suite weather-runtime native_cold_custody_command native_evidence_command_emits_and_reenters_actual_ack/u);
   assert.match(rust, /run_native_suite weather-runtime native_evidence_read_commands/u);
   assert.match(rust, /run_native_suite weather-runtime native_evidence_gap_commands/u);
   assert.match(rust, /run_native_suite weather-runtime revision_cold_start native_evidence_cold_start_matches_node_database_envelopes/u);
   assert.match(rust, /run_native_suite weather-runtime shadow_metadata_custody/u);
   assert.match(rust, /run_native_suite weather-runtime native_edge_http_transport/u);
+  // retain the original scheduler's state and mixed restart oracle on arm64
+  assert.match(rust, /^\s+run_native_suite weather-edge forecast_evidence_material scheduler_lifecycle_matches_node_with_real_native_restart_state$/mu);
+  // require real native process differentials with the same locked candidate codec
+  assert.match(rust, /run_native_suite weather-runtime native_confirmation_export_process --features node-zlib-candidate\n/u);
+  assert.match(rust, /run_native_suite weather-runtime native_owner_operation_result_process --features node-zlib-candidate\n/u);
+  assert.match(rust, /run_native_suite weather-runtime native_maintenance_database_ledger_process --features node-zlib-candidate\n/u);
+  assert.match(rust, /run_native_suite weather-runtime native_forecast_training_export_process --features node-zlib-candidate\n/u);
+  assert.match(rust, /run_native_suite weather-runtime native_scorecard_install_process --features node-zlib-candidate\n/u);
+  assert.match(rust, /run_native_suite weather-runtime native_shared_performance_process --features node-zlib-candidate\n/u);
+  assert.match(rust, /run_native_suite weather-runtime native_verify_scorecard_process --features node-zlib-candidate\n/u);
+  assert.match(rust, /run_native_lib_suite weather-runtime native_performance_timestamps --features node-zlib-candidate\n/u);
   assert.match(rust, /run_native_suite weather-runtime native_edge_process_http/u);
   assert.match(rust, /run_native_suite weather-runtime native_worker_process/u);
   assert.match(rust, /run_native_suite weather-runtime native_worker_health/u);
@@ -373,8 +390,8 @@ test("Check workflow binds selected native jobs to the exact commit", async () =
   assert.doesNotMatch(workflow, /native[-_]ios|CI_NATIVE_IOS/u);
 });
 
-// keep native candidate images inside the selected ARM64 gate and inspect loaded bytes without execution
-test("Check workflow inspects native ARM64 candidate images against independent material", async () => {
+// keep inspection independent and then boot the actual candidate images on arm64
+test("Check workflow inspects and boots the loaded native ARM64 candidate images", async () => {
   const workflow = await readFile(new URL("../.github/workflows/check.yml", import.meta.url), "utf8");
   const rust = workflowJob(workflow, "native-rust-arm64");
   assert.match(rust, /runs-on: ubuntu-24\.04-arm[\s\S]*timeout-minutes: 75/u);
@@ -413,6 +430,11 @@ test("Check workflow inspects native ARM64 candidate images against independent 
   assert.match(rust, /docker create weather-native-web:check/u);
   assert.match(rust, /docker cp "\$\{server_container\}:\/opt\/weather\/\." "\$\{server_root\}\/"/u);
   assert.match(rust, /docker cp "\$\{web_container\}:\/opt\/weather\/\." "\$\{web_root\}\/"/u);
+  // run after the independent material inspection, using the same two loaded tags
+  assert.match(
+    rust,
+    /Inspect loaded native ARM64 image configuration and material[\s\S]*inspection\.inspection\.provesElfArchitecture[\s\S]*Run the loaded native image startup smoke\n\s+timeout-minutes: 2\n\s+run: bash scripts\/verify-native-runtime-image-startup\.sh\n/u,
+  );
   assert.match(
     rust,
     /node deploy\/scripts\/build-native-runtime-image-material\.mjs[\s\S]*"\$\{GITHUB_SHA\}" "\$\{GITHUB_WORKSPACE\}" "\$\{material_root\}"/u,
@@ -423,4 +445,21 @@ test("Check workflow inspects native ARM64 candidate images against independent 
   );
   assert.doesNotMatch(rust, /docker run/u);
   assert.doesNotMatch(rust, /--target (?:server|web)(?:\s|\\)/u);
+});
+
+// retain the in-flight shutdown fix in the release architecture gate
+test("native ARM64 gate checks queued worker shutdown before optional startup", async () => {
+  const workflow = await readFile(new URL("../.github/workflows/check.yml", import.meta.url), "utf8");
+  const native = workflowJob(workflow, "native-rust-arm64");
+  // require both the real queued-signal test and the typed optional-work lifecycle
+  assert.match(native, /^\s+run_native_lib_suite weather-runtime native_process_shutdown$/mu);
+  assert.match(native, /^\s+run_native_lib_suite weather-worker startup::tests$/mu);
+  assert.equal((native.match(/run_native_lib_suite weather-runtime native_process_shutdown\b/gu) ?? []).length, 1);
+});
+
+// keep the shipped one-shot commands in the loaded image smoke
+test("loaded native image smoke runs migration and worker readiness", async () => {
+  const smoke = await readFile(new URL("./verify-native-runtime-image-startup.sh", import.meta.url), "utf8");
+  assert.match(smoke, /expect_startup_failure "\$server" 'weather-migrate:[^']+'[\s\S]*?\/opt\/weather\/bin\/weather-migrate\n/u);
+  assert.match(smoke, /expect_startup_failure "\$server" 'Readiness: postgres_version_read_failed'[\s\S]*?\/opt\/weather\/bin\/weather-worker-health\n/u);
 });

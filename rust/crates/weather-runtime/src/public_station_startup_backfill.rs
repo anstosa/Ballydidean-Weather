@@ -60,7 +60,7 @@ pub enum PublicStationStartupDiagnosticEvent {
 pub struct PublicStationStartupDiagnostic<'a> {
     pub count: usize,
     pub duration_ms: i64,
-    pub error_code: Option<&'static str>,
+    pub error_code: Option<&'a str>,
     pub event: PublicStationStartupDiagnosticEvent,
     pub release: &'a str,
     pub source_id: Option<&'a str>,

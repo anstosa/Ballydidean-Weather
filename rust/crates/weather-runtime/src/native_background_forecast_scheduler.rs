@@ -14,8 +14,8 @@ use weather_edge::{
     ForecastSchedulerPollDriver, ForecastSchedulerPollTarget, ForecastSchedulerPorts,
     ForecastSchedulerPublicReadyStarter, ForecastSchedulerSlotsPort, ForecastSchedulerState,
     ForecastSchedulerStateCodec, ForecastSchedulerTick, ForecastSchedulerTickError,
-    ForecastSchedulerTriggerPort, NativeForecastScheduler, RevisionArchiveCanonicalClock,
-    RevisionArchiveCanonicalCodec,
+    ForecastSchedulerTriggerPort, NativeForecastCaptureActivation, NativeForecastScheduler,
+    RevisionArchiveCanonicalClock, RevisionArchiveCanonicalCodec,
 };
 
 use crate::{
@@ -80,6 +80,11 @@ where
     /// Borrow the exact retained scheduler status when no worker owns the target.
     pub const fn status(&self) -> &ForecastSchedulerState {
         self.scheduler.status()
+    }
+
+    /// Keep a read-only handle across blocking due operations and public responses.
+    pub fn capture_activation(&self) -> NativeForecastCaptureActivation {
+        self.scheduler.capture_activation()
     }
 }
 

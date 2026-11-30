@@ -1,10 +1,12 @@
+import hashlib
 import importlib.util
 import json
 import os
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).with_name('native-benchmark-storage-admission.py')
 SPEC = importlib.util.spec_from_file_location('native_benchmark_storage_admission', SCRIPT)
@@ -17,6 +19,27 @@ PLAN = {
     'copyBytes': 14685855744,
     'backingBytes': 19864223744,
     'otherPeakBytes': 1610612736,
+}
+ADMISSION_KEYS = {
+    'receiptVersion', 'capturedAt', 'phase', 'fixtureId', 'fixtureRoot',
+    'backingFile', 'mountpoint', 'volumeRoot', 'volumeNamespacePrefix',
+    'admissionReceiptPath', 'copyBytes', 'backingBytes', 'otherPeakBytes',
+    'maxAdditionalBytes', 'rootReserveBytes', 'innerReserveBytes',
+    'innerRequiredBytes', 'peakRequiredBytes', 'rootAvailableBytes',
+    'rootTotalBytes', 'rootFilesystem', 'markerPath', 'markerSha256',
+    'approvedCapPath', 'approvedCapSha256', 'approvedCapExpiresAt',
+    'fixtureOuterAllocatedBytes', 'fixtureOuterEntryCount',
+    'fixtureOuterEntriesSha256', 'backingPresent',
+    'backingAllocationRemainingBytes', 'otherAllocatedBytes',
+    'otherRemainingBytes', 'unmeasuredOtherReserveBytes',
+    'externalCleanupCreditBytes', 'rootAdmissionRequiredBytes',
+    'conservativeAdditionalPeakBytes', 'sourceArchivePresent',
+    'sourceArchiveSha256', 'sourceArchiveLogicalBytes',
+    'sourceArchiveAllocatedBytes', 'fixtureFilesystem', 'loopBinding',
+    'backingLogicalBytes', 'backingAllocatedBytes',
+    'actualAdditionalPeakBytes', 'innerAvailableBytes', 'innerTotalBytes',
+    'estimatePassed', 'actualAdmissionRequired', 'allocationAuthorized',
+    'fixtureUseAuthorized', 'admitted',
 }
 
 
@@ -42,6 +65,39 @@ def make_approval(contract, **changes):
     }
     approval.update(changes)
     return approval
+
+
+# write one canonical owner-private extension sidecar under a test runtime base
+def write_retention_extension(runtime_base, contract, approval, marker_sha256, approval_sha256):
+    runtime_directory = runtime_base / f'weather-native-benchmark-{contract["fixtureId"]}'
+    runtime_directory.mkdir(mode=0o700)
+    original_expiry = admission.parse_rfc3339(approval['expiresAt'], 'expiresAt')
+    extension_approved_at = admission.parse_rfc3339(
+        approval['approvedAt'], 'approvedAt',
+    ) + timedelta(hours=12)
+    payload = {
+        'approvalAuthority': 'ansel',
+        'approvedAt': extension_approved_at.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'expiresAt': (original_expiry + timedelta(hours=48)).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'expiryTimerName': (
+            f'weather-native-fixture-expiry-{contract["fixtureId"]}-extension48h.timer'
+        ),
+        'extensionSeconds': 48 * 60 * 60,
+        'fixtureId': contract['fixtureId'],
+        'fixtureRoot': contract['fixtureRoot'],
+        'kind': 'weather-native-rust-rewrite-retention-extension',
+        'markerSha256': marker_sha256,
+        'previousApprovedCapSha256': approval_sha256,
+        'previousExpiresAt': approval['expiresAt'],
+        'schemaVersion': 1,
+        'storageChange': 'retention-only-no-growth',
+    }
+    sidecar = runtime_directory / 'retention-extension.json'
+    sidecar.write_text(
+        json.dumps(payload, sort_keys=True, separators=(',', ':')) + '\n',
+        encoding='utf-8',
+    )
+    sidecar.chmod(0o600)
 
 
 # build controlled os evidence
@@ -124,7 +180,52 @@ def make_observation(actual=False, **changes):
     return contract, observation
 
 
+# add exact consumed-worker reset authority
+def add_reset_authority(contract, observation):
+    handoff_sha256 = 'f' * 64
+    volume_name = f"{contract['volumeNamespacePrefix']}slot-01"
+    handoff = {key: None for key in admission.RESTORE_HANDOFF_KEYS}
+    handoff.update({
+        'schemaVersion': 1,
+        'kind': 'weather-native-rust-rewrite-restore',
+        'fixtureId': contract['fixtureId'],
+        'fixtureRoot': contract['fixtureRoot'],
+        'volumeName': volume_name,
+    })
+    observation.update({
+        'workerRestoreGuard': {
+            'contractVersion': 'weather-native-worker-current-restore-required/v1',
+            'fixtureId': contract['fixtureId'],
+            'fixtureRoot': contract['fixtureRoot'],
+            'lifecycleId': f"{contract['fixtureId']}:{'1' * 32}",
+            'restoreHandoffSha256': handoff_sha256,
+            'volumeName': volume_name,
+            'createdAt': '2026-11-27T10:00:00+00:00',
+            'nativeEligible': False,
+            'officialTarget': None,
+        },
+        'workerRestoreGuardPath': (
+            f"{contract['fixtureRoot']}/{admission.WORKER_RESTORE_GUARD_NAME}"
+        ),
+        'workerRestoreGuardSha256': 'e' * 64,
+        'priorRestoreHandoff': handoff,
+        'priorRestoreHandoffPath': (
+            f"{contract['fixtureRoot']}/{admission.RESTORE_HANDOFF_NAME}"
+        ),
+        'priorRestoreHandoffSha256': handoff_sha256,
+    })
+    return observation
+
+
 class NativeBenchmarkStorageAdmissionTest(unittest.TestCase):
+    # bind the exposed helper digest to the exact adjacent bytes executed
+    def test_retention_helper_digest_matches_adjacent_source(self):
+        helper = SCRIPT.with_name('native-benchmark-retention-extension.py')
+        self.assertEqual(
+            admission.RETENTION_HELPER_SHA256,
+            hashlib.sha256(helper.read_bytes()).hexdigest(),
+        )
+
     # verify the fixed namespace
     def test_fixture_contract_is_narrow_and_production_disjoint(self):
         contract = admission.fixture_contract(FIXTURE_ID)
@@ -216,32 +317,154 @@ class NativeBenchmarkStorageAdmissionTest(unittest.TestCase):
         self.assertEqual(receipt['markerSha256'], 'a' * 64)
         self.assertEqual(receipt['approvedCapSha256'], 'b' * 64)
 
+    # allow one digest-bound sidecar to extend an existing actual admission
+    def test_actual_admission_uses_approved_retention_extension(self):
+        contract, observation = make_observation(actual=True)
+        original_resolver = admission.retention_extension.effective_retention_expiry
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime_base = Path(temporary).resolve()
+            write_retention_extension(
+                runtime_base,
+                contract,
+                observation['approval'],
+                observation['markerSha256'],
+                observation['approvalSha256'],
+            )
+
+            # redirect only the helper's runtime authority lookup to the private test root
+            def resolve_from_test_runtime(*args, **kwargs):
+                return original_resolver(
+                    *args,
+                    **kwargs,
+                    runtime_base=runtime_base,
+                    authority_owner=(os.geteuid(), os.getegid()),
+                )
+
+            with patch.object(
+                    admission.retention_extension,
+                    'effective_retention_expiry',
+                    side_effect=resolve_from_test_runtime):
+                receipt = admission.evaluate(
+                    'admit',
+                    contract,
+                    PLAN,
+                    observation,
+                    datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc),
+                )
+        self.assertTrue(receipt['admitted'])
+        self.assertEqual(receipt['approvedCapExpiresAt'], '2026-11-28T00:00:00Z')
+
+    # preserve original expiry when actual admission has no extension sidecar
+    def test_actual_admission_without_sidecar_stays_expired(self):
+        contract, observation = make_observation(actual=True)
+        original_resolver = admission.retention_extension.effective_retention_expiry
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime_base = Path(temporary).resolve()
+
+            # redirect only the helper's runtime authority lookup to an empty test root
+            def resolve_from_empty_runtime(*args, **kwargs):
+                return original_resolver(
+                    *args,
+                    **kwargs,
+                    runtime_base=runtime_base,
+                    authority_owner=(os.geteuid(), os.getegid()),
+                )
+
+            with (
+                patch.object(
+                    admission.retention_extension,
+                    'effective_retention_expiry',
+                    side_effect=resolve_from_empty_runtime,
+                ),
+                self.assertRaisesRegex(RuntimeError, 'currently valid'),
+            ):
+                admission.evaluate(
+                    'admit',
+                    contract,
+                    PLAN,
+                    observation,
+                    datetime(2026, 11, 28, 0, 0, 0, tzinfo=timezone.utc),
+                )
+
+    # never consult retention extension authority during preallocation estimation
+    def test_estimate_never_uses_retention_extension(self):
+        contract, observation = make_observation()
+        with patch.object(
+                admission.retention_extension, 'effective_retention_expiry') as resolver:
+            admission.evaluate('estimate', contract, PLAN, observation, NOW)
+        resolver.assert_not_called()
+
     # verify exact actual schema
     def test_actual_receipt_has_one_pinned_handoff_schema(self):
         contract, observation = make_observation(actual=True)
         receipt = admission.evaluate('admit', contract, PLAN, observation, NOW)
-        self.assertEqual(set(receipt), {
-            'receiptVersion', 'capturedAt', 'phase', 'fixtureId', 'fixtureRoot',
-            'backingFile', 'mountpoint', 'volumeRoot', 'volumeNamespacePrefix',
-            'admissionReceiptPath', 'copyBytes', 'backingBytes', 'otherPeakBytes',
-            'maxAdditionalBytes', 'rootReserveBytes', 'innerReserveBytes',
-            'innerRequiredBytes', 'peakRequiredBytes', 'rootAvailableBytes',
-            'rootTotalBytes', 'rootFilesystem', 'markerPath', 'markerSha256',
-            'approvedCapPath', 'approvedCapSha256', 'approvedCapExpiresAt',
-            'fixtureOuterAllocatedBytes', 'fixtureOuterEntryCount',
-            'fixtureOuterEntriesSha256', 'backingPresent',
-            'backingAllocationRemainingBytes', 'otherAllocatedBytes',
-            'otherRemainingBytes', 'unmeasuredOtherReserveBytes',
-            'externalCleanupCreditBytes',
-            'rootAdmissionRequiredBytes', 'conservativeAdditionalPeakBytes',
-            'sourceArchivePresent', 'sourceArchiveSha256',
-            'sourceArchiveLogicalBytes', 'sourceArchiveAllocatedBytes',
-            'fixtureFilesystem', 'loopBinding', 'backingLogicalBytes',
-            'backingAllocatedBytes', 'actualAdditionalPeakBytes',
-            'innerAvailableBytes', 'innerTotalBytes', 'estimatePassed',
-            'actualAdmissionRequired', 'allocationAuthorized',
-            'fixtureUseAuthorized', 'admitted',
-        })
+        self.assertEqual(set(receipt), ADMISSION_KEYS)
+
+    # verify consumed-worker reset admission
+    def test_reset_preflight_uses_occupied_inner_reserve_without_authority(self):
+        contract, observation = make_observation(actual=True)
+        observation['innerSpace']['availableBytes'] = 4 * GIB
+        add_reset_authority(contract, observation)
+        receipt = admission.evaluate('admit-reset', contract, PLAN, observation, NOW)
+        self.assertTrue(receipt['admitted'])
+        self.assertFalse(receipt['fixtureUseAuthorized'])
+        self.assertFalse(receipt['allocationAuthorized'])
+        self.assertTrue(receipt['resetPreflightOnly'])
+        self.assertEqual(receipt['phase'], 'consumed-worker-reset-preflight')
+        self.assertEqual(
+            receipt['admissionReceiptPath'],
+            f"{contract['fixtureRoot']}/.worker-current-reset-admission.json",
+        )
+        self.assertEqual(receipt['innerRequiredBytes'], PLAN['copyBytes'] + 4 * GIB)
+        self.assertEqual(receipt['innerAvailableBytes'], 4 * GIB)
+        self.assertEqual(receipt['workerRestoreGuardSha256'], 'e' * 64)
+        self.assertEqual(receipt['priorRestoreHandoffSha256'], 'f' * 64)
+        self.assertEqual(
+            set(receipt),
+            ADMISSION_KEYS | {
+                'workerRestoreGuardSha256', 'priorRestoreHandoffSha256',
+                'resetPreflightOnly',
+            },
+        )
+
+    # verify reset reserve accounting
+    def test_reset_preflight_requires_current_root_and_inner_reserves(self):
+        contract, observation = make_observation(actual=True)
+        add_reset_authority(contract, observation)
+        observation['innerSpace']['availableBytes'] = 4 * GIB - 1
+        receipt = admission.evaluate('admit-reset', contract, PLAN, observation, NOW)
+        self.assertFalse(receipt['admitted'])
+        self.assertEqual(receipt['externalCleanupCreditBytes'], 0)
+        contract, observation = make_observation(actual=True)
+        add_reset_authority(contract, observation)
+        observation['innerSpace']['availableBytes'] = 4 * GIB
+        observation['rootSpace']['availableBytes'] -= 1
+        receipt = admission.evaluate('admit-reset', contract, PLAN, observation, NOW)
+        self.assertFalse(receipt['admitted'])
+        self.assertEqual(
+            receipt['rootAdmissionRequiredBytes'],
+            receipt['otherRemainingBytes'] + 8 * GIB,
+        )
+
+    # verify fixed reset authority identity
+    def test_reset_preflight_binds_fixed_guard_handoff_and_volume(self):
+        contract, observation = make_observation(actual=True)
+        add_reset_authority(contract, observation)
+        observation['workerRestoreGuardPath'] = '/tmp/caller-selected-guard.json'
+        with self.assertRaisesRegex(RuntimeError, 'paths or digests'):
+            admission.evaluate('admit-reset', contract, PLAN, observation, NOW)
+        contract, observation = make_observation(actual=True)
+        add_reset_authority(contract, observation)
+        observation['priorRestoreHandoff']['volumeName'] = (
+            f"{contract['volumeNamespacePrefix']}slot-02"
+        )
+        with self.assertRaisesRegex(RuntimeError, 'identity differs'):
+            admission.evaluate('admit-reset', contract, PLAN, observation, NOW)
+        contract, observation = make_observation(actual=True)
+        add_reset_authority(contract, observation)
+        observation['workerRestoreGuard']['restoreHandoffSha256'] = '0' * 64
+        with self.assertRaisesRegex(RuntimeError, 'identity differs'):
+            admission.evaluate('admit-reset', contract, PLAN, observation, NOW)
 
     # verify inner headroom
     def test_actual_admission_denies_one_byte_short_inner_space(self):
@@ -405,13 +628,99 @@ class NativeBenchmarkStorageAdmissionTest(unittest.TestCase):
             marker = root / '.fixture-marker.json'
             marker.write_text('{}', encoding='utf-8')
             marker.chmod(0o600)
+            # retain the private one-shot worker restore guard in footprint accounting
+            guard = root / '.worker-current-restore-required.json'
+            guard.write_text('{}', encoding='utf-8')
+            guard.chmod(0o600)
             inventory = admission.validate_outer_tree(root, mountpoint, os.getuid())
-            self.assertEqual(inventory['entryCount'], 2)
+            self.assertEqual(inventory['entryCount'], 3)
+            guard.chmod(0o644)
+            with self.assertRaisesRegex(RuntimeError, 'Unexpected non-private fixture file'):
+                admission.validate_outer_tree(root, mountpoint, os.getuid())
+            guard.chmod(0o600)
             unexpected = root / 'plaintext.dump'
             unexpected.write_bytes(b'forbidden')
             unexpected.chmod(0o600)
             with self.assertRaisesRegex(RuntimeError, 'Unexpected fixture-root entry'):
                 admission.validate_outer_tree(root, mountpoint, os.getuid())
+
+    # verify exact flat reset-history inventory
+    def test_outer_tree_accepts_only_private_flat_reset_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o700)
+            mountpoint = root / 'mnt'
+            mountpoint.mkdir(mode=0o700)
+            receipt = root / admission.RESET_ADMISSION_NAME
+            receipt.write_text('{}', encoding='utf-8')
+            receipt.chmod(0o600)
+            cycle = '1' * 64
+            # create every allowed flat history member
+            for suffix in (
+                    'guard', 'prior-handoff', 'prior-admission', 'reset-admission',
+                    'reset-intent', 'reset-complete', 'restore-intent',
+                    'restored-handoff', 'verified-storage', 'completion', 'failure'):
+                member = root / f'.worker-current-restore-{cycle}-{suffix}.json'
+                member.write_text('{}', encoding='utf-8')
+                member.chmod(0o600)
+            inventory = admission.validate_outer_tree(root, mountpoint, os.getuid())
+            self.assertEqual(inventory['entryCount'], 13)
+            malformed = root / f'.worker-current-restore-{cycle}-unknown.json'
+            malformed.write_text('{}', encoding='utf-8')
+            malformed.chmod(0o600)
+            with self.assertRaisesRegex(RuntimeError, 'Unexpected fixture-root entry'):
+                admission.validate_outer_tree(root, mountpoint, os.getuid())
+
+    # verify reset-history inode hardening
+    def test_outer_tree_rejects_reset_history_links_and_broad_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o700)
+            mountpoint = root / 'mnt'
+            mountpoint.mkdir(mode=0o700)
+            receipt = root / admission.RESET_ADMISSION_NAME
+            receipt.write_text('{}', encoding='utf-8')
+            receipt.chmod(0o644)
+            with self.assertRaisesRegex(RuntimeError, 'non-private reset-history'):
+                admission.validate_outer_tree(root, mountpoint, os.getuid())
+            receipt.chmod(0o600)
+            linked = root / f'.worker-current-restore-{"2" * 64}-guard.json'
+            linked.symlink_to(receipt)
+            with self.assertRaisesRegex(RuntimeError, 'non-private reset-history'):
+                admission.validate_outer_tree(root, mountpoint, os.getuid())
+            linked.unlink()
+            os.link(receipt, linked)
+            with self.assertRaisesRegex(RuntimeError, 'non-private'):
+                admission.validate_outer_tree(root, mountpoint, os.getuid())
+
+    # verify bounded reset-history retention
+    def test_outer_tree_rejects_more_than_512_reset_history_cycles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o700)
+            mountpoint = root / 'mnt'
+            mountpoint.mkdir(mode=0o700)
+            # exceed the cycle bound with one member per cycle
+            for index in range(admission.MAX_RESTORE_HISTORY_CYCLES + 1):
+                cycle = f'{index:064x}'
+                member = root / f'.worker-current-restore-{cycle}-guard.json'
+                member.write_text('{}', encoding='utf-8')
+                member.chmod(0o600)
+            with self.assertRaisesRegex(RuntimeError, 'bounded inventory'):
+                admission.validate_outer_tree(root, mountpoint, os.getuid())
+
+    # verify the explicit reset cli surface
+    def test_cli_exposes_reset_without_caller_selected_authority_paths(self):
+        args = admission.parse_args([
+            'admit-reset', '--fixture-id', FIXTURE_ID,
+            '--copy-bytes', str(PLAN['copyBytes']),
+            '--backing-bytes', str(PLAN['backingBytes']),
+            '--other-peak-bytes', str(PLAN['otherPeakBytes']),
+        ])
+        self.assertEqual(args.phase, 'admit-reset')
+        self.assertEqual(set(vars(args)), {
+            'phase', 'fixture_id', 'copy_bytes', 'backing_bytes', 'other_peak_bytes',
+        })
 
     # verify private input reads
     def test_private_json_reader_rejects_links_and_broad_permissions(self):

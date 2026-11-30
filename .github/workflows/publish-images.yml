@@ -301,6 +301,10 @@ jobs:
           assert.equal(inspection.inspection.extractedFileBytes, true);
           assert.equal(inspection.inspection.provesElfArchitecture, true);
           NODE
+      - name: Boot the inspected native release images
+        if: needs.validate-release.outputs.generation == 'rust-v1'
+        timeout-minutes: 2
+        run: bash scripts/verify-native-runtime-image-startup.sh --publication
       - name: Publish validated selected ARM64 images
         env:
           RELEASE: ${{ needs.validate-release.outputs.release }}

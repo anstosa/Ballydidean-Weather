@@ -112,7 +112,7 @@ fn property_sensor_value(value: &ApiPropertySensorSnapshot) -> JsonValue {
             nullable(&value.channel, |channel| unsigned(*channel)),
         ),
         member("key", text(&value.key)),
-        member("model", text(&value.model)),
+        member("model", JsonValue::String(value.model.clone())),
         member("readings", ordered_number_record_value(&value.readings)),
     ]);
     JsonValue::Object(fields)
@@ -130,12 +130,18 @@ fn metadata_device_value(value: &ApiWeatherRecordMetadataDevice) -> JsonValue {
 /// preserves provider metadata order
 fn metadata_provider_value(value: &ApiWeatherRecordMetadataProvider) -> JsonValue {
     object([
-        ("dataset", nullable(&value.dataset, |dataset| text(dataset))),
+        (
+            "dataset",
+            nullable(&value.dataset, |units| JsonValue::String(units.clone())),
+        ),
         (
             "elevationM",
             nullable(&value.elevationM, |elevation| number(*elevation)),
         ),
-        ("gridCell", nullable(&value.gridCell, |cell| text(cell))),
+        (
+            "gridCell",
+            nullable(&value.gridCell, |units| JsonValue::String(units.clone())),
+        ),
         (
             "propertySensors",
             nullable(&value.propertySensors, |sensors| {
@@ -154,13 +160,20 @@ fn metadata_quality_value(value: &ApiWeatherRecordMetadataQuality) -> JsonValue 
         ),
         (
             "flags",
-            nullable(&value.flags, |flags| array(flags, |flag| text(flag))),
+            nullable(&value.flags, |flags| {
+                array(flags, |units| JsonValue::String(units.clone()))
+            }),
         ),
         (
             "interpolation",
-            nullable(&value.interpolation, |interpolation| text(interpolation)),
+            nullable(&value.interpolation, |units| {
+                JsonValue::String(units.clone())
+            }),
         ),
-        ("status", nullable(&value.status, |status| text(status))),
+        (
+            "status",
+            nullable(&value.status, |units| JsonValue::String(units.clone())),
+        ),
     ])
 }
 

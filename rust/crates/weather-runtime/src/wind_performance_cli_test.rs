@@ -1,6 +1,8 @@
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
+use std::rc::Rc;
 
 use weather_contracts::{
     CanonicalWeatherMetrics, ForecastAdjustmentMetric, ForecastAdjustmentRawForecastProvenance,
@@ -19,6 +21,11 @@ use crate::{
 const FIXTURE_BUNDLE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
 impl TemperaturePerformanceTargetValues for FixtureEnvironment {
+    /// Admit the complete finite fixture comparison population.
+    fn admits_js_locale(&self, _: &str) -> bool {
+        true
+    }
+
     /// keep unused locale ordering within the inert wind fixture
     fn compare_js_locale(&self, left: &str, right: &str) -> Ordering {
         left.cmp(right)
@@ -41,7 +48,7 @@ impl WindPerformanceCliValues for FixtureEnvironment {
     type Error = &'static str;
 
     /// share the original fixture command clock
-    fn capture_wind_performance_clock(&mut self) -> String {
+    fn capture_wind_performance_clock(&mut self) -> Result<String, Self::Error> {
         self.capture_generated_at()
     }
 
@@ -159,4 +166,55 @@ fn wind_performance_command_verifies_real_files_and_writes_thirteen_reviews() {
         text(&reviews[0], "pairIdentity").as_deref(),
         Some("windGustMps:001-024")
     );
+}
+
+/// Check the original syntactic refusal precedes clock capture and unmatched packages follow it.
+#[test]
+fn wind_performance_preflight_preserves_clock_order() {
+    let forecast_directory = forecast::FixtureDirectory::new();
+    let mut forecast_values = forecast::FixtureValues::complete_day(&forecast_directory);
+    let mut package_values = forecast_values.clone();
+    let (_adjustment_directory, mut adjustment_values) = adjustment::empty_package_fixture();
+    let forecast_path = forecast_directory.package_path();
+    let scratch = forecast_path.parent().expect("fixture repository root");
+    let mut writer = NativeRainPerformanceResultWriter::new(
+        scratch.to_path_buf(),
+        scratch.to_path_buf(),
+        scratch.to_path_buf(),
+        fs::metadata(scratch).expect("fixture metadata").uid(),
+    )
+    .expect("native wind output owner");
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut values = FixtureEnvironment::with_events(Rc::clone(&events));
+    let mut packages = RainPerformanceNativePackageValues::new(
+        &mut package_values,
+        &mut forecast_values,
+        &mut adjustment_values,
+    );
+    let invalid = ["rain-evaluate".to_owned()];
+    assert!(validate_wind_performance_command(&invalid).is_err());
+    assert!(
+        run_wind_performance_cli_with_native_packages(
+            &invalid,
+            &mut packages,
+            &mut values,
+            &mut writer,
+        )
+        .is_err()
+    );
+    assert!(events.borrow().is_empty());
+    let unmatched = ["wind-requalify".to_owned()];
+    assert!(validate_wind_performance_command(&unmatched).is_ok());
+    assert_eq!(
+        run_wind_performance_cli_with_native_packages(
+            &unmatched,
+            &mut packages,
+            &mut values,
+            &mut writer,
+        )
+        .expect_err("unmatched package pair")
+        .to_string(),
+        "wind requalification requires matched forecast and adjustment packages"
+    );
+    assert_eq!(*events.borrow(), ["clock"]);
 }

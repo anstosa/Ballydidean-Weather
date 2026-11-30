@@ -5,6 +5,7 @@ use std::{sync::Arc, time::Duration};
 use weather_edge::ForecastEvidenceMaterialCodec;
 use weather_worker::{TaskFailure, WorkerProcessFailure, WorkerProcessPhase};
 
+use crate::native_process_shutdown::queued_shutdown_before_optional_work;
 use crate::{
     LoadedWorkerRainServing, NativeApiMaintenanceCandidateFiles, NativeModelEvidenceValues,
     NativeOutboundHttp, NativePostgresWorkerPool, NativeWirePrimitives,
@@ -209,10 +210,22 @@ pub async fn run_composed_native_worker<Codec: ForecastEvidenceMaterialCodec>(
             Ok(NativeComposedWorkerResult::Once(trigger))
         }
         weather_worker::WorkerProcessStartResult::Running(process) => {
-            crate::run_native_worker_process(process, timer_events, shutdown)
-                .await
-                .map(NativeComposedWorkerResult::Running)
-                .map_err(NativeComposedWorkerError::Running)
+            let mut shutdown = std::pin::pin!(shutdown);
+            // let the driver deliver signals queued during the synchronous initial iteration
+            let stopping = queued_shutdown_before_optional_work(shutdown.as_mut()).await;
+            // drain admitted work without starting a fresh archive after a stop
+            if !stopping {
+                process.start_startup_backfill();
+            }
+            crate::run_native_worker_process(process, timer_events, async {
+                // do not poll a signal future already consumed by startup
+                if !stopping {
+                    shutdown.await;
+                }
+            })
+            .await
+            .map(NativeComposedWorkerResult::Running)
+            .map_err(NativeComposedWorkerError::Running)
         }
     }
 }

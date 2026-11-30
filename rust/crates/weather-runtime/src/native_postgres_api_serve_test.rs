@@ -12,9 +12,9 @@ use std::{
 use tokio::{runtime::Builder, sync::oneshot, task::LocalSet};
 use weather_api::{
     AdjustmentRevisionCaptureWitnessLoader, AdmittedAdjustmentRevisionCaptureWitness,
-    CanonicalInstant, WeatherApiStartupClock, WeatherApiStartupListenerConfiguration,
-    WeatherApiStartupLoadError, WeatherApiStartupPortError, WeatherApiStartupRuntimeLoader,
-    start_weather_api,
+    CanonicalInstant, FORECAST_OBSERVATION_INPUT_PATH, WeatherApiStartupClock,
+    WeatherApiStartupListenerConfiguration, WeatherApiStartupLoadError, WeatherApiStartupPortError,
+    WeatherApiStartupRuntimeLoader, start_weather_api,
 };
 use weather_contracts::{
     LoadedForecastAdjustmentRainRuntimeRegistryV1, LoadedForecastAdjustmentRuntimeV1,
@@ -35,8 +35,8 @@ use crate::{
     serve_started_native_postgres_api,
 };
 
-const EXPECTED_NOT_FOUND: &[u8] =
-    b"{\"error\":{\"code\":\"not_found\",\"message\":\"Endpoint not found\"}}";
+const EXPECTED_INVALID_QUERY: &[u8] =
+    b"{\"error\":{\"code\":\"invalid_query\",\"message\":\"Unsupported query parameter: extra\"}}";
 
 /// Supply only explicit fixture configuration values without consulting process state.
 struct ProcessEnvironment {
@@ -190,9 +190,9 @@ fn exchange(address: SocketAddr, request: &[u8]) -> Vec<u8> {
     response
 }
 
-/// Serve an unknown route, then prove connection, listener, request, and pool drain completion.
+/// Serve the Compose-private observation route, then prove listener and pool drain completion.
 #[test]
-fn native_postgres_api_serves_and_drains_without_database_connection() {
+fn native_postgres_api_routes_private_observation_before_database_connection() {
     let database_sentinel = TcpListener::bind(("127.0.0.1", 0)).expect("bind database sentinel");
     database_sentinel
         .set_nonblocking(true)
@@ -267,9 +267,12 @@ fn native_postgres_api_serves_and_drains_without_database_connection() {
         let (stop, stopped) = oneshot::channel();
         // publish shutdown only after the finite request has received its complete wire response
         let client = std::thread::spawn(move || {
+            let request = format!(
+                "GET {FORECAST_OBSERVATION_INPUT_PATH}?extra=1 HTTP/1.1\r\nHost: api\r\nConnection: close\r\n\r\n"
+            );
             let response = exchange(
                 public_address,
-                b"GET /api/v1/does-not-exist HTTP/1.1\r\nHost: api\r\nConnection: close\r\n\r\n",
+                request.as_bytes(),
             );
             let _ = stop.send(());
             response
@@ -296,10 +299,10 @@ fn native_postgres_api_serves_and_drains_without_database_connection() {
         .position(|window| window == b"\r\n\r\n")
         .expect("complete HTTP response head");
     let (head, body) = response.split_at(separator + 4);
-    assert!(head.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
-    assert_eq!(body, EXPECTED_NOT_FOUND);
+    assert!(head.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+    assert_eq!(body, EXPECTED_INVALID_QUERY);
     assert!(TcpStream::connect_timeout(&public_address, Duration::from_millis(250)).is_err());
-    // the unknown route completes before repository checkout, so the sentinel sees no PostgreSQL peer
+    // query validation completes before repository checkout, so the sentinel sees no PostgreSQL peer
     match database_sentinel.accept() {
         Err(error) if error.kind() == ErrorKind::WouldBlock => {}
         Ok(_) => panic!("lazy PostgreSQL pool unexpectedly opened a connection"),

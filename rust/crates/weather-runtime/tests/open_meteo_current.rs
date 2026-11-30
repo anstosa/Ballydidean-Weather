@@ -461,16 +461,26 @@ impl ScheduledRunFailureCommandPort for FixtureSession {
         &mut self,
         query: &FinalizeFailedIngestionQuery,
     ) -> Result<usize, Self::Error> {
+        // use predecessor failure evidence, not the symbolic error in place of its message
+        let (status, message) = match self.expected_failure_code.as_str() {
+            "provider_server_error" => (Some(503), "still unavailable"),
+            "provider_response_too_large" => {
+                (Some(200), "provider response exceeded the byte limit")
+            }
+            code => (None, code),
+        };
         assert_eq!(
             query.binds,
             [
                 FinalizeFailedIngestionBind::BigintText("run-1".to_owned()),
                 FinalizeFailedIngestionBind::BigintText(self.source_id.clone()),
                 FinalizeFailedIngestionBind::Count(self.expected_attempts),
-                FinalizeFailedIngestionBind::NullableJson(None),
+                FinalizeFailedIngestionBind::NullableJson(status.map(|code| {
+                    SerializedJson::admitted(format!(r#"{{"http_status":{code}}}"#))
+                })),
                 FinalizeFailedIngestionBind::Classification(self.expected_failure_classification,),
                 FinalizeFailedIngestionBind::Text(self.expected_failure_code.clone()),
-                FinalizeFailedIngestionBind::Text(self.expected_failure_code.clone()),
+                FinalizeFailedIngestionBind::Text(message.to_owned()),
             ]
         );
         self.trace.borrow_mut().push("failure-finalize".to_owned());
@@ -1078,19 +1088,21 @@ impl WorkerOpenMeteoForecastTransport for ForecastTransport {
         request: &weather_worker::ProviderRequest,
         weather: Weather,
         air_quality: AirQuality,
-    ) -> Result<OpenMeteoForecastPair, TaskFailure>
+    ) -> Result<OpenMeteoForecastPair, weather_worker::ScheduledProviderFailure>
     where
         Weather: FnOnce(
                 &mut Self::WeatherExchange,
-            )
-                -> Result<ProviderResponse<OpenMeteoForecastWeatherProduct>, TaskFailure>
-            + Send
+            ) -> Result<
+                ProviderResponse<OpenMeteoForecastWeatherProduct>,
+                weather_worker::ScheduledProviderFailure,
+            > + Send
             + 'static,
         AirQuality: FnOnce(
                 &mut Self::AirQualityExchange,
-            )
-                -> Result<ProviderResponse<OpenMeteoForecastAirQualityProduct>, TaskFailure>
-            + Send
+            ) -> Result<
+                ProviderResponse<OpenMeteoForecastAirQualityProduct>,
+                weather_worker::ScheduledProviderFailure,
+            > + Send
             + 'static,
     {
         self.evidence
@@ -1157,7 +1169,7 @@ struct DelegatedDispatcher {
 
 impl<Repository> WorkerScheduledSourceDispatcher<Repository> for DelegatedDispatcher {
     /// Retain the forecast routed around the current-only transport.
-    fn run_source<C: FnMut() -> i64>(
+    fn run_source_before_success<C: FnMut() -> i64>(
         &mut self,
         _repository: &mut Repository,
         source: &WorkerDueSource,
@@ -1172,6 +1184,7 @@ impl<Repository> WorkerScheduledSourceDispatcher<Repository> for DelegatedDispat
             .push((source.id.clone(), source.source_kind));
         Ok(SourceRunResult {
             attempts: 0,
+            completed_at_ms: None,
             reason: Some("delegated forecast fixture".to_owned()),
             record_count: 0,
             run_id: None,
@@ -1440,7 +1453,7 @@ struct IterationDispatcher {
 
 impl<Repository> WorkerScheduledSourceDispatcher<Repository> for IterationDispatcher {
     /// dispatch one actual provider plus bounded continuation fixtures
-    fn run_source<C: FnMut() -> i64>(
+    fn run_source_before_success<C: FnMut() -> i64>(
         &mut self,
         _repository: &mut Repository,
         source: &WorkerDueSource,
@@ -1495,6 +1508,7 @@ impl<Repository> WorkerScheduledSourceDispatcher<Repository> for IterationDispat
         let successful_at_ms = success_clock();
         Ok(SourceRunResult {
             attempts: 1,
+            completed_at_ms: None,
             reason: None,
             record_count: 1,
             run_id: Some("run-after".to_owned()),

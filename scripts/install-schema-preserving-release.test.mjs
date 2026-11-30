@@ -13,18 +13,18 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import test from "node:test";
-import { GIT_ADAPTER_VERSION } from "./predecessor-rust-transition-git.mjs";
 import {
   OFFLINE_BOOTSTRAP_ARTIFACT_VERSION,
   OFFLINE_BOOTSTRAP_LIVE_GATE,
   OFFLINE_BOOTSTRAP_REQUEST_VERSION,
-  prepareOfflineBootstrapFixture,
 } from "./predecessor-rust-transition-prepare.mjs";
+import { createGitTransitionRepository } from "./predecessor-rust-transition-test-helpers.mjs";
 
 const repoRoot = resolve(import.meta.dirname, "..");
 const installer = join(repoRoot, "scripts/install-schema-preserving-release.sh");
+const prepareCli = join(repoRoot, "scripts/predecessor-rust-transition-prepare.mjs");
 const controlSha = "6ea5cf5b770904bdfa557b29af2dd8899701d8f1b4a15b632f55ab5121032cbb";
 const release = "2026.11.03-3";
 
@@ -239,7 +239,7 @@ function bindPreparedFixtureTransition(artifact, input, transition, fixture) {
   assert.equal(artifact.eligibleForLiveInstallation, false);
   assert.equal(artifact.liveAuthorityVerified, false);
   assert.equal(artifact.liveGate, OFFLINE_BOOTSTRAP_LIVE_GATE);
-  assert.equal(artifact.gitEvidenceMode, "injected-test-fixture");
+  assert.equal(artifact.gitEvidenceMode, "git-object-database");
   assert.deepEqual(artifact.transition.predecessor, input.predecessor);
   assert.deepEqual(artifact.transition.target, input.target);
   assert.equal(artifact.transition.contractVersion, transition.contractVersion);
@@ -255,10 +255,11 @@ function bindPreparedFixtureTransition(artifact, input, transition, fixture) {
     input.predecessor.sourceEnvironmentSha256,
   );
   assert.equal(artifact.operatorBundle.manifestSha256, input.predecessor.bundleSha256);
-  assert.deepEqual(
-    artifact.operatorBundle.members.map((member) => member.path),
-    ["schema-preserving-release.mjs", "schema-preserving-release.sh"],
-  );
+  // bind every installed predecessor member to the artifact's exact byte digest
+  assert.deepEqual(artifact.operatorBundle.members, input.bundleFiles.map((file) => ({
+    path: basename(file.path),
+    sha256: hash(file.bytes),
+  })));
   assert.equal(input.predecessor.release, "2026.11.04-3");
   assert.equal(input.target.release, "2026.11.04-4");
   return { ...fixture, previousSha: artifact.operatorBundle.manifestSha256 };
@@ -481,6 +482,7 @@ test("prepared predecessor identity restores the exact installed authority after
     const transition = JSON.parse(await readFile(
       join(repoRoot, "scripts/predecessor-rust-transition.fixture.json"), "utf8",
     ));
+    const git = createGitTransitionRepository(fixture.root);
     const installed = join(fixture.operators, fixture.previousSha);
     const bundleFiles = await Promise.all(["mjs", "sh"].map(
       // preserve the actual installed predecessor bytes as repository-named inputs
@@ -500,6 +502,7 @@ test("prepared predecessor identity restores the exact installed authority after
       predecessor: {
         ...transition.predecessor,
         bundleSha256: JSON.parse(fixture.oldReceipt).bundleSha256,
+        commit: git.predecessorCommit,
         controlSha256: hash(controlBytes),
         installationReceiptSha256: hash(installationReceiptBytes),
         recoveryDropInSha256: hash(recoveryDropInBytes),
@@ -509,16 +512,38 @@ test("prepared predecessor identity restores the exact installed authority after
       recoveryDropInBytes,
       requestVersion: OFFLINE_BOOTSTRAP_REQUEST_VERSION,
       sourceEnvironmentBytes,
-      target: { ...transition.target, release: "2026.11.04-4" },
+      target: {
+        ...transition.target,
+        commit: git.targetCommit,
+        release: "2026.11.04-4",
+      },
     };
-    const transitionEvidence = {
-      ...transition,
-      adapterVersion: GIT_ADAPTER_VERSION,
-      evidenceMode: "injected-test-fixture",
-      predecessorCommit: transition.predecessor.commit,
-      targetCommit: transition.target.commit,
+    const requestPath = join(fixture.root, "offline-bootstrap-request.json");
+    const request = {
+      // encode the exact installed bundle privately for the real preparer CLI
+      bundleFiles: bundleFiles.map((file) => ({
+        bytesBase64: file.bytes.toString("base64"),
+        path: file.path,
+      })),
+      controlBase64: controlBytes.toString("base64"),
+      installationReceiptBase64: installationReceiptBytes.toString("base64"),
+      predecessor: preparationInput.predecessor,
+      recoveryDropInBase64: recoveryDropInBytes.toString("base64"),
+      requestVersion: preparationInput.requestVersion,
+      sourceEnvironmentBase64: sourceEnvironmentBytes.toString("base64"),
+      target: preparationInput.target,
     };
-    const artifact = prepareOfflineBootstrapFixture(preparationInput, transitionEvidence);
+    await writeFile(requestPath, `${JSON.stringify(request)}\n`, { mode: 0o600 });
+    await chmod(requestPath, 0o600);
+    assert.equal((await stat(requestPath)).mode & 0o777, 0o600);
+    const preparation = spawnSync(process.execPath, [prepareCli, requestPath], {
+      cwd: git.repository,
+      encoding: "utf8",
+    });
+    assert.equal(preparation.status, 0, preparation.stderr);
+    const artifact = JSON.parse(preparation.stdout);
+    assert.equal(artifact.transition.predecessor.commit, git.predecessorCommit);
+    assert.equal(artifact.transition.target.commit, git.targetCommit);
     const prepared = bindPreparedFixtureTransition(
       artifact,
       preparationInput,

@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   BACKEND_PERFORMANCE_DIRECT_BASELINE_VERSION,
   BACKEND_PERFORMANCE_DIRECT_TARGET_SELECTOR,
+  deriveBackendPerformanceDirectMetricTarget,
   deriveBackendPerformanceDirectTarget,
   writeBackendPerformanceDirectBaseline,
   writeBackendPerformanceDirectTarget,
@@ -65,6 +66,31 @@ function targetInput(runs = baselineRuns()) {
     contractVersion: "weather-backend-performance-direct-target-input/v1",
   };
 }
+
+// retain the exact selector for the physical lane without admitting its authority
+test("projects the existing matched metric selector independently of receipt authority", () => {
+  const runs = baselineRuns();
+  const rows = runs.map(
+    // retain one exact metric from each synthetic run
+    (run) => run.metrics[0],
+  );
+  assert.deepEqual(
+    deriveBackendPerformanceDirectMetricTarget(rows),
+    deriveBackendPerformanceDirectTarget(targetInput(runs), { now: () => FROZEN_AT }).metricTargets[0],
+  );
+  assert.throws(
+    // reject an incomplete cohort of observations
+    () => deriveBackendPerformanceDirectMetricTarget(rows.slice(0, 4)),
+    { code: "direct-target.baseline-count" },
+  );
+  const changed = structuredClone(rows);
+  changed[4].identity.unit = "microseconds";
+  assert.throws(
+    // reject unlike units without publishing a target
+    () => deriveBackendPerformanceDirectMetricTarget(changed),
+    { code: "direct-target.matched" },
+  );
+});
 
 // create one private temporary evidence directory
 async function privateDirectory() {

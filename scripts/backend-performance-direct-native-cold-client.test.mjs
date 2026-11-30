@@ -1,14 +1,23 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { PassThrough, Writable } from "node:stream";
 
 import {
   buildBackendPerformanceDirectNativeColdTunnelArguments,
+  createJsonLineTransport,
   runBackendPerformanceDirectNativeColdClient,
 } from "./backend-performance-direct-native-cold-client.mjs";
+import {
+  BACKEND_PERFORMANCE_DIRECT_EXCLUSIVE_PRESTART_PROOF_VERSION,
+} from "./backend-performance-direct-native-http-client.mjs";
 import { buildBackendPerformanceFunctionalSchedule } from
   "./backend-performance-functional-schedule.mjs";
 import { canonicalReceiptBytes, receiptSha256 } from
@@ -119,6 +128,50 @@ function startPacket(knownHostsFile, attemptId, fixtureId = "rust-rewrite-012345
   };
 }
 
+// create one exact non-database initial protocol packet
+function exclusiveStartPacket(
+  knownHostsFile,
+  attempt,
+  fixtureId = "rust-rewrite-0123456789abcdef",
+) {
+  return {
+    attemptId: attempt.attemptId,
+    fixtureId,
+    knownHostsFile,
+    preparationKind: attempt.stratum,
+    sourceReceiptSha256: "a".repeat(64),
+    type: "start",
+  };
+}
+
+// create one exact exclusive prestart proof
+function prestartProof(
+  attempt,
+  fixtureId = "rust-rewrite-0123456789abcdef",
+  overrides = {},
+) {
+  return {
+    attemptId: attempt.attemptId,
+    cleanupIdentitySha256: "b".repeat(64),
+    completedAt: "2026-11-27T00:00:00.000Z",
+    contractVersion: BACKEND_PERFORMANCE_DIRECT_EXCLUSIVE_PRESTART_PROOF_VERSION,
+    fixtureId,
+    openingPacketSha256: "1".repeat(64),
+    processIdentitySha256: "f".repeat(64),
+    profile: "api-web",
+    rawStartSha256: "2".repeat(64),
+    readyPacketSha256: "3".repeat(64),
+    sliceRecordSha256: "4".repeat(64),
+    sourceBindingSha256: "5".repeat(64),
+    sourceReceiptSha256: "a".repeat(64),
+    stratum: attempt.stratum,
+    webOrdinaryPagePrefetched: false,
+    webProductionMountsUsed: false,
+    webReadinessPaths: ["/api/v1/health"],
+    ...overrides,
+  };
+}
+
 // create one reviewed prepared packet
 function preparedPacket(
   attemptId,
@@ -140,6 +193,18 @@ function preparedPacket(
     fixtureId,
     sourceReceiptSha256: "a".repeat(64),
     type: "prepared",
+  };
+}
+
+// create one reviewed non-database prepared packet
+function exclusivePreparedPacket(
+  attempt,
+  fixtureId = "rust-rewrite-0123456789abcdef",
+  overrides = {},
+) {
+  return {
+    ...preparedPacket(attempt.attemptId, fixtureId, 3_000),
+    prestartProof: prestartProof(attempt, fixtureId, overrides),
   };
 }
 
@@ -216,6 +281,15 @@ test("runs one exact db-os-cold request through the reviewed protocol", async ()
     });
 
     assert.equal(terminal.type, "terminal");
+    assert.deepEqual(Object.keys(terminal).sort(), [
+      "attemptId",
+      "cleanup",
+      "coldProofSha256",
+      "contractVersion",
+      "controllerEvidence",
+      "result",
+      "type",
+    ]);
     assert.equal(terminal.result.status, "complete");
     assert.equal(terminal.result.nativeEligibility, "requires-external-proof-adjudication");
     assert.equal(terminal.result.operationReceipts[0].nativeEligible, false);
@@ -245,6 +319,134 @@ test("runs one exact db-os-cold request through the reviewed protocol", async ()
     ), ["prepare", "cleanup", "terminal"]);
     assert.equal(lineTransport.writes[0].attemptId, attempt.attemptId);
     assert.equal(lineTransport.writes[1].cleanupIdentitySha256, "b".repeat(64));
+  } finally {
+    await rm(fixture.directory, { force: true, recursive: true });
+  }
+});
+
+test("runs both exclusive non-database cold paths through the reviewed protocol", async () => {
+  const fixture = await knownHostsFixture();
+  try {
+    const cases = [
+      [attemptFor("application-cache-cold"), "application/json", '{"ok":true}'],
+      [attemptFor("process-pool-cold"), "text/html", "<!doctype html><html></html>"],
+    ];
+    // exercise one actual transport tunnel and fetch adapter path per source stratum
+    for (const [attempt, contentType, body] of cases) {
+      const prepared = exclusivePreparedPacket(attempt);
+      const lineTransport = transport([
+        exclusiveStartPacket(fixture.path, attempt),
+        prepared,
+        cleanedPacket(attempt.attemptId),
+      ]);
+      const tunnels = [];
+      let fetches = 0;
+      const terminal = await runBackendPerformanceDirectNativeColdClient(lineTransport, {
+        async closeTunnel(child) {
+          child.closed = true;
+        },
+        async fetch(url) {
+          fetches += 1;
+          assert.equal(String(url).startsWith("http://127.0.0.1:13001/"), true);
+          return new Response(body, {
+            headers: { "content-type": contentType },
+            status: 200,
+          });
+        },
+        monotonicMilliseconds: () => 1_000,
+        spawnTunnel(knownHostsFile, bridgeIpv4, remotePort) {
+          const child = { bridgeIpv4, closed: false, knownHostsFile, remotePort };
+          tunnels.push(child);
+          return child;
+        },
+        async waitTunnel() {},
+      });
+
+      assert.equal(terminal.result.status, "complete");
+      assert.equal(terminal.coldProofSha256, null);
+      assert.equal(terminal.preparationKind, attempt.stratum);
+      assert.equal(terminal.prestartProofSha256, receiptSha256(prepared.prestartProof));
+      assert.equal(
+        terminal.controllerEvidence.prestartProofSha256,
+        receiptSha256(prepared.prestartProof),
+      );
+      assert.equal(
+        terminal.result.preparationEvidence[0].sourceProofSha256,
+        receiptSha256(prepared.prestartProof),
+      );
+      assert.equal(fetches, 1);
+      assert.equal(tunnels.length, 1);
+      assert.equal(tunnels[0].remotePort, 3_000);
+      assert.equal(tunnels[0].closed, true);
+      assert.deepEqual(lineTransport.writes.map(
+        // retain the exact preparation cleanup terminal protocol order
+        (packet) => packet.type,
+      ), ["prepare", "cleanup", "terminal"]);
+    }
+  } finally {
+    await rm(fixture.directory, { force: true, recursive: true });
+  }
+});
+
+test("rejects mismatched non-database mode before preparation or fetch", async () => {
+  const fixture = await knownHostsFixture();
+  try {
+    const attempt = attemptFor("process-pool-cold");
+    const start = exclusiveStartPacket(fixture.path, attempt);
+    start.preparationKind = "application-cache-cold";
+    const lineTransport = transport([start]);
+    let fetches = 0;
+
+    await assert.rejects(
+      runBackendPerformanceDirectNativeColdClient(lineTransport, {
+        async fetch() {
+          fetches += 1;
+          return new Response("unused");
+        },
+      }),
+      { code: "native-cold-client.attempt" },
+    );
+    assert.equal(fetches, 0);
+    assert.deepEqual(lineTransport.writes, []);
+  } finally {
+    await rm(fixture.directory, { force: true, recursive: true });
+  }
+});
+
+test("rejects malformed prestart proof before fetch and retains cleanup", async () => {
+  const fixture = await knownHostsFixture();
+  try {
+    const attempt = attemptFor("application-cache-cold");
+    const lineTransport = transport([
+      exclusiveStartPacket(fixture.path, attempt),
+      exclusivePreparedPacket(attempt, "rust-rewrite-0123456789abcdef", {
+        webProductionMountsUsed: true,
+      }),
+      cleanedPacket(attempt.attemptId),
+    ]);
+    let fetches = 0;
+    const terminal = await runBackendPerformanceDirectNativeColdClient(lineTransport, {
+      async closeTunnel() {},
+      async fetch() {
+        fetches += 1;
+        return new Response("unused");
+      },
+      monotonicMilliseconds: () => 1_000,
+      spawnTunnel() {
+        assert.fail("must not open a tunnel for malformed prestart proof");
+      },
+    });
+
+    assert.equal(terminal.result.status, "stopped");
+    assert.equal(terminal.result.attempts[0].errorCategory, "process");
+    assert.equal(terminal.cleanup.status, "complete");
+    assert.equal(terminal.prestartProofSha256, null);
+    assert.equal(Object.hasOwn(terminal.controllerEvidence, "prestartProofSha256"), false);
+    assert.equal(fetches, 0);
+    assert.deepEqual(lineTransport.writes.map(
+      // retain cleanup before the stopped terminal packet
+      (packet) => packet.type,
+    ), ["prepare", "cleanup", "terminal"]);
   } finally {
     await rm(fixture.directory, { force: true, recursive: true });
   }
@@ -637,5 +839,198 @@ test("requires one canonical owner-private pinned known-hosts file", async () =>
     assert.deepEqual(lineTransport.writes, []);
   } finally {
     await rm(fixture.directory, { force: true, recursive: true });
+  }
+});
+
+// reject an incomplete final controller frame even when its JSON text is valid
+test("cold client stream refuses EOF without a complete LF frame", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const transport = createJsonLineTransport(input, output);
+  try {
+    const pending = transport.readLine(1_000);
+    input.end(Buffer.from('{"type":"cleaned"}', "utf8"));
+    await assert.rejects(pending, /incomplete controller frame/u);
+  } finally {
+    transport.close();
+    input.destroy();
+    output.destroy();
+  }
+});
+
+// preserve split UTF-8 frames and ordinary clean EOF through the actual stream owner
+test("cold client stream retains an exact complete fragmented frame", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const transport = createJsonLineTransport(input, output);
+  try {
+    const packet = { type: "cleaned", label: "café" };
+    const raw = Buffer.from(`${JSON.stringify(packet)}\n`, "utf8");
+    const split = raw.indexOf(0xc3) + 1;
+    const pending = transport.readLine(1_000);
+    input.write(raw.subarray(0, split));
+    input.end(raw.subarray(split));
+    assert.deepEqual(await pending, packet);
+    await assert.rejects(transport.readLine(1_000), /controller input is closed/u);
+    const chunks = [];
+    // retain one exact outbound JSON frame without ending the stream
+    output.on("data", (chunk) => chunks.push(chunk));
+    await transport.writeLine({ type: "terminal" });
+    assert.equal(Buffer.concat(chunks).toString("utf8"), '{"type":"terminal"}\n');
+  } finally {
+    transport.close();
+    input.destroy();
+    output.destroy();
+  }
+});
+
+// refuse a late replacement after a timed-out read
+test("cold client stream timeout is terminal for the input protocol", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const transport = createJsonLineTransport(input, output);
+  try {
+    await assert.rejects(transport.readLine(5), /controller packet timeout/u);
+    input.write('{"type":"cleaned"}\n');
+    await assert.rejects(transport.readLine(1_000), /controller packet timeout/u);
+  } finally {
+    transport.close();
+    input.destroy();
+    output.destroy();
+  }
+});
+
+// retain stream errors rather than leaving an unhandled error or pending reader
+test("cold client stream error closes the pending packet read", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const transport = createJsonLineTransport(input, output);
+  try {
+    const pending = transport.readLine(1_000);
+    input.destroy(new Error("injected controller stream failure"));
+    await assert.rejects(pending, /controller input stream failed/u);
+    await assert.rejects(transport.readLine(1_000), /controller input stream failed/u);
+  } finally {
+    transport.close();
+    input.destroy();
+    output.destroy();
+  }
+});
+
+// surface output write failures even when the writable emits a subsequent error event
+test("cold client stream refuses a broken output acknowledgement and later writes", async () => {
+  const input = new PassThrough();
+  const output = new Writable({
+    // fail one write through the actual writable error path
+    write(_chunk, _encoding, callback) {
+      const error = new Error("injected pipe failure");
+      error.code = "EPIPE";
+      callback(error);
+    },
+  });
+  const transport = createJsonLineTransport(input, output);
+  try {
+    const pendingRead = assert.rejects(transport.readLine(1_000), /controller output stream failed/u);
+    await assert.rejects(transport.writeLine({ type: "cleanup" }), /controller output stream failed/u);
+    await pendingRead;
+    await assert.rejects(transport.writeLine({ type: "terminal" }), /controller output stream failed/u);
+  } finally {
+    transport.close();
+    input.destroy();
+    output.destroy();
+  }
+});
+
+// reject malformed UTF-8 and oversized or excessive queued frames without parsing them
+test("cold client stream bounds and validates raw input framing", async () => {
+  const cases = [
+    [Buffer.from([0xff, 0x0a]), /not UTF-8/u],
+    [Buffer.alloc(24 * 1024 * 1024, 0x20), /byte bound/u],
+    [Buffer.from('{}\n{}\n{}\n'), /unexpected queued controller frame/u],
+    [Buffer.from([0xef, 0xbb, 0xbf, 0x7b, 0x7d, 0x0a]), /not JSON/u],
+  ];
+  // use fresh streams so every malformed capture reaches its own terminal boundary
+  for (const [raw, expected] of cases) {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const transport = createJsonLineTransport(input, output);
+    try {
+      const pending = transport.readLine(1_000);
+      input.write(raw);
+      await assert.rejects(pending, expected);
+    } finally {
+      transport.close();
+      input.destroy();
+      output.destroy();
+    }
+  }
+});
+
+// exercise the real CLI with an incomplete initial frame before any fixture or network action
+test("cold client CLI emits one terminal refusal for an unterminated controller packet", () => {
+  const script = new URL("./backend-performance-direct-native-cold-client.mjs", import.meta.url);
+  const child = spawnSync(process.execPath, [script.pathname], {
+    input: '{"type":"start"}',
+    encoding: "utf8",
+    maxBuffer: 1024 * 1024,
+    timeout: 5_000,
+  });
+  assert.ifError(child.error);
+  assert.equal(child.status, 1);
+  assert.equal(child.signal, null);
+  assert.equal(child.stderr, "");
+  const terminal = JSON.parse(child.stdout);
+  assert.deepEqual(terminal, {
+    code: "native-cold-client.protocol",
+    message: "incomplete controller frame at EOF",
+    status: "error",
+    type: "terminal",
+  });
+  assert.equal(child.stdout.trim().split("\n").length, 1);
+});
+
+// prove a real child keeps its cleanup acknowledgement read open over OS pipes
+test("cold protocol child waits for a delayed cleanup acknowledgement", { timeout: 5_000 }, async () => {
+  const moduleUrl = new URL("./backend-performance-direct-native-cold-client.mjs", import.meta.url);
+  const source = `
+    import { createJsonLineTransport } from ${JSON.stringify(moduleUrl.href)};
+    const transport = createJsonLineTransport(process.stdin, process.stdout);
+    try {
+      await transport.writeLine({type:"cleanup"});
+      const cleaned = await transport.readLine(1000);
+      await transport.writeLine({type:"terminal",cleaned});
+    } finally {
+      transport.close();
+    }
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "--eval", source], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const exited = once(child, "exit");
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const stderr = [];
+  // retain the child's bounded diagnostic stream for the exit assertion
+  child.stderr.on("data", (chunk) => stderr.push(chunk));
+  try {
+    const [cleanup] = await once(lines, "line");
+    assert.deepEqual(JSON.parse(cleanup), { type: "cleanup" });
+    await delay(50);
+    assert.equal(child.exitCode, null);
+    const terminal = once(lines, "line");
+    child.stdin.write('{"type":"cleaned"}\n');
+    const [raw] = await terminal;
+    assert.deepEqual(JSON.parse(raw), { type: "terminal", cleaned: { type: "cleaned" } });
+    const [code, signal] = await exited;
+    assert.equal(code, 0);
+    assert.equal(signal, null);
+    assert.equal(Buffer.concat(stderr).toString("utf8"), "");
+  } finally {
+    lines.close();
+    child.stdin.destroy();
+    // terminate only the exact test child if it failed before normal exit
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill();
+    }
+    await exited;
   }
 });

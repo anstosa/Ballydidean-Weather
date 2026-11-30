@@ -289,7 +289,7 @@ fn edge_base() -> &'static Url {
 }
 
 /// Render one digest in the shared lowercase hexadecimal alphabet.
-fn lower_hex(digest: [u8; 32]) -> String {
+pub(crate) fn lower_hex(digest: [u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut text = String::with_capacity(64);
 

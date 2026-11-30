@@ -544,6 +544,7 @@ pub fn validate_supplemental_public_station_range(
 }
 
 /// Execute a scheduled public station provider through the shared locked ingestion lifecycle.
+/// The dispatcher records last success after reporting this completion.
 pub fn run_scheduled_supplemental_public_station_source_after_lock<R, P, C, T>(
     source: &PublicStationScheduledSource,
     configuration: &SupplementalPublicStationScheduledConfiguration,
@@ -576,10 +577,10 @@ where
         || source.station_slug != configuration.station_slug
         || source.timezone != configuration.timezone
     {
-        let _source_completed_at_ms = clock();
         return Ok(skipped_source_result(
             &source.id,
             "source is not an active configured scheduled source",
+            Some(clock()),
         ));
     }
     let (adapter_version, endpoint) = supplemental_public_station_contract(source.adapter)
@@ -774,7 +775,7 @@ mod tests {
             &mut self,
             _: &mut (),
             completion: Completion,
-        ) -> Result<(), TaskFailure> {
+        ) -> Result<(), crate::ScheduledRunFailure> {
             assert_eq!(completion.run_id, "run-public");
             assert_eq!(completion.expected_checkpoint_version, Some(8));
             assert_eq!(completion.provider_cursor, Some(120_000));
@@ -792,6 +793,7 @@ mod tests {
             _: &mut (),
             _: &str,
             failure: &TaskFailure,
+            _provider_evidence: Option<&crate::ScheduledProviderFailureEvidence>,
         ) -> Result<(), TaskFailure> {
             panic!("unexpected public station failure: {:?}", failure.code)
         }
@@ -813,7 +815,7 @@ mod tests {
         fn fetch(
             &mut self,
             request: Self::Request,
-        ) -> Result<SupplementalPublicStationBatch, TaskFailure> {
+        ) -> Result<SupplementalPublicStationBatch, crate::ScheduledProviderFailure> {
             assert_eq!(request.window.start_ms, 120_000);
             assert_eq!(request.window.end_exclusive_ms, 180_000);
             assert_eq!(request.timezone, "UTC");
@@ -854,6 +856,7 @@ mod tests {
                 2,
                 "fixture-response".to_owned(),
             )
+            .map_err(Into::into)
         }
     }
 
@@ -893,19 +896,25 @@ mod tests {
         };
         let trace = std::cell::RefCell::new(Vec::new());
         let mut samples = [180_000, 181_000, 182_000].into_iter();
-        let result = run_scheduled_supplemental_public_station_source_after_lock(
+        // capture both the locked and reporting clocks
+        let mut clock = || {
+            trace.borrow_mut().push("clock");
+            samples.next().expect("fixture clock exhausted")
+        };
+        let mut result = run_scheduled_supplemental_public_station_source_after_lock(
             &source,
             &configuration,
             &mut ScheduleFixture(&trace),
             &mut ScheduleFixture(&trace),
-            &mut || {
-                trace.borrow_mut().push("clock");
-                samples.next().expect("fixture clock exhausted")
-            },
+            &mut clock,
             |_, start| Ok(start + 120_000),
         )
         .unwrap();
         assert_eq!(result.status, crate::SourceRunStatus::Succeeded);
+        assert_eq!(result.completed_at_ms, Some(181_000));
+        assert_eq!(result.successful_at_ms, None);
+        trace.borrow_mut().push("diagnostic");
+        crate::record_scheduled_source_success(&mut result, &mut clock);
         assert_eq!(result.successful_at_ms, Some(182_000));
         assert_eq!(
             trace.into_inner(),
@@ -919,6 +928,7 @@ mod tests {
                 "complete-commit",
                 "release",
                 "clock",
+                "diagnostic",
                 "clock",
             ]
         );

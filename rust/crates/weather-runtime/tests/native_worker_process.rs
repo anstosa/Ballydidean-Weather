@@ -1,5 +1,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -17,6 +19,33 @@ use weather_worker::{
 };
 
 type Trace = Rc<RefCell<Vec<String>>>;
+
+/// compare the installed argument refusal to the compiled predecessor command
+#[test]
+fn native_worker_argument_refusal_matches_original_process() {
+    let original = Command::new("node")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").expect("node search path"))
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../apps/worker/dist/worker.js"))
+        .arg("--watch")
+        .output()
+        .expect("original worker command");
+    let native = Command::new(env!("CARGO_BIN_EXE_weather-worker"))
+        .env_clear()
+        .arg("--watch")
+        .output()
+        .expect("native worker command");
+
+    assert_eq!(original.status.code(), Some(1));
+    assert_eq!(native.status.code(), original.status.code());
+    assert!(original.stdout.is_empty());
+    assert_eq!(native.stdout, original.stdout);
+    assert_eq!(
+        original.stderr,
+        b"worker supports only the optional --once flag\n"
+    );
+    assert_eq!(native.stderr, original.stderr);
+}
 
 #[derive(Clone)]
 struct FixtureConfiguration {
@@ -302,6 +331,8 @@ fn native_runtime_drives_one_retained_poll_then_drains_and_closes() {
         let WorkerProcessStartResult::Running(process) = result else {
             panic!("normal native worker should remain running");
         };
+        // admit ordinary backfill after the fixture confirms shutdown is not pending
+        process.start_startup_backfill();
 
         let report = tokio::time::timeout(
             Duration::from_secs(1),

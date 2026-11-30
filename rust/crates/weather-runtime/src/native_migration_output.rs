@@ -13,9 +13,9 @@ use serde::{
 };
 use weather_database::{
     BootstrapPublicStationReceipt, BootstrapSiteReceipt, BootstrapTideReceipt,
-    CheckedMigrationResult, DatabaseProcessConfigurationError, MigrationDigest,
-    MigrationSessionTimeouts, SensorBootstrapReceipt, load_current_process_database_configuration,
-    to_pool_configuration,
+    CheckedMigrationError, CheckedMigrationResult, DatabaseProcessConfigurationError,
+    MigrationDigest, MigrationSessionTimeouts, SensorBootstrapReceipt,
+    load_current_process_database_configuration, to_pool_configuration,
 };
 
 use crate::{
@@ -69,6 +69,14 @@ impl Display for NativeMigrationProcessError {
             Self::Environment(name) => write!(formatter, "{name} could not be read"),
             Self::DatabaseConfiguration(error) => Display::fmt(error, formatter),
             Self::Pool(error) => Display::fmt(error, formatter),
+            // keep the stable history failure from the shared planner
+            Self::Command(MigrationBootstrapPoolError::Command(
+                CheckedMigrationError::Planning(error),
+            )) => Display::fmt(error, formatter),
+            // keep the selected atomic bridge's rejection reason
+            Self::Command(MigrationBootstrapPoolError::Command(CheckedMigrationError::Atomic(
+                error,
+            ))) => Display::fmt(error, formatter),
             Self::Command(error) => write!(formatter, "migration command failed: {error:?}"),
             Self::Encode(_) => formatter.write_str("migration completion could not be encoded"),
             Self::Write(_) => formatter.write_str("migration completion could not be written"),
@@ -420,8 +428,57 @@ fn digest(value: &Option<MigrationDigest>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use weather_database::AtomicMigrationEvidence;
-    use weather_database::MigrationExecutionResult;
+    use weather_database::{
+        AtomicMigrationEvidence, AtomicMigrationMode, AtomicMigrationPlanningError,
+        MigrationExecutionResult,
+    };
+
+    /// keep the actionable checksum failure instead of an internal debug variant
+    #[test]
+    fn migration_planning_failure_keeps_the_predecessor_reason() {
+        let error = NativeMigrationProcessError::Command(MigrationBootstrapPoolError::Command(
+            CheckedMigrationError::Planning(
+                weather_database::MigrationPlanningError::ChecksumMismatch {
+                    name: "0023_forecast_product_read_index.sql".to_owned(),
+                },
+            ),
+        ));
+        assert_eq!(
+            error.to_string(),
+            "migration checksum mismatch: 0023_forecast_product_read_index.sql"
+        );
+    }
+
+    /// preserve each predecessor diagnostic when the applied bridge is incomplete
+    #[test]
+    fn atomic_bridge_rejections_keep_the_selected_predecessor_reason() {
+        // check the four distinct cli modes
+        for (mode, reason) in [
+            (
+                AtomicMigrationMode::Maintenance18To21,
+                "atomic maintenance v14 requires the exact 18-to-21 migration bridge",
+            ),
+            (
+                AtomicMigrationMode::Normal21To23,
+                "atomic normal forecast upgrade requires the exact 21-to-23 migration bridge",
+            ),
+            (
+                AtomicMigrationMode::Direct18To23,
+                "atomic direct migration requires the exact 18-to-23 revised migration bridge",
+            ),
+            (
+                AtomicMigrationMode::Direct18To23Index600,
+                "atomic direct index-600 migration requires the exact 18-to-23 revised migration bridge",
+            ),
+        ] {
+            let error = NativeMigrationProcessError::Command(MigrationBootstrapPoolError::Command(
+                CheckedMigrationError::Atomic(AtomicMigrationPlanningError::ExactBridgeRequired(
+                    mode,
+                )),
+            ));
+            assert_eq!(error.to_string(), reason);
+        }
+    }
 
     /// build one complete receipt fixture without opening a database
     fn completion(evidence: Option<AtomicMigrationEvidence>) -> NativeMigrationCompletion {

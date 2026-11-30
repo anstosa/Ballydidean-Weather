@@ -67,6 +67,11 @@ impl ForecastTrainingPackageRowTime for FixtureValues {
 }
 
 impl TemperaturePerformanceTargetValues for FixtureValues {
+    /// Admit the complete finite fixture comparison population.
+    fn admits_js_locale(&self, _: &str) -> bool {
+        true
+    }
+
     /// use lexical fixture ordering for the injected javascript locale effect
     fn compare_js_locale(&self, left: &str, right: &str) -> Ordering {
         left.cmp(right)
@@ -287,6 +292,57 @@ fn target_rejects_duplicate_and_nonfinite_station_values() {
     assert_eq!(
         error,
         TemperaturePerformanceTargetError::InvalidStationValue
+    );
+}
+
+/// A singleton needs no collation; multiple unsupported revision strings fail closed.
+#[test]
+fn target_refuses_unproved_locale_only_when_comparison_is_needed() {
+    let receipt = Some("2026-09-14T07:01:00.000Z");
+    let forecast_rows = vec![
+        station_row("tempest-64255", 30.0, receipt, "tempest-é", "fp-tempest"),
+        station_row(
+            "ambient-maxweather",
+            10.0,
+            receipt,
+            "maxweather",
+            "fp-maxweather",
+        ),
+        station_row("ambient-merlin", 20.0, receipt, "merlin", "fp-merlin"),
+    ];
+    let mut revision_rows = vec![revision_row(
+        "tempest-64255",
+        "tempest-é",
+        "fp-tempest",
+        VALID_AT,
+        "2026-09-14T07:12:00.000Z",
+    )];
+    let mut values = crate::NativeTemperaturePerformanceValues::new().expect("pinned calendar");
+    let target = derive_temperature_performance_target(
+        &forecast_rows,
+        VALID_AT,
+        &revision_rows,
+        &mut values,
+    )
+    .expect("singleton unicode revision needs no comparison");
+    assert_eq!(target.target, Some(20.0));
+    assert!(target.target_identity.is_some());
+    revision_rows.push(revision_row(
+        "ambient-merlin",
+        "merlin",
+        "fp-merlin",
+        VALID_AT,
+        "2026-09-14T07:10:00.000Z",
+    ));
+    assert_eq!(
+        derive_temperature_performance_target(
+            &forecast_rows,
+            VALID_AT,
+            &revision_rows,
+            &mut values
+        )
+        .unwrap_err(),
+        TemperaturePerformanceTargetError::UnsupportedCollation
     );
 }
 

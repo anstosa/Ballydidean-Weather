@@ -34,7 +34,7 @@ pub struct NativeWorkerProviderTerminal;
 
 impl<Repository> WorkerScheduledSourceDispatcher<Repository> for NativeWorkerProviderTerminal {
     /// Reject a typed source which escaped its selected family route.
-    fn run_source<Clock: FnMut() -> i64>(
+    fn run_source_before_success<Clock: FnMut() -> i64>(
         &mut self,
         _repository: &mut Repository,
         _source: &WorkerDueSource,
@@ -125,7 +125,7 @@ where
     <Database::Session as ScheduledRunFailureCommandPort>::Error: Display,
 {
     /// Route each typed due source into its already-established scheduler owner.
-    fn run_source<Clock: FnMut() -> i64>(
+    fn run_source_before_success<Clock: FnMut() -> i64>(
         &mut self,
         repository: &mut WorkerIterationDatabaseRepository<'a, Database, Values>,
         source: &WorkerDueSource,
@@ -135,24 +135,26 @@ where
         match source {
             WorkerDueSource::Ambient(_) => self.ambient.as_mut().map_or_else(
                 || Err(provider_failure("provider_unavailable")),
-                |dispatcher| dispatcher.run_source(repository, source, clock),
+                |dispatcher| dispatcher.run_source_before_success(repository, source, clock),
             ),
             WorkerDueSource::Ecowitt(_) => self.ecowitt.as_mut().map_or_else(
                 || Err(provider_failure("provider_unavailable")),
-                |dispatcher| dispatcher.run_source(repository, source, clock),
+                |dispatcher| dispatcher.run_source_before_success(repository, source, clock),
             ),
             WorkerDueSource::NoaaTide(_) => self.noaa.as_mut().map_or_else(
                 || Err(provider_failure("provider_unavailable")),
-                |dispatcher| dispatcher.run_source(repository, source, clock),
+                |dispatcher| dispatcher.run_source_before_success(repository, source, clock),
             ),
-            WorkerDueSource::OpenMeteo(_) => self.open_meteo.run_source(repository, source, clock),
+            WorkerDueSource::OpenMeteo(_) => self
+                .open_meteo
+                .run_source_before_success(repository, source, clock),
             WorkerDueSource::PublicStation(_) => self.supplemental.as_mut().map_or_else(
                 || Err(provider_failure("provider_unavailable")),
-                |dispatcher| dispatcher.run_source(repository, source, clock),
+                |dispatcher| dispatcher.run_source_before_success(repository, source, clock),
             ),
             WorkerDueSource::Tempest(_) => self.tempest.as_mut().map_or_else(
                 || Err(provider_failure("provider_unavailable")),
-                |dispatcher| dispatcher.run_source(repository, source, clock),
+                |dispatcher| dispatcher.run_source_before_success(repository, source, clock),
             ),
             WorkerDueSource::Unconfigured(_) => {
                 Err(provider_failure("native_provider_route_missing"))

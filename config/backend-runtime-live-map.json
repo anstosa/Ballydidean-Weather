@@ -14376,6 +14376,13 @@
       "rootEntryId": "package-script:apps/worker/package.json#weather:forecast-adjustment:bundle"
     },
     {
+      "artifactIds": [],
+      "contextId": "runtime-context:blueberry-compose:package-script:apps/worker/package.json#weather:forecast-adjustment:bundle#image=server",
+      "entryId": "private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "id": "runtime-binding:runtime-context:blueberry-compose:package-script:apps/worker/package.json#weather:forecast-adjustment:bundle#image=server:private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "rootEntryId": "package-script:apps/worker/package.json#weather:forecast-adjustment:bundle"
+    },
+    {
       "artifactIds": [
         "artifact:container-file:import:apps/worker/src/forecast-adjustment-evaluate-retained-cli.ts#0"
       ],
@@ -14724,6 +14731,13 @@
       "contextId": "runtime-context:blueberry-compose:package-script:apps/worker/package.json#weather:forecast-adjustment:evaluate-retained#image=server",
       "entryId": "package-script:apps/worker/package.json#weather:forecast-adjustment:evaluate-retained",
       "id": "runtime-binding:runtime-context:blueberry-compose:package-script:apps/worker/package.json#weather:forecast-adjustment:evaluate-retained#image=server:package-script:apps/worker/package.json#weather:forecast-adjustment:evaluate-retained",
+      "rootEntryId": "package-script:apps/worker/package.json#weather:forecast-adjustment:evaluate-retained"
+    },
+    {
+      "artifactIds": [],
+      "contextId": "runtime-context:blueberry-compose:package-script:apps/worker/package.json#weather:forecast-adjustment:evaluate-retained#image=server",
+      "entryId": "private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "id": "runtime-binding:runtime-context:blueberry-compose:package-script:apps/worker/package.json#weather:forecast-adjustment:evaluate-retained#image=server:private-command:scripts/forecast-adjustment-evidence-operator.sh",
       "rootEntryId": "package-script:apps/worker/package.json#weather:forecast-adjustment:evaluate-retained"
     },
     {
@@ -15078,6 +15092,13 @@
       "rootEntryId": "package-script:apps/worker/package.json#weather:forecast-adjustment:evaluate"
     },
     {
+      "artifactIds": [],
+      "contextId": "runtime-context:blueberry-compose:package-script:apps/worker/package.json#weather:forecast-adjustment:evaluate#image=server",
+      "entryId": "private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "id": "runtime-binding:runtime-context:blueberry-compose:package-script:apps/worker/package.json#weather:forecast-adjustment:evaluate#image=server:private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "rootEntryId": "package-script:apps/worker/package.json#weather:forecast-adjustment:evaluate"
+    },
+    {
       "artifactIds": [
         "artifact:container-file:import:apps/worker/src/forecast-adjustment-evidence-cli.ts#0"
       ],
@@ -15426,6 +15447,13 @@
       "contextId": "runtime-context:blueberry-compose:package-script:apps/worker/package.json#weather:forecast-adjustment:evidence#image=server",
       "entryId": "package-script:apps/worker/package.json#weather:forecast-adjustment:evidence",
       "id": "runtime-binding:runtime-context:blueberry-compose:package-script:apps/worker/package.json#weather:forecast-adjustment:evidence#image=server:package-script:apps/worker/package.json#weather:forecast-adjustment:evidence",
+      "rootEntryId": "package-script:apps/worker/package.json#weather:forecast-adjustment:evidence"
+    },
+    {
+      "artifactIds": [],
+      "contextId": "runtime-context:blueberry-compose:package-script:apps/worker/package.json#weather:forecast-adjustment:evidence#image=server",
+      "entryId": "private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "id": "runtime-binding:runtime-context:blueberry-compose:package-script:apps/worker/package.json#weather:forecast-adjustment:evidence#image=server:private-command:scripts/forecast-adjustment-evidence-operator.sh",
       "rootEntryId": "package-script:apps/worker/package.json#weather:forecast-adjustment:evidence"
     },
     {
@@ -16027,6 +16055,13 @@
       "contextId": "runtime-context:blueberry-compose:package-script:apps/worker/package.json#weather:forecast-adjustment:performance#image=server",
       "entryId": "package-script:apps/worker/package.json#weather:forecast-adjustment:performance",
       "id": "runtime-binding:runtime-context:blueberry-compose:package-script:apps/worker/package.json#weather:forecast-adjustment:performance#image=server:package-script:apps/worker/package.json#weather:forecast-adjustment:performance",
+      "rootEntryId": "package-script:apps/worker/package.json#weather:forecast-adjustment:performance"
+    },
+    {
+      "artifactIds": [],
+      "contextId": "runtime-context:blueberry-compose:package-script:apps/worker/package.json#weather:forecast-adjustment:performance#image=server",
+      "entryId": "private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "id": "runtime-binding:runtime-context:blueberry-compose:package-script:apps/worker/package.json#weather:forecast-adjustment:performance#image=server:private-command:scripts/forecast-adjustment-evidence-operator.sh",
       "rootEntryId": "package-script:apps/worker/package.json#weather:forecast-adjustment:performance"
     },
     {
@@ -18324,6 +18359,13 @@
     },
     {
       "artifactIds": [],
+      "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:bundle#image=server",
+      "entryId": "private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:bundle#image=server:private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "rootEntryId": "package-script:package.json#weather:forecast-adjustment:bundle"
+    },
+    {
+      "artifactIds": [],
       "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:bundle#image=web",
       "entryId": "import:apps/worker/src/forecast-adjustment-bundle-cli.ts",
       "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:bundle#image=web:import:apps/worker/src/forecast-adjustment-bundle-cli.ts",
@@ -18595,6 +18637,13 @@
       "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:bundle#image=web",
       "entryId": "package-script:package.json#weather:forecast-adjustment:bundle",
       "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:bundle#image=web:package-script:package.json#weather:forecast-adjustment:bundle",
+      "rootEntryId": "package-script:package.json#weather:forecast-adjustment:bundle"
+    },
+    {
+      "artifactIds": [],
+      "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:bundle#image=web",
+      "entryId": "private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:bundle#image=web:private-command:scripts/forecast-adjustment-evidence-operator.sh",
       "rootEntryId": "package-script:package.json#weather:forecast-adjustment:bundle"
     },
     {
@@ -18950,6 +18999,13 @@
     },
     {
       "artifactIds": [],
+      "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evaluate-retained#image=server",
+      "entryId": "private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evaluate-retained#image=server:private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "rootEntryId": "package-script:package.json#weather:forecast-adjustment:evaluate-retained"
+    },
+    {
+      "artifactIds": [],
       "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evaluate-retained#image=web",
       "entryId": "import:apps/worker/src/forecast-adjustment-evaluate-retained-cli.ts",
       "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evaluate-retained#image=web:import:apps/worker/src/forecast-adjustment-evaluate-retained-cli.ts",
@@ -19221,6 +19277,13 @@
       "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evaluate-retained#image=web",
       "entryId": "package-script:package.json#weather:forecast-adjustment:evaluate-retained",
       "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evaluate-retained#image=web:package-script:package.json#weather:forecast-adjustment:evaluate-retained",
+      "rootEntryId": "package-script:package.json#weather:forecast-adjustment:evaluate-retained"
+    },
+    {
+      "artifactIds": [],
+      "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evaluate-retained#image=web",
+      "entryId": "private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evaluate-retained#image=web:private-command:scripts/forecast-adjustment-evidence-operator.sh",
       "rootEntryId": "package-script:package.json#weather:forecast-adjustment:evaluate-retained"
     },
     {
@@ -19576,6 +19639,13 @@
     },
     {
       "artifactIds": [],
+      "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evaluate#image=server",
+      "entryId": "private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evaluate#image=server:private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "rootEntryId": "package-script:package.json#weather:forecast-adjustment:evaluate"
+    },
+    {
+      "artifactIds": [],
       "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evaluate#image=web",
       "entryId": "import:apps/worker/src/forecast-adjustment-evaluate-cli.ts",
       "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evaluate#image=web:import:apps/worker/src/forecast-adjustment-evaluate-cli.ts",
@@ -19847,6 +19917,13 @@
       "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evaluate#image=web",
       "entryId": "package-script:package.json#weather:forecast-adjustment:evaluate",
       "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evaluate#image=web:package-script:package.json#weather:forecast-adjustment:evaluate",
+      "rootEntryId": "package-script:package.json#weather:forecast-adjustment:evaluate"
+    },
+    {
+      "artifactIds": [],
+      "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evaluate#image=web",
+      "entryId": "private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evaluate#image=web:private-command:scripts/forecast-adjustment-evidence-operator.sh",
       "rootEntryId": "package-script:package.json#weather:forecast-adjustment:evaluate"
     },
     {
@@ -20202,6 +20279,13 @@
     },
     {
       "artifactIds": [],
+      "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evidence#image=server",
+      "entryId": "private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evidence#image=server:private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "rootEntryId": "package-script:package.json#weather:forecast-adjustment:evidence"
+    },
+    {
+      "artifactIds": [],
       "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evidence#image=web",
       "entryId": "import:apps/worker/src/forecast-adjustment-evidence-cli.ts",
       "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evidence#image=web:import:apps/worker/src/forecast-adjustment-evidence-cli.ts",
@@ -20473,6 +20557,13 @@
       "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evidence#image=web",
       "entryId": "package-script:package.json#weather:forecast-adjustment:evidence",
       "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evidence#image=web:package-script:package.json#weather:forecast-adjustment:evidence",
+      "rootEntryId": "package-script:package.json#weather:forecast-adjustment:evidence"
+    },
+    {
+      "artifactIds": [],
+      "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evidence#image=web",
+      "entryId": "private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:evidence#image=web:private-command:scripts/forecast-adjustment-evidence-operator.sh",
       "rootEntryId": "package-script:package.json#weather:forecast-adjustment:evidence"
     },
     {
@@ -21078,6 +21169,13 @@
     },
     {
       "artifactIds": [],
+      "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:performance#image=server",
+      "entryId": "private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:performance#image=server:private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "rootEntryId": "package-script:package.json#weather:forecast-adjustment:performance"
+    },
+    {
+      "artifactIds": [],
       "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:performance#image=web",
       "entryId": "import:apps/worker/src/forecast-adjustment-performance-cli.ts",
       "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:performance#image=web:import:apps/worker/src/forecast-adjustment-performance-cli.ts",
@@ -21549,6 +21647,13 @@
       "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:performance#image=web",
       "entryId": "package-script:package.json#weather:forecast-adjustment:performance",
       "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:performance#image=web:package-script:package.json#weather:forecast-adjustment:performance",
+      "rootEntryId": "package-script:package.json#weather:forecast-adjustment:performance"
+    },
+    {
+      "artifactIds": [],
+      "contextId": "runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:performance#image=web",
+      "entryId": "private-command:scripts/forecast-adjustment-evidence-operator.sh",
+      "id": "runtime-binding:runtime-context:blueberry-compose:package-script:package.json#weather:forecast-adjustment:performance#image=web:private-command:scripts/forecast-adjustment-evidence-operator.sh",
       "rootEntryId": "package-script:package.json#weather:forecast-adjustment:performance"
     },
     {

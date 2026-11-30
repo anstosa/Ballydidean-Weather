@@ -44,14 +44,15 @@ use weather_database::{
     EcmwfTemperatureCanaryReadBind, EcmwfTemperatureCanaryReadPort,
     EcmwfTemperatureCanarySidecarHoursReadPlan, EcmwfTemperatureCanarySidecarRunReadPlan,
     EcmwfTemperatureCanaryStatusReadPlan, EcmwfTemperatureCanaryStatusReadRow,
-    ForecastObservationInputDbRow, ForecastObservationInputReadPlan, ForecastPressureContextPlan,
-    ForecastProvenancePlan, ForecastReadPlan, ForecastRuntimeProvenanceRow,
-    HealthLatestWorkerHeartbeatReadPlan, HealthLatestWorkerHeartbeatRow,
-    HealthMigrationLedgerReadPlan, HealthPingReadPlan, HistoryReadPlan, LIST_ACTIVE_SITES_SQL,
-    ListActiveSitesQuery, MaintenancePublicationBind, MaintenancePublicationPlan, MigrationDigest,
-    MigrationScript, RainAdjustmentRunReadPlan, RainAdjustmentRunReadRow,
-    RainCollectionStatusReadPlan, RainCollectionStatusReadRow, RainServingReadBind,
-    RainServingReadPort, Sha256Digest, StoredEcmwfCanaryRun, TideReadPlan, TrendReadPlan,
+    FORECAST_OBSERVATION_INPUT_SQL, ForecastObservationInputDbRow,
+    ForecastObservationInputReadPlan, ForecastPressureContextPlan, ForecastProvenancePlan,
+    ForecastReadPlan, ForecastRuntimeProvenanceRow, HealthLatestWorkerHeartbeatReadPlan,
+    HealthLatestWorkerHeartbeatRow, HealthMigrationLedgerReadPlan, HealthPingReadPlan,
+    HistoryReadPlan, LIST_ACTIVE_SITES_SQL, ListActiveSitesQuery, MaintenancePublicationBind,
+    MaintenancePublicationPlan, MigrationDigest, MigrationScript, RainAdjustmentRunReadPlan,
+    RainAdjustmentRunReadRow, RainCollectionStatusReadPlan, RainCollectionStatusReadRow,
+    RainServingReadBind, RainServingReadPort, Sha256Digest, StoredEcmwfCanaryRun, TideReadPlan,
+    TrendReadPlan,
 };
 use weather_runtime::{
     AdmittedHealthMigrationArtifacts, ApiReadPoolLease, ApiReadSessionDisposition,
@@ -80,6 +81,9 @@ const FROM: &str = "2026-09-07T12:00:00.000Z";
 const TO: &str = "2026-09-09T00:00:00.000Z";
 const RECENT_ERROR_STATE_SHA256: &str =
     "03a38e418a1a7fd5334fb5a9faa1f81ec2633817582888c12db76eff0d24511d";
+// the retained node decision hashes sorted json including its terminal newline
+const TEMPERATURE_DECISION_STATE_SHA256: &str =
+    "3875bedc47accebd7b905a4ceea7ad33ba8777dd97512d69b72342b6c3a8c72c";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FixtureError;
@@ -501,9 +505,29 @@ impl WeatherServicePostgresReadPort for FixtureDatabase {
     /// Return decoded private projection rows for the exact supplied plan.
     fn query_forecast_observation_input(
         &mut self,
-        _plan: &ForecastObservationInputReadPlan,
+        plan: &ForecastObservationInputReadPlan,
     ) -> Result<Vec<ForecastObservationInputDbRow>, Self::Error> {
-        Ok(Vec::new())
+        // record the exact fixed-site statement on the checked-out API client
+        if let Some(events) = &self.api_pool_events {
+            events
+                .borrow_mut()
+                .push(ApiPoolEvent::Query(plan.sql, plan.binds.len()));
+        }
+        assert_eq!(plan.sql, FORECAST_OBSERVATION_INPUT_SQL);
+        // preserve injected statement failures before returning fixture rows
+        if let Some(error) = self.active_failure {
+            return Err(error);
+        }
+        Ok(vec![ForecastObservationInputDbRow {
+            projection_from: JsDateOrString::String(
+                "2026-09-07T07:00:00.000Z".encode_utf16().collect(),
+            ),
+            query_from: JsDateOrString::String("2026-09-06T17:43:00.000Z".encode_utf16().collect()),
+            record: None,
+            site_slug: "ballydidean".to_owned(),
+            through: JsDateOrString::String(SIDECAR_AS_OF.encode_utf16().collect()),
+            timezone: "America/Los_Angeles".to_owned(),
+        }])
     }
 
     /// Execute or fail the connectivity gate and record exact ordering.
@@ -982,13 +1006,14 @@ fn public_and_private_repositories_share_one_pool() {
     assert!(reads.into_pool().attempts.borrow().is_empty());
 }
 
-/// Execute sidecar and status through exact typed plans while retaining the state digest.
+/// Execute exact read plans and distinguish storage and response digests.
 #[test]
-fn executes_temperature_reads_with_independent_cutoffs() {
+fn native_temperature_sidecar_separates_storage_and_decision_hashes() {
+    let (storage_digest, decision_digest) = temperature_digest_node_oracle();
     let mut repository = PostgresWeatherServiceRepository::new(
         FixtureDatabase::default(),
         FixtureExternal {
-            temperature_digest: Some(Sha256Digest::admitted(temperature_digest_node_oracle())),
+            temperature_digest: Some(Sha256Digest::admitted(storage_digest)),
             ..FixtureExternal::default()
         },
     );
@@ -1014,10 +1039,7 @@ fn executes_temperature_reads_with_independent_cutoffs() {
         material.sidecar.hours[0].rawRelativeHumidityPercent,
         Nullable::Null
     );
-    assert_eq!(
-        material.recent_error_state_sha256,
-        RECENT_ERROR_STATE_SHA256
-    );
+    assert_eq!(material.recent_error_state_sha256, decision_digest);
     assert_eq!(
         projected_status.stateStatus,
         EcmwfTemperatureCanaryStatusStateStatusEnum::Cold
@@ -1079,7 +1101,10 @@ fn rejects_temperature_state_digest_mismatch_before_hours() {
         to: TO.to_owned(),
     });
 
-    assert_eq!(result, Err(weather_api::ServiceRepositoryError));
+    assert_eq!(
+        result,
+        Err(weather_api::ServiceRepositoryError::UNAVAILABLE)
+    );
     assert!(repository.database().sidecar_hours_plan.is_none());
     assert_eq!(
         repository.external().digested_temperature_states,
@@ -1526,7 +1551,7 @@ fn health_order_node_oracle() -> String {
 }
 
 /// Hash the exact generated cold state through the ordinary Node digest owner.
-fn temperature_digest_node_oracle() -> String {
+fn temperature_digest_node_oracle() -> (String, String) {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/api-repository-temperature-digest-node-oracle.mjs");
     let output = Command::new("node")
@@ -1538,12 +1563,14 @@ fn temperature_digest_node_oracle() -> String {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let digest = String::from_utf8(output.stdout)
-        .expect("Node temperature digest oracle must emit UTF-8")
-        .trim()
-        .to_owned();
-    assert_eq!(digest, RECENT_ERROR_STATE_SHA256);
-    digest
+    let stdout =
+        String::from_utf8(output.stdout).expect("Node temperature digest oracle must emit UTF-8");
+    let digests = stdout.lines().collect::<Vec<_>>();
+    assert_eq!(
+        digests,
+        [RECENT_ERROR_STATE_SHA256, TEMPERATURE_DECISION_STATE_SHA256]
+    );
+    (digests[0].to_owned(), digests[1].to_owned())
 }
 
 /// Build one health repository from the production local artifact identities.

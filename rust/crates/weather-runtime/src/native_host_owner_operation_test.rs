@@ -1,32 +1,23 @@
+use std::{path::Path, process::Command};
+
 use weather_contracts::JsonValue;
-use weather_edge::{ArchiveWirePrimitives, RevisionArchiveCanonicalCodec};
+use weather_edge::ArchiveWirePrimitives;
+
+#[path = "../tests/support/native_owner_operation_result_fixture.rs"]
+mod fixture;
 
 use super::{
     NativeHostOwnerOperationKind, access_burn_sql, project_native_host_owner_operation_result,
 };
 use crate::NativeWirePrimitives;
-use crate::native_maintenance_retirement_files_v2::format_digest;
 
 const AT: &str = "2026-11-25T12:00:00.000Z";
 
 /// Project all three genuine result grammars into canonical response bytes.
 #[test]
 fn owner_result_projection_closes_access_terminal_and_retirement() {
-    let native = native_access();
-    let native_sha256 = required_text(&native, "accessSha256");
-    let access = object(vec![
-        ("state", string("burned")),
-        ("nativeAccessSha256", string(&native_sha256)),
-        ("nativeAccess", native),
-        ("localAccessSha256", string(&hash('9'))),
-        (
-            "contractVersion",
-            string("adjustment-confirmation-access-burn-result/v3"),
-        ),
-    ]);
-    let access_input = NativeWirePrimitives
-        .encode_ordered_json(&access)
-        .expect("encode access fixture");
+    let access_input = fixture::access_result();
+    let access = decode_fixture(&access_input);
     let access_result = project_native_host_owner_operation_result(
         NativeHostOwnerOperationKind::Access,
         &access_input,
@@ -39,41 +30,20 @@ fn owner_result_projection_closes_access_terminal_and_retirement() {
             .expect("canonical access fixture"),
     );
 
-    let terminal_record = terminal_record();
-    let terminal = object(vec![
-        ("terminalRecord", terminal_record),
-        ("state", string("recorded")),
-        ("registrationSha256", string(&hash('b'))),
-        ("reconciliationSha256", string(&hash('a'))),
-        (
-            "contractVersion",
-            string("adjustment-shadow-terminal-record-result/v3"),
-        ),
-    ]);
+    let terminal_input = fixture::terminal_result();
+    let terminal = decode_fixture(&terminal_input);
     let terminal_result = project_native_host_owner_operation_result(
         NativeHostOwnerOperationKind::Terminal,
-        &NativeWirePrimitives
-            .encode_ordered_json(&terminal)
-            .expect("encode terminal fixture"),
+        &terminal_input,
     )
     .expect("project terminal result");
     assert_eq!(terminal_result.value, terminal);
 
-    let retirement = object(vec![
-        ("state", string("retired")),
-        ("registrationSha256", string(&hash('b'))),
-        ("reconciliationSha256", string(&hash('a'))),
-        (
-            "contractVersion",
-            string("adjustment-shadow-terminal-retirement-result/v3"),
-        ),
-    ]);
+    let retirement_input = fixture::retirement_result();
     assert!(
         project_native_host_owner_operation_result(
             NativeHostOwnerOperationKind::Retire,
-            &NativeWirePrimitives
-                .encode_ordered_json(&retirement)
-                .expect("encode retirement fixture"),
+            &retirement_input,
         )
         .is_ok(),
     );
@@ -82,18 +52,10 @@ fn owner_result_projection_closes_access_terminal_and_retirement() {
 /// Refuse a native access result whose server-derived identity was caller-selected.
 #[test]
 fn owner_result_projection_recomputes_native_access_identity() {
-    let mut native = native_access();
-    replace(&mut native, "accessSha256", string(&hash('0')));
-    let result = object(vec![
-        (
-            "contractVersion",
-            string("adjustment-confirmation-access-burn-result/v3"),
-        ),
-        ("localAccessSha256", string(&hash('9'))),
-        ("nativeAccess", native),
-        ("nativeAccessSha256", string(&hash('0'))),
-        ("state", string("burned")),
-    ]);
+    let mut result = decode_fixture(&fixture::access_result());
+    let native = required_member_mut(&mut result, "nativeAccess");
+    replace(native, "accessSha256", string(&hash('0')));
+    replace(&mut result, "nativeAccessSha256", string(&hash('0')));
     assert!(
         project_native_host_owner_operation_result(
             NativeHostOwnerOperationKind::Access,
@@ -168,69 +130,39 @@ fn access_sql_projects_only_fixed_transaction_members() {
     assert!(!sql.contains("unsupported"));
 }
 
-/// Build one identity-complete native access row.
-fn native_access() -> JsonValue {
-    let fields = vec![
-        ("accessedAt", string(AT)),
-        ("eligiblePredictionSetSha256", string(&hash('e'))),
-        ("expectedKeySetSha256", string(&hash('f'))),
-        ("gateManifestSha256", string(&hash('d'))),
-        ("journalHeadSha256", string(&hash('b'))),
-        ("maintenanceAnchorSha256", string(&hash('c'))),
-        ("metadataRootSha256", string(&hash('1'))),
-        ("registrationSha256", string(&hash('a'))),
-        ("revisionCatalogWatermarkSha256", string(&hash('3'))),
-        ("targetComparatorSnapshotRootSha256", string(&hash('2'))),
-        ("targetCutoffAt", string(AT)),
-    ];
-    let preimage = [
-        "adjustment-confirmation-access/v2".to_owned(),
-        hash('a'),
-        hash('b'),
-        hash('c'),
-        hash('d'),
-        hash('e'),
-        hash('f'),
-        hash('1'),
-        hash('2'),
-        hash('3'),
-        AT.to_owned(),
-    ]
-    .join("\n");
-    let access_sha256 = format_digest(RevisionArchiveCanonicalCodec::sha256(
-        &NativeWirePrimitives,
-        preimage.as_bytes(),
-    ));
-    let mut complete = vec![("accessSha256", string(&access_sha256))];
-    complete.extend(fields);
-    object(complete)
+/// Compare the complete mature owner transaction before exercising it on PostgreSQL.
+#[test]
+fn access_sql_matches_predecessor_matured_transaction() {
+    let oracle =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native-owner-access-sql-node-oracle.mjs");
+    let source = Command::new("node")
+        .arg(oracle)
+        .output()
+        .expect("Node oracle");
+    assert!(
+        source.status.success(),
+        "{}",
+        String::from_utf8_lossy(&source.stderr)
+    );
+    let source = String::from_utf8(source.stdout).expect("Node fixture UTF-8");
+    let mut parts = source.splitn(3, '\n');
+    let canonical_request = format!("{}\n", parts.next().expect("canonical request"));
+    let request_sha256 = parts.next().expect("request digest");
+    let original = parts.next().expect("original SQL");
+    let request = decode_fixture(canonical_request.as_bytes());
+    let native = access_burn_sql(&request, request_sha256).expect("native SQL");
+    assert_eq!(comparable_sql(&native), comparable_sql(original));
+    // expose only this synthetic test transaction for the separate disposable database run
+    println!("WEATHER-NATIVE-OWNER-SQL-FIXTURE\n{native}WEATHER-NATIVE-OWNER-SQL-END");
 }
 
-/// Build one complete owner terminal row for result projection.
-fn terminal_record() -> JsonValue {
-    object(vec![
-        ("accessSha256", string(&hash('1'))),
-        ("actionCompletedAt", string(AT)),
-        ("actionDisposition", string("promoted_verified")),
-        ("actionSha256", string(&hash('2'))),
-        ("candidateSha256", string(&hash('3'))),
-        (
-            "contractVersion",
-            string("adjustment-shadow-terminal-record/v3"),
-        ),
-        ("family", string("temperature")),
-        ("finalizedMetadataRootSha256", string(&hash('4'))),
-        ("finalizedPredictionCount", JsonValue::Number(7.0)),
-        ("maintenanceAnchorSha256", string(&hash('5'))),
-        ("metadataGeneration", JsonValue::Number(2.0)),
-        ("recordedAt", string(AT)),
-        ("reconciliationSha256", string(&hash('a'))),
-        ("registrationSha256", string(&hash('b'))),
-        ("reservedKeySha256", string(&hash('6'))),
-        ("sourceSha256", string(&hash('7'))),
-        ("terminalMemberSha256", string(&hash('8'))),
-        ("terminalResultSha256", string(&hash('9'))),
-    ])
+/// Ignore only indentation and equivalent newline spellings in the fixture's escape strings.
+fn comparable_sql(sql: &str) -> String {
+    sql.replace("\\n", "\n")
+        .lines()
+        .map(str::trim_start)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Replace one known fixture member.
@@ -245,20 +177,23 @@ fn replace(value: &mut JsonValue, name: &str, replacement: JsonValue) {
     *member = replacement;
 }
 
-/// Read one fixture string member.
-fn required_text(value: &JsonValue, name: &str) -> String {
+/// decode one shared ordered JSON fixture through the production wire primitive.
+fn decode_fixture(bytes: &[u8]) -> JsonValue {
+    NativeWirePrimitives
+        .decode_json(bytes)
+        .expect("decode owner result fixture")
+}
+
+/// borrow one known mutable fixture member.
+fn required_member_mut<'a>(value: &'a mut JsonValue, name: &str) -> &'a mut JsonValue {
     let JsonValue::Object(fields) = value else {
         panic!("fixture object");
     };
-    let JsonValue::String(units) = &fields
-        .iter()
+    &mut fields
+        .iter_mut()
         .find(|(key, _)| key.iter().copied().eq(name.encode_utf16()))
         .expect("fixture member")
         .1
-    else {
-        panic!("fixture string");
-    };
-    String::from_utf16(units).expect("fixture UTF-16")
 }
 
 /// Construct one generated JSON object.

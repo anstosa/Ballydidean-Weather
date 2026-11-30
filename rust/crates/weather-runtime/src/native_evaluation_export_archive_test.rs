@@ -26,7 +26,17 @@ impl RevisionArchiveCanonicalClock for FixtureClock {
 /// Match the complete native v1 gzip archive and manifest identity to the source producer.
 #[test]
 fn native_evaluation_export_archive_matches_predecessor() {
-    let fixture = predecessor_fixture();
+    assert_predecessor_archive_parity(false);
+}
+
+/// Preserve the actual predecessor forecast object and receipt inside the native archive.
+#[test]
+fn native_evaluation_export_archive_includes_retained_forecast_evidence() {
+    assert_predecessor_archive_parity(true);
+}
+
+/// Compare both snapshot and archive bytes against the unchanged Node producer.
+fn assert_predecessor_archive_parity(populated: bool) {
     let root = fixture_root();
     let edge_root = root.join("evidence");
     // create the private catalog independently of the caller's umask
@@ -38,6 +48,7 @@ fn native_evaluation_export_archive_matches_predecessor() {
         directories.create(edge_root.join(directory)).unwrap();
     }
 
+    let fixture = predecessor_fixture(&edge_root, populated);
     let snapshot = freeze_native_evaluation_edge_snapshot(&edge_root, &mut FixtureClock).unwrap();
     assert_eq!(snapshot, fixture.snapshot);
 
@@ -63,17 +74,19 @@ struct ExportFixture {
     snapshot: Vec<u8>,
 }
 
-/// Run the checked Node source with one ordinary temperature row and an empty edge catalog.
-fn predecessor_fixture() -> ExportFixture {
+/// Run the checked Node source with one temperature row and the selected edge catalog.
+fn predecessor_fixture(edge_root: &Path, populated: bool) -> ExportFixture {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let script = r#"
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readdir, readFile, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { pathToFileURL } from "node:url";
-const root = process.argv[1];
+const [root, edgeRoot, populated] = process.argv.slice(1);
 const source = await import(pathToFileURL(join(root, "deploy/scripts/adjustment-evaluation-package.mjs")));
 const evidence = await import(pathToFileURL(join(root, "deploy/scripts/adjustment-evidence-store.mjs")));
 // hash exact fixture bytes with the predecessor's lowercase digest spelling
@@ -136,11 +149,23 @@ const row = {
 const databaseStream = Buffer.from(`${JSON.stringify(manifest)}\n${JSON.stringify({ payload: row, record_type: "row" })}\n`);
 const temporary = await mkdtemp(join(tmpdir(), "native-evaluation-v1-oracle-"));
 try {
-  const edgeRoot = join(temporary, "evidence");
   const staging = join(temporary, "staging");
-  // reproduce the complete owner-private evidence directory contract
-  for (const directory of ["objects", "receipts", "channels", "channel-bindings"]) {
-    await mkdir(join(edgeRoot, directory), { mode: 0o700, recursive: true });
+  // commit an ordinary legacy capture through the actual predecessor store
+  if (populated === "true") {
+    const oracle = join(root, "rust/crates/weather-edge/tests/forecast-evidence-material-node-oracle.mjs");
+    const fixture = execFileSync(process.execPath, [oracle, "fixture", "legacy"], { encoding: "utf8" });
+    const input = fixture.split("\n").find((line) => line.startsWith("input="));
+    assert.ok(input);
+    const clock = "2026-10-07T08:54:05.500Z";
+    const store = await new evidence.AdjustmentEvidenceStore({
+      root: edgeRoot,
+      now: () => new Date(clock),
+      // use fixed fixture capacity independent of the test host filesystem
+      statfs: async () => ({ bsize: 4096n, bavail: 600000n, ffree: 65536n }),
+    }).initialize();
+    const prepared = store.prepare(Buffer.from(input.slice("input=".length), "hex"), "days=1");
+    assert.equal(prepared.object.rows.length, 2);
+    assert.equal((await store.commit(prepared, clock)).status, "created");
   }
   await mkdir(staging);
   const snapshotValue = await evidence.freezeAdjustmentEvidenceSnapshot({
@@ -148,6 +173,7 @@ try {
     now: () => new Date("2026-10-07T12:00:00.000Z"),
     root: edgeRoot,
   });
+  assert.equal(snapshotValue.entries.length, Number(populated === "true"));
   const snapshot = Buffer.from(`${JSON.stringify(snapshotValue)}\n`);
   const snapshotPath = join(temporary, "snapshot.json");
   await writeFile(snapshotPath, snapshot);
@@ -174,6 +200,8 @@ try {
     let output = Command::new("node")
         .args(["--input-type=module", "--eval", script])
         .arg(root)
+        .arg(edge_root)
+        .arg(if populated { "true" } else { "false" })
         .output()
         .expect("node v1 evaluation archive fixture");
     assert!(

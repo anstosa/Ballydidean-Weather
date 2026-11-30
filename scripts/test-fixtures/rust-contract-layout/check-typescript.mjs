@@ -14,17 +14,17 @@ const VIRTUAL_LIB_PATH = "/__rust_contract_layout__/lib.es5.d.ts";
 const VIRTUAL_SOURCE_PATH = "/__rust_contract_layout__/fixture.ts";
 const SELECTIONS = [
   {
-    source: "apps/api/src/index.ts",
+    source: "packages/contracts/src/weather-records.ts",
     exportName: "ApiAirQualityHourlyContext",
     kind: "interface",
   },
   {
-    source: "apps/api/src/index.ts",
+    source: "packages/contracts/src/weather-records.ts",
     exportName: "ApiPropertySensorSnapshot",
     kind: "interface",
   },
   {
-    source: "apps/api/src/index.ts",
+    source: "packages/contracts/src/forecast.ts",
     exportName: "ForecastDays",
     kind: "type",
   },

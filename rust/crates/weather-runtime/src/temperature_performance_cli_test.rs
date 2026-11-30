@@ -52,6 +52,11 @@ impl ForecastTrainingPackageRowTime for FixtureValues {
 }
 
 impl TemperaturePerformanceTargetValues for FixtureValues {
+    /// Admit the complete finite fixture comparison population.
+    fn admits_js_locale(&self, _: &str) -> bool {
+        true
+    }
+
     /// keep sort timing unused without a supported regional target
     fn compare_js_locale(&self, _: &str, _: &str) -> Ordering {
         unreachable!("fixture has no regional target identities")

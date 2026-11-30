@@ -87,3 +87,25 @@ fn native_worker_health_command_writes_original_json_lines() {
     }
     assert_eq!(output, actual.stdout);
 }
+
+/// compare the actual command failure before either process can connect to postgres
+#[test]
+fn native_worker_health_command_matches_original_missing_configuration() {
+    let original = Command::new("node")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").expect("node search path"))
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../apps/worker/dist/health.js"))
+        .output()
+        .expect("original worker health entrypoint");
+    let native = Command::new(env!("CARGO_BIN_EXE_weather-worker-health"))
+        .env_clear()
+        .output()
+        .expect("native worker health entrypoint");
+
+    assert_eq!(original.status.code(), Some(1));
+    assert_eq!(native.status.code(), original.status.code());
+    assert!(original.stdout.is_empty());
+    assert_eq!(native.stdout, original.stdout);
+    assert_eq!(original.stderr, b"WEATHER_SITE_CONFIG_PATH is required\n");
+    assert_eq!(native.stderr, original.stderr);
+}

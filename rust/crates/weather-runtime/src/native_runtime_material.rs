@@ -140,6 +140,21 @@ impl TemperatureCanaryRecentErrorDigestPort for NativeRuntimeMaterial {
     }
 }
 
+/// Hash the public temperature decision's sorted json with its terminal newline.
+pub(crate) fn temperature_decision_state_digest(
+    state: &EcmwfTemperatureCanaryRecentErrorState,
+) -> Result<Sha256Digest, NativeRuntimeMaterialError> {
+    let material = recent_error_json(state);
+    // retain the canonical object encoder's finite number boundary
+    if !finite_json(&material) {
+        return Err(NativeRuntimeMaterialError);
+    }
+    NativeWirePrimitives
+        .encode_sorted_json(&material)
+        .map(|bytes| digest(&bytes))
+        .ok_or(NativeRuntimeMaterialError)
+}
+
 impl TemperatureCanaryPersistencePreparationPort for NativeRuntimeMaterial {
     /// Parse explicit-zone inventory and provider clocks through the native date boundary.
     fn utc_epoch_milliseconds(&mut self, value: &str) -> Result<i64, TaskFailure> {

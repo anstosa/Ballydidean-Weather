@@ -14,11 +14,14 @@ use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use url::Url;
+use weather_edge::ArchiveWirePrimitives;
 use weather_providers::{ProviderControls, ProviderRequestPolicy, run_provider_request};
 use weather_worker::TempestObservationRequest;
 
-use super::{NativeTempestTideTransport, TEMPEST_REQUEST_ORIGIN, TEMPEST_USER_AGENT};
-use crate::{NativeOutboundHttp, WorkerTempestTransport};
+use super::{
+    NativeTempestTideTransport, TEMPEST_REQUEST_ORIGIN, TEMPEST_USER_AGENT, decode_tempest_location,
+};
+use crate::{NativeOutboundHttp, NativeWirePrimitives, WorkerTempestTransport};
 
 const TEMPEST_BODY: &[u8] = br#"{
   "status":{"status_code":0},
@@ -27,6 +30,20 @@ const TEMPEST_BODY: &[u8] = br#"{
   "bucket_step_minutes":1,
   "obs":[[1700000000,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]]
 }"#;
+
+/// Admit a real station's named timezone and select its ST device rather than its hub.
+#[test]
+fn tempest_location_admits_the_predecessor_station_fixture() {
+    let location = NativeWirePrimitives
+        .decode_json(include_bytes!(
+            "../../../../packages/providers/test/fixtures/tempest/location.json"
+        ))
+        .expect("decode shared tempest location");
+    let (device_id, serial) =
+        decode_tempest_location(&location, 203_055).expect("admit host timezone and st device");
+    assert_eq!(device_id, 470_937);
+    assert_eq!(serial, "ST-00198967");
+}
 
 /// Serve one Tempest response and retain the exact request target and public headers.
 fn serve_tempest_once() -> (String, mpsc::Receiver<String>, JoinHandle<()>) {

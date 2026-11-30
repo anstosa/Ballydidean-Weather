@@ -1213,6 +1213,7 @@
       "exportName": "ApiPropertySensorSnapshot",
       "fields": {
         "channel": "safe-unsigned-integer",
+        "model": "raw-utf16-string",
         "readings": "ordered-finite-f64-record"
       }
     },
@@ -1252,8 +1253,13 @@
       "exportName": "ApiWeatherRecord",
       "fields": {
         "freshness.ageSeconds": "safe-unsigned-integer",
+        "metadata.provider.dataset": "raw-utf16-string",
         "metadata.provider.elevationM": "finite-f64",
+        "metadata.provider.gridCell": "raw-utf16-string",
         "metadata.quality.confidencePercent": "finite-f64",
+        "metadata.quality.flags": "raw-utf16-string",
+        "metadata.quality.interpolation": "raw-utf16-string",
+        "metadata.quality.status": "raw-utf16-string",
         "metrics.apparentTemperatureC": "finite-f64",
         "metrics.blackGlobeTemperatureC": "finite-f64",
         "metrics.cloudCoverPercent": "finite-f64",

@@ -107,7 +107,8 @@ impl AmbientWeatherBackfillProvider for NativeAmbientWeatherTransport {
             production_controls(),
             Some(deadline_at_ms),
         );
-        ScheduledProvider::fetch(&mut provider, request).map_err(backfill_task_failure)
+        ScheduledProvider::fetch(&mut provider, request)
+            .map_err(|failure| backfill_task_failure(failure.task))
     }
 }
 

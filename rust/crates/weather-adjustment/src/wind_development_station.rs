@@ -3,16 +3,18 @@
 use std::collections::HashSet;
 
 use weather_contracts::{
-    ForecastAdjustmentCoefficient, ForecastAdjustmentMetricBand, ForecastObservationStation,
-    ForecastObservationStationKey, Nullable,
+    ForecastAdjustmentCoefficient, ForecastAdjustmentMetric, ForecastAdjustmentMetricBand,
+    ForecastObservationStation, ForecastObservationStationKey, Nullable,
 };
 
 use crate::wind_row_evaluation::select_hierarchy_coefficient;
-use crate::wind_training_events::wind_metric;
+use crate::wind_training_events::{
+    retained_network_actual, retained_residual, retained_station_metric,
+};
 use crate::{
     AdmittedWindHierarchyObservation, NonFiniteCorrectionInput, WindBootstrapPairedEvent,
     WindRobustHierarchyError, WindTrainingEventError, WindTrainingSet, apply_capped_correction,
-    fit_wind_robust_hierarchy, scalar_wind_network_actual,
+    fit_wind_robust_hierarchy,
 };
 
 const AUXILIARY_TRAINING_FLOOR: usize = 500;
@@ -83,6 +85,17 @@ pub fn score_wind_development_stations<'station, 'data>(
     fold: &AdmittedWindDevelopmentFold<'_>,
 ) -> Result<Vec<RetainedWindDevelopmentStationScore<'station, 'data>>, WindDevelopmentStationError>
 {
+    score_retained_development_stations(training, stations, pair, fold)
+}
+
+/// Score all eligible stations for one retained metric-band fold.
+pub(crate) fn score_retained_development_stations<'station, 'data>(
+    training: &WindTrainingSet<'data>,
+    stations: &'station [ForecastObservationStation],
+    pair: &ForecastAdjustmentMetricBand,
+    fold: &AdmittedWindDevelopmentFold<'_>,
+) -> Result<Vec<RetainedWindDevelopmentStationScore<'station, 'data>>, WindDevelopmentStationError>
+{
     let training_dates: HashSet<&str> = fold.training_local_dates.iter().copied().collect();
     let score_dates: HashSet<&str> = fold.score_local_dates.iter().copied().collect();
     let mut scored = Vec::new();
@@ -104,13 +117,13 @@ pub fn score_wind_development_stations<'station, 'data>(
             // build the station-excluded auxiliary residual for a training date
             if training_dates.contains(event.local_date)
                 && let Some(actual) =
-                    scalar_wind_network_actual(rows, stations, pair.metric, Some(station.key))?
+                    retained_network_actual(rows, stations, pair.metric, Some(station.key))?
             {
                 observations.push(AdmittedWindHierarchyObservation {
                     daypart: event.calendar.daypart,
                     month: u8::try_from(event.calendar.month).unwrap_or_default(),
                     reference_at: Some(event.reference_at),
-                    residual: actual - event.raw_forecast,
+                    residual: retained_residual(actual, event.raw_forecast, event.metric),
                     season: event.calendar.season,
                     stable_id: &event.stable_id,
                     target_lead_hours: i64::from(event.target_lead_hours),
@@ -120,7 +133,7 @@ pub fn score_wind_development_stations<'station, 'data>(
             }
             // retain score dates whose remaining network is still supported
             if score_dates.contains(event.local_date)
-                && scalar_wind_network_actual(rows, stations, pair.metric, Some(station.key))?
+                && retained_network_actual(rows, stations, pair.metric, Some(station.key))?
                     .is_some()
             {
                 remaining_score_events.push(event);
@@ -133,7 +146,6 @@ pub fn score_wind_development_stations<'station, 'data>(
             continue;
         }
         let coefficients = fit_wind_robust_hierarchy(pair.metric, pair.leadBand, &observations)?;
-        let remaining_network_score_events = remaining_score_events.len();
         let mut paired_events = Vec::with_capacity(remaining_score_events.len());
         // score the first matching held row through the fitted auxiliary hierarchy
         for event in remaining_score_events {
@@ -173,7 +185,7 @@ pub fn score_wind_development_stations<'station, 'data>(
             station,
             coefficients,
             paired_events,
-            remaining_network_score_events,
+            remaining_network_score_events: score_matches,
             score_matches,
             training_matches: observations.len(),
         });
@@ -185,10 +197,11 @@ pub fn score_wind_development_stations<'station, 'data>(
 fn has_station_metric(
     rows: &[crate::AdmittedWindStationTrainingRow<'_>],
     station: ForecastObservationStationKey,
-    metric: weather_contracts::ForecastAdjustmentMetric,
+    metric: ForecastAdjustmentMetric,
 ) -> bool {
     rows.iter().any(|row| {
-        row.physical_station_key == station && wind_metric(row.metrics, metric).is_some()
+        row.physical_station_key == station
+            && retained_station_metric(row.metrics, metric).is_some()
     })
 }
 
@@ -196,9 +209,9 @@ fn has_station_metric(
 fn first_station_metric(
     rows: &[crate::AdmittedWindStationTrainingRow<'_>],
     station: ForecastObservationStationKey,
-    metric: weather_contracts::ForecastAdjustmentMetric,
+    metric: ForecastAdjustmentMetric,
 ) -> Option<f64> {
     rows.iter()
         .find(|row| row.physical_station_key == station)
-        .and_then(|row| wind_metric(row.metrics, metric))
+        .and_then(|row| retained_station_metric(row.metrics, metric))
 }

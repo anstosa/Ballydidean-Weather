@@ -668,11 +668,11 @@ pub trait AdjustmentMaintenancePublicationRelay {
         input: AdmittedRainMaintenanceControlStateGap,
     ) -> Result<(), AdjustmentMaintenanceOperationError>;
 
-    /// Record one fixed-gauge target permanent gap and return its receipt.
+    /// Record one permanent gap and preserve the fresh or replayed receipt shape.
     fn record_rain_fixed_gauge_target_gap(
         &mut self,
         input: &AdmittedRainFixedGaugeTargetGap,
-    ) -> Result<RainFixedGaugeTargetGapReceipt, AdjustmentMaintenanceOperationError>;
+    ) -> Result<(RainFixedGaugeTargetGapReceipt, bool), AdjustmentMaintenanceOperationError>;
 
     /// Read one fixed-gauge target permanent gap status.
     fn read_rain_fixed_gauge_target_gap(
@@ -767,7 +767,10 @@ pub enum AdjustmentMaintenanceResponseBody {
     RevisionStage(AdjustmentRevisionStageReceipt),
     RevisionPublish(AdjustmentRevisionPublishResult),
     RainControlStateStage(RainMaintenanceControlStateStageReceipt),
-    RainFixedGaugeTargetGap(RainFixedGaugeTargetGapReceipt),
+    RainFixedGaugeTargetGap {
+        receipt: RainFixedGaugeTargetGapReceipt,
+        fresh: bool,
+    },
     RainFixedGaugeTargetGapStatus(RainFixedGaugeTargetGapStatus),
     Error(AdjustmentMaintenanceErrorCode),
 }
@@ -1082,8 +1085,8 @@ where
         let Some(relay) = ports.relay.publication_relay() else {
             return shadow_rejected();
         };
-        let receipt = match relay.record_rain_fixed_gauge_target_gap(&admitted) {
-            Ok(receipt) => receipt,
+        let (receipt, fresh) = match relay.record_rain_fixed_gauge_target_gap(&admitted) {
+            Ok(result) => result,
             Err(error) => return operation_error(error),
         };
         return match ports
@@ -1092,7 +1095,7 @@ where
         {
             Ok(receipt) => AdjustmentMaintenanceResponse {
                 status: 200,
-                body: AdjustmentMaintenanceResponseBody::RainFixedGaugeTargetGap(receipt),
+                body: AdjustmentMaintenanceResponseBody::RainFixedGaugeTargetGap { receipt, fresh },
             },
             Err(_) => shadow_rejected(),
         };

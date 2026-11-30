@@ -506,15 +506,33 @@ fn native_api_state_and_gap_relay_matches_original_node() {
     let gap_request = RetainedApiMaintenanceRequestBody::new(&gap, &mut codec)
         .rain_fixed_gauge_target_gap()
         .unwrap();
-    let receipt = relay
-        .record_rain_fixed_gauge_target_gap(&AdmittedRainFixedGaugeTargetGap {
-            request: gap_request,
-        })
-        .unwrap();
-    assert_receipt(
-        AdjustmentMaintenanceResponseBody::RainFixedGaugeTargetGap(receipt),
-        &fs::read(gaps_node.join("gauge-first.response.json")).unwrap(),
-    );
+    // compare both relay receipts to the predecessor wire bytes without the edge newline
+    for (phase, expected_fresh) in [("gauge-first", true), ("gauge-retry", false)] {
+        let (receipt, fresh) = relay
+            .record_rain_fixed_gauge_target_gap(&AdmittedRainFixedGaugeTargetGap {
+                request: gap_request.clone(),
+            })
+            .unwrap();
+        assert_eq!(fresh, expected_fresh);
+        let mut encoder = NativeAdjustmentMaintenanceWireEncoder::new(NodePrimitives);
+        let response = materialize_adjustment_maintenance_wire_response(
+            AdjustmentMaintenanceResponse {
+                status: 200,
+                body: AdjustmentMaintenanceResponseBody::RainFixedGaugeTargetGap { receipt, fresh },
+            },
+            false,
+            &mut encoder,
+        );
+        let expected = fs::read(gaps_node.join(format!("{phase}.response.json"))).unwrap();
+        assert_eq!(
+            response.body.as_bytes(),
+            expected.strip_suffix(b"\n").unwrap()
+        );
+        assert_eq!(
+            response.headers.content_length,
+            response.body.as_bytes().len()
+        );
+    }
     let result = relay
         .read_rain_fixed_gauge_target_gap(&AdmittedRainFixedGaugeTargetGapStatus { request })
         .unwrap();
@@ -534,6 +552,12 @@ fn native_api_state_and_gap_relay_matches_original_node() {
         weather_edge::PRIVATE_RAIN_FIXED_GAUGE_TARGET_GAP_TARGET,
         &gap,
     );
+    assert_post(
+        &posts,
+        4,
+        weather_edge::PRIVATE_RAIN_FIXED_GAUGE_TARGET_GAP_TARGET,
+        &gap,
+    );
     let shadow_gap = fs::read(gaps_node.join("shadow-gap-first.request.json")).unwrap();
     let request = RetainedApiMaintenanceRequestBody::new(&shadow_gap, &mut codec)
         .gap()
@@ -543,7 +567,7 @@ fn native_api_state_and_gap_relay_matches_original_node() {
         .unwrap();
     assert_post(
         &posts,
-        5,
+        6,
         weather_edge::PRIVATE_ARCHIVE_GAP_TARGET,
         &shadow_gap,
     );
@@ -556,7 +580,7 @@ fn native_api_state_and_gap_relay_matches_original_node() {
         .unwrap();
     assert_post(
         &posts,
-        6,
+        7,
         weather_edge::PRIVATE_REVISION_GAP_TARGET,
         &revision_gap,
     );

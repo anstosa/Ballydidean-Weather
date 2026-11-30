@@ -1,8 +1,18 @@
 use weather_worker::{
-    NoWorkerSidecars, WorkerContinuation, WorkerProcessFailure, WorkerProcessIteration,
-    WorkerProcessPhase, WorkerScheduledSourceDispatcher, WorkerSidecarPhase,
-    run_worker_iteration_with_phase,
+    NoWorkerSidecars, SourceRunResult, WorkerContinuation, WorkerIterationResult,
+    WorkerProcessFailure, WorkerProcessIteration, WorkerProcessPhase,
+    WorkerScheduledSourceDispatcher, WorkerSidecarPhase, WorkerSourceDiagnostic,
+    run_worker_iteration_with_source_diagnostics,
 };
+
+/// Borrow an original result through the native structured diagnostic sink.
+pub(crate) enum WorkerDiagnosticSample<'a> {
+    Source(&'a SourceRunResult, i64),
+    Iteration(&'a WorkerIterationResult, i64),
+}
+
+/// Observe each source and the final committed heartbeat without retaining their results.
+pub(crate) type WorkerDiagnosticSink = Box<dyn FnMut(WorkerDiagnosticSample<'_>) + Send>;
 
 use crate::{
     OpenMeteoRuntimeValues, WorkerIterationDatabasePort, WorkerIterationDatabaseRepository,
@@ -23,6 +33,7 @@ pub struct DatabaseWorkerProcessIteration<
     Sidecars = NoWorkerSidecars,
 > {
     clock: Clock,
+    diagnostics: Option<WorkerDiagnosticSink>,
     dispatcher: Dispatcher,
     drain: Drain,
     sidecars: Sidecars,
@@ -36,6 +47,7 @@ impl<Values, Dispatcher, Clock, Drain>
     pub const fn new(values: Values, dispatcher: Dispatcher, clock: Clock, drain: Drain) -> Self {
         Self {
             clock,
+            diagnostics: None,
             dispatcher,
             drain,
             sidecars: NoWorkerSidecars,
@@ -54,11 +66,18 @@ impl<Values, Dispatcher, Clock, Drain, Sidecars>
     ) -> DatabaseWorkerProcessIteration<Values, Dispatcher, Clock, Drain, Phase> {
         DatabaseWorkerProcessIteration {
             clock: self.clock,
+            diagnostics: self.diagnostics,
             dispatcher: self.dispatcher,
             drain: self.drain,
             sidecars: phase,
             values: self.values,
         }
+    }
+
+    /// Observe ordinary sources and successful iteration commits.
+    pub(crate) fn with_diagnostics(mut self, diagnostics: Option<WorkerDiagnosticSink>) -> Self {
+        self.diagnostics = diagnostics;
+        self
     }
 }
 
@@ -82,18 +101,31 @@ where
         continuation: &mut WorkerContinuation,
     ) -> Result<(), WorkerProcessFailure> {
         let mut repository = WorkerIterationDatabaseRepository::new(database, &mut self.values);
-        run_worker_iteration_with_phase(
+        // share one sink without buffering source outcomes until the iteration ends
+        let mut source_diagnostic = self.diagnostics.as_mut().map(|sink| {
+            move |result: &SourceRunResult, duration_ms| {
+                sink(WorkerDiagnosticSample::Source(result, duration_ms));
+            }
+        });
+        let result = run_worker_iteration_with_source_diagnostics(
             continuation,
             &mut repository,
             &mut self.dispatcher,
             &mut self.sidecars,
             &mut self.clock,
+            source_diagnostic
+                .as_mut()
+                .map(|observer| observer as &mut WorkerSourceDiagnostic<'_>),
         )
-        .map(|_| ())
         .map_err(|failure| WorkerProcessFailure {
             code: failure.code,
             phase: WorkerProcessPhase::Iteration,
-        })
+        })?;
+        // the predecessor samples the diagnostic clock after the heartbeat is stored
+        if let Some(diagnostics) = &mut self.diagnostics {
+            diagnostics(WorkerDiagnosticSample::Iteration(&result, (self.clock)()));
+        }
+        Ok(())
     }
 
     /// Drain the admitted retained operation before process-owned database close.
@@ -264,7 +296,7 @@ mod tests {
 
     impl<Repository> WorkerScheduledSourceDispatcher<Repository> for FakeDispatcher {
         // capture the actual successful provider completion clock
-        fn run_source<C: FnMut() -> i64>(
+        fn run_source_before_success<C: FnMut() -> i64>(
             &mut self,
             _repository: &mut Repository,
             source: &WorkerDueSource,
@@ -275,6 +307,7 @@ mod tests {
                 .push(format!("dispatch:{}", source.source_id()));
             Ok(SourceRunResult {
                 attempts: 1,
+                completed_at_ms: None,
                 reason: None,
                 record_count: 3,
                 run_id: Some("run-1".to_owned()),

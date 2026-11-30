@@ -365,6 +365,35 @@ function deriveMetricTarget(rows) {
   };
 }
 
+// project one matched five-run metric without making any evidence-authority claim
+export function deriveBackendPerformanceDirectMetricTarget(rows) {
+  requireInvariant(
+    arguments.length === 1 && Array.isArray(rows) && rows.length === 5,
+    "direct-target.baseline-count",
+    "metric target projection requires exactly five observations",
+  );
+  const validated = rows.map(
+    // admit the same integer identity and physical-bound contract as the v1 selector
+    (row, index) => validateMetric(row, `$.rows[${String(index)}]`),
+  );
+  const matchIdentity = canonicalReceiptBytes({
+    identity: validated[0].identity,
+    physicalLowerBound: validated[0].physicalLowerBound,
+  });
+  // prohibit comparing unlike scopes, units, statistics or physical bounds
+  for (const row of validated) {
+    requireInvariant(
+      canonicalReceiptBytes({
+        identity: row.identity,
+        physicalLowerBound: row.physicalLowerBound,
+      }).equals(matchIdentity),
+      "direct-target.matched",
+      "metric projection observations do not share one identity and physical bound",
+    );
+  }
+  return deriveMetricTarget(validated);
+}
+
 // validate the exact five-run cohort
 function validateCohort(value, frozenAtMilliseconds) {
   requireInvariant(

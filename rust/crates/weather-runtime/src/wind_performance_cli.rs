@@ -8,7 +8,7 @@ use weather_worker::{
 
 use crate::maintenance_canonical_json::field;
 use crate::rain_performance_cli::{
-    one_option, option_values, parse_options, resolve_performance_source_revision,
+    ParsedOptions, one_option, option_values, parse_options, resolve_performance_source_revision,
 };
 use crate::temperature_performance_packages::load_verified_performance_packages_with_rows;
 use crate::wind_performance_counterfactual::collect_counterfactual_wind_pairs;
@@ -37,7 +37,7 @@ pub trait WindPerformanceCliValues:
     type Error: Display;
 
     /// capture the clock once before any package admission
-    fn capture_wind_performance_clock(&mut self) -> String;
+    fn capture_wind_performance_clock(&mut self) -> Result<String, Self::Error>;
 
     /// read the original fallback revision only after the package effects
     fn wind_performance_repository_head(&mut self) -> Result<String, Self::Error>;
@@ -90,14 +90,8 @@ where
     ForecastValues: ForecastTrainingPackageVerificationValues,
     AdjustmentValues: AdjustmentEvaluationPackageVerificationValues,
 {
-    let options = parse_options(argv).map_err(WindPerformanceCliError::Arguments)?;
-    // dispatch before capturing the clock or performing package effects
-    if options.command != "wind-requalify" {
-        return Err(WindPerformanceCliError::Arguments(
-            RainPerformanceCliError::UnsupportedCommand(options.command),
-        ));
-    }
-    let generated = values.capture_wind_performance_clock();
+    let options = parse_wind_performance_options(argv)?;
+    let generated = values.capture_wind_performance_clock().map_err(effect)?;
     let forecast = option_values(&options.values, "--forecast-package");
     // an explicit adjustment argument shadows the legacy spelling
     let adjustment = if options.values.contains_key("--adjustment-package") {
@@ -165,6 +159,25 @@ where
         .ok_or_else(|| effect("wind performance report serialization failed"))?;
     writer.write_new_result(target, &bytes).map_err(effect)?;
     Ok(0)
+}
+
+/// Validate the original closed wind verb before constructing process owners.
+pub fn validate_wind_performance_command(argv: &[String]) -> Result<(), WindPerformanceCliError> {
+    parse_wind_performance_options(argv).map(|_| ())
+}
+
+/// Preserve the common options parser and reject other command effects.
+fn parse_wind_performance_options(
+    argv: &[String],
+) -> Result<ParsedOptions, WindPerformanceCliError> {
+    let options = parse_options(argv).map_err(WindPerformanceCliError::Arguments)?;
+    // reject other verbs before capturing the clock
+    if options.command != "wind-requalify" {
+        return Err(WindPerformanceCliError::Arguments(
+            RainPerformanceCliError::UnsupportedCommand(options.command),
+        ));
+    }
+    Ok(options)
 }
 
 /// Keep replay rows and only the physical station rows used by wind targets.

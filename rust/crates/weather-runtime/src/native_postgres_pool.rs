@@ -6,13 +6,13 @@ use std::fmt::{Display, Formatter};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc as sync_mpsc};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
 use jiff::civil::Date;
 use serde_json::value::RawValue;
 use tokio::runtime::Builder;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::mpsc;
 use tokio_postgres::types::{Format, IsNull, Json, ToSql, Type};
 use tokio_postgres::{Client, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -80,6 +80,7 @@ pub enum NativePostgresError {
     RuntimeUnavailable,
     RuntimeSaturated,
     PoolClosed,
+    AcquisitionTimedOut,
     SessionReleased,
     TransactionAlreadyActive,
     TransactionNotActive,
@@ -129,6 +130,9 @@ impl Display for NativePostgresError {
             Self::RuntimeUnavailable => formatter.write_str("PostgreSQL driver runtime stopped"),
             Self::RuntimeSaturated => formatter.write_str("PostgreSQL driver runtime is saturated"),
             Self::PoolClosed => formatter.write_str("PostgreSQL pool is closed"),
+            Self::AcquisitionTimedOut => {
+                formatter.write_str("PostgreSQL pool acquisition timed out")
+            }
             Self::SessionReleased => formatter.write_str("PostgreSQL session was released"),
             Self::TransactionAlreadyActive => {
                 formatter.write_str("PostgreSQL transaction is already active")
@@ -178,10 +182,12 @@ impl NativePostgresPool {
     /// validate and retain one lazy process pool
     pub fn new(configuration: DatabasePoolConfiguration) -> Result<Self, NativePostgresError> {
         let maximum = validate_pool_configuration(&configuration)?;
+        let acquisition_timeout = Duration::from_millis(u64::from(configuration.statement_timeout));
         let connect = NativePostgresConnect::new(configuration)?;
         let driver = process_driver()?;
         Ok(Self {
             shared: Arc::new(PoolShared {
+                acquisition_timeout,
                 available: Condvar::new(),
                 connect,
                 driver,
@@ -191,32 +197,40 @@ impl NativePostgresPool {
         })
     }
 
-    /// acquire one checked session without exceeding the configured maximum
+    /// acquire one checked session within the retained pool and acquisition bounds
     pub fn checkout(&self) -> Result<NativePostgresSession, NativePostgresError> {
+        let deadline = Instant::now() + self.shared.acquisition_timeout;
+        // retry stale idle clients against the original deadline
         loop {
-            let admission = self.shared.admit()?;
-            // reuse open driver sessions without an extra query on every checkout
-            if let PoolAdmission::Existing(connection_id) = admission {
-                // discard closed idle connections before retrying admission
-                if self.shared.driver.check(connection_id).is_err() {
-                    self.shared.discard_reserved(connection_id);
-                    continue;
+            let connection_id = match self.shared.admit(deadline)? {
+                PoolAdmission::Existing(connection_id) => {
+                    // discard closed idle connections without a wire query
+                    if self.shared.driver.check(connection_id).is_err() {
+                        self.shared.discard_reserved(connection_id);
+                        continue;
+                    }
+                    connection_id
                 }
-                return Ok(NativePostgresSession::new(
-                    Arc::clone(&self.shared),
-                    connection_id,
-                ));
-            }
-
-            let result = self.shared.driver.connect(self.shared.connect.clone());
-            // release a failed reservation for another waiter
-            let connection_id = match result {
-                Ok(connection_id) => connection_id,
-                Err(error) => {
-                    self.shared.cancel_reservation();
-                    return Err(error);
+                PoolAdmission::Reserved => {
+                    match self
+                        .shared
+                        .driver
+                        .connect(self.shared.connect.clone(), deadline)
+                    {
+                        Ok(connection_id) => connection_id,
+                        Err(error) => {
+                            // release a failed reservation for another waiter
+                            self.shared.cancel_reservation();
+                            return Err(error);
+                        }
+                    }
                 }
             };
+            // return a ready connection to the pool if handoff ran past the deadline
+            if Instant::now() >= deadline {
+                self.shared.recycle(connection_id, true)?;
+                return Err(NativePostgresError::AcquisitionTimedOut);
+            }
             return Ok(NativePostgresSession::new(
                 Arc::clone(&self.shared),
                 connection_id,
@@ -408,6 +422,7 @@ enum PoolAdmission {
 }
 
 struct PoolShared {
+    acquisition_timeout: Duration,
     available: Condvar,
     connect: NativePostgresConnect,
     driver: Arc<NativePostgresDriver>,
@@ -416,13 +431,19 @@ struct PoolShared {
 }
 
 impl PoolShared {
-    /// wait for one idle connection or reserve one lazy connection slot
-    fn admit(&self) -> Result<PoolAdmission, NativePostgresError> {
+    /// wait for one idle connection or reserve one lazy slot before the deadline
+    fn admit(&self, deadline: Instant) -> Result<PoolAdmission, NativePostgresError> {
         let mut state = self.lock_state()?;
+        // recheck state after spurious wakeups without renewing the deadline
         loop {
             // stop waiters after explicit pool closure
             if state.closed {
                 return Err(NativePostgresError::PoolClosed);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            // never reserve a slot after acquisition has expired
+            if remaining.is_zero() {
+                return Err(NativePostgresError::AcquisitionTimedOut);
             }
             // prefer an already-open connection before growing the pool
             if let Some(connection_id) = state.idle.pop() {
@@ -433,9 +454,9 @@ impl PoolShared {
                 state.total += 1;
                 return Ok(PoolAdmission::Reserved);
             }
-            state = self
+            (state, _) = self
                 .available
-                .wait(state)
+                .wait_timeout(state, remaining)
                 .map_err(|_| NativePostgresError::RuntimeUnavailable)?;
         }
     }
@@ -575,12 +596,17 @@ impl NativePostgresConnect {
 }
 
 struct NativePostgresDriver {
+    clients: Arc<DriverClients>,
     commands: mpsc::Sender<DriverCommand>,
 }
+
+type DriverClients = Mutex<HashMap<u64, Arc<Client>>>;
 
 impl NativePostgresDriver {
     /// start the sole process driver thread and current-thread Tokio runtime
     fn start() -> Result<Self, NativePostgresError> {
+        let clients = Arc::new(DriverClients::default());
+        let driver_clients = Arc::clone(&clients);
         let (ready_sender, ready_receiver) = sync_mpsc::sync_channel(1);
         thread::Builder::new()
             .name("weather-postgres-driver".to_owned())
@@ -598,34 +624,38 @@ impl NativePostgresDriver {
                 if ready_sender.send(Ok(commands)).is_err() {
                     return;
                 }
-                runtime.block_on(run_driver(receiver));
+                runtime.block_on(run_driver(receiver, driver_clients));
             })
             .map_err(|error| NativePostgresError::RuntimeInitialization(error.to_string()))?;
         let commands = ready_receiver
             .recv()
             .map_err(|_| NativePostgresError::RuntimeUnavailable)?
             .map_err(NativePostgresError::RuntimeInitialization)?;
-        Ok(Self { commands })
+        Ok(Self { clients, commands })
     }
 
-    /// open one client on the shared runtime
-    fn connect(&self, connect: NativePostgresConnect) -> Result<u64, NativePostgresError> {
+    /// open one client on the shared runtime before the original checkout deadline
+    fn connect(
+        &self,
+        connect: NativePostgresConnect,
+        deadline: Instant,
+    ) -> Result<u64, NativePostgresError> {
         let (reply, receiver) = reply_channel();
         self.dispatch(DriverCommand::Connect {
             connect: Box::new(connect),
+            deadline,
             reply,
         })?;
         receive_reply(receiver)
     }
 
-    /// observe the local driver state without an extra database round trip
+    /// observe local client state without an I/O round trip or command queue slot
     fn check(&self, connection_id: u64) -> Result<(), NativePostgresError> {
-        let (reply, receiver) = reply_channel();
-        self.dispatch(DriverCommand::Check {
-            connection_id,
-            reply,
-        })?;
-        receive_reply(receiver)
+        // return only an open retained client
+        match lock_driver_clients(&self.clients)?.get(&connection_id) {
+            Some(client) if !client.is_closed() => Ok(()),
+            _ => Err(NativePostgresError::SessionReleased),
+        }
     }
 
     /// run one typed query concurrently on the shared runtime
@@ -673,27 +703,12 @@ impl NativePostgresDriver {
         receive_reply(receiver)
     }
 
-    /// remove one client from the shared runtime
+    /// retire a client without needing space in the shared command queue
     fn close(&self, connection_id: u64) -> Result<(), NativePostgresError> {
-        let (reply, receiver) = reply_channel();
-        let mut command = DriverCommand::Close {
-            connection_id,
-            reply,
-        };
-        // never orphan an existing driver client solely because a bounded queue is temporarily full
-        loop {
-            match self.commands.try_send(command) {
-                Ok(()) => break,
-                Err(mpsc::error::TrySendError::Full(pending)) => {
-                    command = pending;
-                    thread::sleep(Duration::from_millis(1));
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Err(NativePostgresError::RuntimeUnavailable);
-                }
-            }
-        }
-        receive_reply(receiver)
+        let retired = lock_driver_clients(&self.clients)?.remove(&connection_id);
+        // drop the protocol client after releasing the registry lock
+        drop(retired);
+        Ok(())
     }
 
     /// enqueue one bounded driver command without nested runtime entry
@@ -712,11 +727,8 @@ impl NativePostgresDriver {
 enum DriverCommand {
     Connect {
         connect: Box<NativePostgresConnect>,
+        deadline: Instant,
         reply: Reply<u64>,
-    },
-    Check {
-        connection_id: u64,
-        reply: Reply<()>,
     },
     Query {
         connection_id: u64,
@@ -734,10 +746,6 @@ enum DriverCommand {
         connection_id: u64,
         reply: Reply<()>,
         sql: String,
-    },
-    Close {
-        connection_id: u64,
-        reply: Reply<()>,
     },
 }
 
@@ -784,45 +792,44 @@ impl ToSql for NativePostgresDate {
     }
 }
 
-/// run every connection future and command on one process runtime
-async fn run_driver(mut receiver: mpsc::Receiver<DriverCommand>) {
-    let clients = Arc::new(AsyncMutex::new(HashMap::<u64, Arc<Client>>::new()));
+/// run every connection and SQL future on one process runtime
+async fn run_driver(mut receiver: mpsc::Receiver<DriverCommand>, clients: Arc<DriverClients>) {
     let next_connection_id = Arc::new(AtomicU64::new(1));
 
     // dispatch independent connection operations without serializing requests
     while let Some(command) = receiver.recv().await {
         // retain each reply owner inside its asynchronous operation
         match command {
-            DriverCommand::Connect { connect, reply } => {
-                let clients = Arc::clone(&clients);
-                let next_connection_id = Arc::clone(&next_connection_id);
-                tokio::spawn(async move {
-                    let result = (*connect).connect().await.map(|client| {
-                        let connection_id = next_connection_id.fetch_add(1, Ordering::Relaxed);
-                        (connection_id, client)
-                    });
-                    let result = match result {
-                        Ok((connection_id, client)) => {
-                            clients.lock().await.insert(connection_id, Arc::new(client));
-                            Ok(connection_id)
-                        }
-                        Err(error) => Err(error),
-                    };
-                    let _ = reply.send(result);
-                });
-            }
-            DriverCommand::Check {
-                connection_id,
+            DriverCommand::Connect {
+                connect,
+                deadline,
                 reply,
             } => {
                 let clients = Arc::clone(&clients);
+                let next_connection_id = Arc::clone(&next_connection_id);
                 tokio::spawn(async move {
-                    let result = match client(&clients, connection_id).await {
-                        // protocol failures still discard on the actual statement
-                        Ok(client) if !client.is_closed() => Ok(()),
-                        Ok(_) => Err(NativePostgresError::SessionReleased),
-                        Err(error) => Err(error),
-                    };
+                    let result = async {
+                        // do not open a socket for an already expired queued checkout
+                        if Instant::now() >= deadline {
+                            return Err(NativePostgresError::AcquisitionTimedOut);
+                        }
+                        // bound DNS, TLS and authentication together without changing query timeouts
+                        tokio::time::timeout_at(deadline.into(), connect.connect())
+                            .await
+                            .map_err(|_| NativePostgresError::AcquisitionTimedOut)?
+                    }
+                    .await;
+                    // publish only a connected client whose acquisition is still admitted
+                    let result = result.and_then(|client| {
+                        let mut clients = lock_driver_clients(&clients)?;
+                        // do not register a socket whose deadline expired before publication
+                        if Instant::now() >= deadline {
+                            return Err(NativePostgresError::AcquisitionTimedOut);
+                        }
+                        let connection_id = next_connection_id.fetch_add(1, Ordering::Relaxed);
+                        clients.insert(connection_id, Arc::new(client));
+                        Ok(connection_id)
+                    });
                     let _ = reply.send(result);
                 });
             }
@@ -834,7 +841,7 @@ async fn run_driver(mut receiver: mpsc::Receiver<DriverCommand>) {
             } => {
                 let clients = Arc::clone(&clients);
                 tokio::spawn(async move {
-                    let result = match client(&clients, connection_id).await {
+                    let result = match client(&clients, connection_id) {
                         Ok(client) => query(&client, &sql, &parameters).await,
                         Err(error) => Err(error),
                     };
@@ -849,7 +856,7 @@ async fn run_driver(mut receiver: mpsc::Receiver<DriverCommand>) {
             } => {
                 let clients = Arc::clone(&clients);
                 tokio::spawn(async move {
-                    let result = match client(&clients, connection_id).await {
+                    let result = match client(&clients, connection_id) {
                         Ok(client) => execute(&client, &sql, &parameters).await,
                         Err(error) => Err(error),
                     };
@@ -863,35 +870,29 @@ async fn run_driver(mut receiver: mpsc::Receiver<DriverCommand>) {
             } => {
                 let clients = Arc::clone(&clients);
                 tokio::spawn(async move {
-                    let result = match client(&clients, connection_id).await {
+                    let result = match client(&clients, connection_id) {
                         Ok(client) => client.batch_execute(&sql).await.map_err(Into::into),
                         Err(error) => Err(error),
                     };
                     let _ = reply.send(result);
                 });
             }
-            DriverCommand::Close {
-                connection_id,
-                reply,
-            } => {
-                let clients = Arc::clone(&clients);
-                tokio::spawn(async move {
-                    clients.lock().await.remove(&connection_id);
-                    let _ = reply.send(Ok(()));
-                });
-            }
         }
     }
 }
 
-/// borrow one retained client without holding the client-map lock
-async fn client(
-    clients: &AsyncMutex<HashMap<u64, Arc<Client>>>,
-    connection_id: u64,
-) -> Result<Arc<Client>, NativePostgresError> {
+/// lock the client registry only for short in-memory operations
+fn lock_driver_clients(
+    clients: &DriverClients,
+) -> Result<std::sync::MutexGuard<'_, HashMap<u64, Arc<Client>>>, NativePostgresError> {
     clients
         .lock()
-        .await
+        .map_err(|_| NativePostgresError::RuntimeUnavailable)
+}
+
+/// clone a retained client without holding the registry lock over I/O
+fn client(clients: &DriverClients, connection_id: u64) -> Result<Arc<Client>, NativePostgresError> {
+    lock_driver_clients(clients)?
         .get(&connection_id)
         .cloned()
         .ok_or(NativePostgresError::SessionReleased)
@@ -1282,12 +1283,128 @@ mod tests {
         ));
     }
 
+    /// cancel a real stalled postgres startup and retire its socket and reservation
+    #[test]
+    fn checkout_deadline_bounds_a_stalled_startup() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut configuration = configuration();
+        configuration.host = "127.0.0.1".to_owned();
+        configuration.port = listener.local_addr().unwrap().port();
+        configuration.max = 1;
+        configuration.statement_timeout = 350;
+        let pool = NativePostgresPool::new(configuration).unwrap();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            // wait only for the fixture socket without emulating the protocol
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("loopback accept failed: {error}"),
+                }
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut received = Vec::new();
+            // withhold the response and wait for the cancelled connection to close
+            socket.take(4096).read_to_end(&mut received).unwrap();
+            assert!(!received.is_empty());
+        });
+        assert!(matches!(
+            pool.checkout(),
+            Err(NativePostgresError::AcquisitionTimedOut)
+        ));
+        server.join().unwrap();
+        assert_eq!(pool.shared.lock_state().unwrap().total, 0);
+        pool.close().unwrap();
+    }
+
+    /// time out a full pool without modifying the capacity of its existing holder
+    #[test]
+    fn checkout_deadline_does_not_consume_a_held_reservation() {
+        let mut configuration = configuration();
+        configuration.max = 1;
+        configuration.statement_timeout = 100;
+        let pool = NativePostgresPool::new(configuration).unwrap();
+        assert!(matches!(
+            pool.shared
+                .admit(Instant::now() + Duration::from_secs(3))
+                .unwrap(),
+            PoolAdmission::Reserved
+        ));
+        let waiting = pool.clone();
+        let (reply, result) = sync_mpsc::sync_channel(1);
+        let caller = thread::spawn(move || {
+            let outcome = waiting.checkout();
+            // return only the stable category and drop any unexpected acquired session
+            let _ = reply.send(matches!(
+                outcome,
+                Err(NativePostgresError::AcquisitionTimedOut)
+            ));
+        });
+        let observed = result.recv_timeout(Duration::from_secs(3));
+        {
+            let mut state = pool.shared.lock_state().unwrap();
+            assert_eq!(state.total, 1);
+            // unblock a regressed waiter without allowing a network attempt
+            state.closed = true;
+            pool.shared.available.notify_all();
+        }
+        pool.shared.cancel_reservation();
+        caller.join().unwrap();
+        assert_eq!(observed, Ok(true));
+        pool.close().unwrap();
+    }
+
+    /// keep local client bookkeeping independent of a full SQL command queue
+    #[test]
+    fn registry_check_and_retirement_do_not_wait_for_command_capacity() {
+        let (commands, _pending) = mpsc::channel(1);
+        let driver = NativePostgresDriver {
+            clients: Arc::new(DriverClients::default()),
+            commands,
+        };
+        let (reply, _query) = reply_channel();
+        driver
+            .dispatch(DriverCommand::BatchExecute {
+                connection_id: 1,
+                reply: reply.clone(),
+                sql: "SELECT 1".to_owned(),
+            })
+            .unwrap();
+        assert!(matches!(
+            driver.dispatch(DriverCommand::BatchExecute {
+                connection_id: 1,
+                reply,
+                sql: "SELECT 1".to_owned(),
+            }),
+            Err(NativePostgresError::RuntimeSaturated)
+        ));
+        assert!(matches!(
+            driver.check(1),
+            Err(NativePostgresError::SessionReleased)
+        ));
+        driver.close(1).unwrap();
+    }
+
     /// Keep transaction cleanup ownership after ordinary failed driver commands.
     #[test]
     fn failed_completion_never_recycles_an_unproven_transaction() {
         let pool = NativePostgresPool::new(configuration()).unwrap();
         assert!(matches!(
-            pool.shared.admit().unwrap(),
+            pool.shared
+                .admit(Instant::now() + Duration::from_secs(3))
+                .unwrap(),
             PoolAdmission::Reserved
         ));
         let mut session = NativePostgresSession::new(Arc::clone(&pool.shared), u64::MAX);
@@ -1308,7 +1425,9 @@ mod tests {
         use std::time::Instant;
         let pool = NativePostgresPool::new(configuration()).unwrap();
         assert!(matches!(
-            pool.shared.admit().unwrap(),
+            pool.shared
+                .admit(Instant::now() + Duration::from_secs(3))
+                .unwrap(),
             PoolAdmission::Reserved
         ));
         let closing = pool.clone();

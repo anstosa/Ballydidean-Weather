@@ -8,11 +8,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use tokio::{runtime::Builder, sync::oneshot, task::LocalSet};
-use weather_api::{InactiveForecastServiceRuntime, WeatherServiceBoundaries};
+use weather_api::{
+    AdmittedPrivateRouteAuthority, FORECAST_OBSERVATION_INPUT_PATH, InactiveForecastServiceRuntime,
+    PrivateServiceListenerOwner, WeatherServiceBoundaries, WeatherServiceRainFallbackDiagnostic,
+};
 use weather_runtime::{
     EncodedApiMaintenanceRequestOwners, HttpApiMaintenanceArchiveRelay,
     NativeAdjustmentMaintenanceWireEncoder, NativeApiMaintenanceHttpRequest,
-    NativeApiMaintenanceRequestBodyCodec, NativeApiPreparedListeners,
+    NativeApiMaintenanceRequestBodyCodec, NativeApiPreparedListeners, NativeApiTimeValues,
     NativeHttpListenerConfiguration, NativePublicApiHttpRequest, NativeWeatherServiceWireEncoder,
     NativeWirePrimitives, WeatherApiPreparedListeners,
 };
@@ -21,9 +24,15 @@ use super::api_repository_startup_fixture::{
     maintenance_capture_fixture::{NoArchive, Values},
     start_prepared_api_fixture_with_checkouts,
 };
-use super::{FixtureClock, SIDECAR_AS_OF, UnusedBoundary};
+use super::{ApiPoolEvent, FORECAST_OBSERVATION_INPUT_SQL, FixtureClock, SIDECAR_AS_OF};
 
 const SCHEDULE_PATH: &str = "/internal/adjustment-maintenance/schedule-slots";
+const EXPECTED_OBSERVATION_BODY: &[u8] = b"{\"contractVersion\":\"forecast-observation-input/v1\",\"generatedAt\":\"2026-09-07T18:03:00.000Z\",\"projectionFrom\":\"2026-09-07T07:00:00.000Z\",\"queryFrom\":\"2026-09-06T17:43:00.000Z\",\"records\":[],\"site\":{\"slug\":\"ballydidean\",\"timezone\":\"America/Los_Angeles\"},\"through\":\"2026-09-07T18:03:00.000Z\"}";
+
+/// Ignore rain diagnostics outside this observation and listener lifecycle fixture.
+fn ignore_rain_diagnostic(_diagnostic: WeatherServiceRainFallbackDiagnostic) -> Result<(), ()> {
+    Ok(())
+}
 
 /// Reserve two distinct nonzero loopback ports until both assignments are known.
 fn reserve_loopback_ports() -> (NonZeroU16, NonZeroU16) {
@@ -63,6 +72,7 @@ fn listener_configuration() -> NativeHttpListenerConfiguration {
 #[test]
 fn native_api_process_serves_and_stops_both_prepared_listeners() {
     let mut prepared = start_prepared_api_fixture_with_checkouts(2);
+    let pool_events = Rc::clone(&prepared.pool_events);
     let public = prepared
         .listeners
         .public
@@ -99,6 +109,23 @@ fn native_api_process_serves_and_stops_both_prepared_listeners() {
                 "{}",
                 String::from_utf8_lossy(&public_response)
             );
+            let observation_request = format!(
+                "GET {FORECAST_OBSERVATION_INPUT_PATH} HTTP/1.1\r\nHost: api\r\nConnection: close\r\n\r\n"
+            );
+            let observation_response = exchange(public_address, observation_request.as_bytes());
+            assert!(
+                observation_response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+                "{}",
+                String::from_utf8_lossy(&observation_response)
+            );
+            let observation_separator = observation_response
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .expect("complete observation HTTP head");
+            assert_eq!(
+                &observation_response[observation_separator + 4..],
+                EXPECTED_OBSERVATION_BODY
+            );
             let maintenance_response = exchange(
                 maintenance_address,
                 format!("GET {SCHEDULE_PATH} HTTP/1.1\r\nHost: api\r\nConnection: close\r\n\r\n")
@@ -122,31 +149,35 @@ fn native_api_process_serves_and_stops_both_prepared_listeners() {
                             Ok(request) => request,
                             Err(error) => return error.response(head),
                         };
-                    let boundary = UnusedBoundary;
+                    let time = NativeApiTimeValues::default();
                     let inactive =
                         InactiveForecastServiceRuntime::unconfigured(SIDECAR_AS_OF, SIDECAR_AS_OF);
                     let boundaries = WeatherServiceBoundaries {
                         nominal_data_at: None,
-                        time_resolver: &boundary,
-                        history: &boundary,
-                        tides: &boundary,
-                        forecast: &boundary,
+                        time_resolver: &NativeWirePrimitives,
+                        history: &time,
+                        tides: &time,
+                        forecast: &time,
                         forecast_runtime: &inactive,
                         forecast_wind_runtime: None,
                         forecast_temperature_runtime: None,
                         forecast_rain_runtime: None,
-                        trends: &boundary,
-                        daily_precipitation: &boundary,
-                        rain_collection: &boundary,
-                        forecast_observation: &boundary,
+                        trends: &time,
+                        daily_precipitation: &time,
+                        rain_collection: &time,
+                        forecast_observation: &time,
                         version: None,
                     };
-                    // route through the actual public request target and wire owners
-                    request.serve(
+                    // exercise the same API-port selector used by the installed handler
+                    request.serve_api_listener(
                         &mut *app.borrow_mut(),
+                        AdmittedPrivateRouteAuthority::admitted(
+                            PrivateServiceListenerOwner::ForecastObservationProjection,
+                        ),
                         &mut FixtureClock,
                         &boundaries,
                         &mut NativeWeatherServiceWireEncoder::new(NativeWirePrimitives),
+                        &mut ignore_rain_diagnostic,
                     )
                 },
                 // adapt private traffic with the retained application owner
@@ -184,8 +215,8 @@ fn native_api_process_serves_and_stops_both_prepared_listeners() {
         client.join().unwrap();
         (report, public_address, maintenance_address)
     });
-    assert_eq!(report.public.accepted_connections, 1);
-    assert_eq!(report.public.clean_connections, 1);
+    assert_eq!(report.public.accepted_connections, 2);
+    assert_eq!(report.public.clean_connections, 2);
     assert_eq!(report.public.protocol_errors, 0);
     let maintenance_report = report.maintenance.expect("maintenance report");
     assert_eq!(maintenance_report.accepted_connections, 1);
@@ -193,6 +224,22 @@ fn native_api_process_serves_and_stops_both_prepared_listeners() {
     assert_eq!(maintenance_report.protocol_errors, 0);
     assert!(TcpStream::connect_timeout(&public_address, Duration::from_millis(250)).is_err());
     assert!(TcpStream::connect_timeout(&maintenance_address, Duration::from_millis(250)).is_err());
+    assert_eq!(
+        pool_events
+            .borrow()
+            .iter()
+            .filter(|event| matches!(event, ApiPoolEvent::Query(sql, 1) if *sql == FORECAST_OBSERVATION_INPUT_SQL))
+            .count(),
+        1
+    );
+    assert_eq!(
+        pool_events
+            .borrow()
+            .iter()
+            .filter(|event| matches!(event, ApiPoolEvent::Checkout))
+            .count(),
+        2
+    );
 }
 
 /// Prove a maintenance bind conflict releases a previously bound public socket.

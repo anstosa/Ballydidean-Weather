@@ -138,7 +138,7 @@ where
     <Database::Session as ScheduledRunFailureCommandPort>::Error: Display,
 {
     /// Execute Ambient through one retained source session and delegate other families.
-    fn run_source<Clock: FnMut() -> i64>(
+    fn run_source_before_success<Clock: FnMut() -> i64>(
         &mut self,
         repository: &mut WorkerIterationDatabaseRepository<'a, Database, Values>,
         source: &WorkerDueSource,
@@ -146,7 +146,9 @@ where
     ) -> Result<SourceRunResult, TaskFailure> {
         // preserve fallback routing without consuming an execution clock
         let WorkerDueSource::Ambient(source) = source else {
-            return self.other.run_source(repository, source, clock);
+            return self
+                .other
+                .run_source_before_success(repository, source, clock);
         };
         let _execution_started_at_ms = clock();
         let configuration = self
@@ -205,14 +207,16 @@ impl<Transport: WorkerAmbientWeatherTransport> ScheduledProvider
             return Err(TaskFailure {
                 attempts: 0,
                 code: "ambient_weather_provider_deadline_missing".to_owned(),
-            });
+            }
+            .into());
         };
         // preserve an ordinary unavailable-provider failure after durable start
         let Some(transport) = self.transport.as_mut() else {
             return Err(TaskFailure {
                 attempts: 0,
                 code: "provider_unavailable".to_owned(),
-            });
+            }
+            .into());
         };
         let io = transport.bind_request(&request)?;
         RetryingAmbientWeatherProvider::with_controls(io, self.controls, Some(deadline_at_ms))

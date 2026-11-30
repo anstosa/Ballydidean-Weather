@@ -1,14 +1,20 @@
+//! actual-process differential for one complete forecast-training export transaction.
+
+#![cfg(all(
+    feature = "node-zlib-candidate",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use weather_edge::{ArchiveWirePrimitives, RevisionArchiveCanonicalCodec};
-
-use crate::forecast_training_package_manifest::FORECAST_TRAINING_STATION_KEYS;
-use crate::{NativeWirePrimitives, stream_native_forecast_training_export};
+use weather_runtime::{FORECAST_TRAINING_STATION_KEYS, NativeWirePrimitives};
 
 const DATE: &str = "2026-10-01";
 const CONTRACT_HASHES: [(&str, &str); 8] = [
@@ -48,26 +54,14 @@ const CONTRACT_HASHES: [(&str, &str); 8] = [
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
-/// Compare one complete transaction through the actual Node and native package pipelines.
+/// compare one complete transaction through the actual Node and native child processes.
 #[test]
-fn native_full_export_matches_node_build_tar_and_gzip() {
+fn native_forecast_training_export_process_matches_node_build_tar_and_gzip() {
     let fixture = Fixture::new();
     let repository = repository_root();
     let stream = complete_transaction_stream(&repository);
     let input_path = fixture.path.join("transaction.jsonl");
     fs::write(&input_path, &stream).expect("write transaction fixture");
-
-    let scratch = fixture.path.join("native-scratch");
-    let mut native_archive = Vec::new();
-    let native = stream_native_forecast_training_export(
-        Cursor::new(&stream),
-        DATE,
-        DATE,
-        &scratch,
-        &mut native_archive,
-    )
-    .expect("build native forecast-training archive");
-    assert_eq!(native.row_count, 264);
 
     let node_root = fixture.path.join("node-package");
     let script = repository.join("deploy/scripts/forecast-training-package.mjs");
@@ -88,10 +82,44 @@ fn native_full_export_matches_node_build_tar_and_gzip() {
         .expect("Node manifest identity is UTF-8")
         .trim()
         .to_owned();
-    assert_eq!(native.manifest_sha256, node_manifest);
+    let node_manifest_document: Value = serde_json::from_slice(
+        &fs::read(node_root.join("manifest.json")).expect("read Node package manifest"),
+    )
+    .expect("parse Node package manifest");
+    assert_eq!(node_manifest_document["totalRowCount"].as_u64(), Some(264));
 
+    let scratch = fixture.path.join("native-scratch");
+    let command_root = fixture.path.join("unused-evidence-root");
+    let native = Command::new(env!("CARGO_BIN_EXE_weather-evidence"))
+        .arg("stream-forecast-training-export")
+        .args([DATE, DATE])
+        .arg(&scratch)
+        .env("WEATHER_ADJUSTMENT_EVIDENCE_ROOT", &command_root)
+        .stdin(Stdio::from(
+            fs::File::open(&input_path).expect("open transaction fixture for native stdin"),
+        ))
+        .output()
+        .expect("run native forecast-training export process");
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
     let node_archive = package_archive(&node_root);
-    assert_eq!(native_archive, node_archive);
+    assert_eq!(native.stdout, node_archive);
+    assert_eq!(
+        native.stderr,
+        format!(
+            "Streaming verified Ballydidean forecast-training export {DATE}..{DATE} manifest={node_manifest} rows<=4000000 oracle=3045600 export_rows_not_training_events\n"
+        )
+        .as_bytes()
+    );
+    assert_eq!(
+        fs::read(&input_path).expect("reread transaction fixture"),
+        stream
+    );
+    assert!(!scratch.exists());
+    assert!(!command_root.exists());
 }
 
 /// Build a source-valid one-day stream with all eleven physical station hourly grids.

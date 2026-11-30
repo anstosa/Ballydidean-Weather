@@ -92,6 +92,57 @@ pub struct ArchivedRainPerformanceReport {
     pub verified_capture_count: usize,
 }
 
+/// Evidence identities needed by the capture-bound archive adapter.
+pub trait RainArchiveEvidenceIdentityValues {
+    /// Resolve the admitted local date without requesting an unbound target.
+    fn archive_local_date(&mut self, valid_at: &str) -> Option<String>;
+
+    /// Admit one original receipt clock.
+    fn archive_receipt_clock(&mut self, value: &str) -> Option<String>;
+
+    /// Hash the original model-bound edge identity.
+    fn archive_edge_row_identity(
+        &mut self,
+        edge: &AdmittedRainEdgeEvidence,
+        model_sha256: &str,
+    ) -> Option<String>;
+
+    /// Hash the original model-free edge identity.
+    fn archive_best_match_edge_row_identity(
+        &mut self,
+        edge: &AdmittedRainEdgeEvidence,
+    ) -> Option<String>;
+}
+
+impl<T: RainPerformanceEvidenceValues> RainArchiveEvidenceIdentityValues for T {
+    /// Reuse an existing evidence owner's local calendar.
+    fn archive_local_date(&mut self, valid_at: &str) -> Option<String> {
+        RainPerformanceEvidenceValues::local_date(self, valid_at)
+    }
+
+    /// Reuse an existing evidence owner's receipt clock.
+    fn archive_receipt_clock(&mut self, value: &str) -> Option<String> {
+        RainPerformanceEvidenceValues::receipt_clock(self, value)
+    }
+
+    /// Reuse an existing evidence owner's model-bound row identity.
+    fn archive_edge_row_identity(
+        &mut self,
+        edge: &AdmittedRainEdgeEvidence,
+        model_sha256: &str,
+    ) -> Option<String> {
+        RainPerformanceEvidenceValues::edge_row_identity(self, edge, model_sha256)
+    }
+
+    /// Reuse an existing evidence owner's model-free row identity.
+    fn archive_best_match_edge_row_identity(
+        &mut self,
+        edge: &AdmittedRainEdgeEvidence,
+    ) -> Option<String> {
+        RainPerformanceEvidenceValues::best_match_edge_row_identity(self, edge)
+    }
+}
+
 /// Approved body, capture, target, evidence, and calendar owners.
 ///
 /// The retained model is fixed natively while feature admission and UTC formatting remain separate
@@ -99,7 +150,7 @@ pub struct ArchivedRainPerformanceReport {
 pub trait RainArchivePerformanceOwners:
     WorkerRainAdjustmentCaptureValues
     + RainArchiveTargetIdentityValues
-    + RainPerformanceEvidenceValues
+    + RainArchiveEvidenceIdentityValues
     + RainPerformanceReportCalendar
 {
     /// Inflate one verified gzip member under the original two-megabyte limit.
@@ -147,7 +198,7 @@ where
 {
     /// delegate the admitted local calendar.
     fn local_date(&mut self, valid_at: &str) -> Option<String> {
-        RainPerformanceEvidenceValues::local_date(self.owners, valid_at)
+        self.owners.archive_local_date(valid_at)
     }
 
     /// replay and cache the native fixed-gauge target.
@@ -175,7 +226,7 @@ where
 
     /// delegate the admitted receipt clock.
     fn receipt_clock(&mut self, value: &str) -> Option<String> {
-        RainPerformanceEvidenceValues::receipt_clock(self.owners, value)
+        self.owners.archive_receipt_clock(value)
     }
 
     /// delegate the model-bound edge identity.
@@ -184,12 +235,12 @@ where
         edge: &AdmittedRainEdgeEvidence,
         model_sha256: &str,
     ) -> Option<String> {
-        RainPerformanceEvidenceValues::edge_row_identity(self.owners, edge, model_sha256)
+        self.owners.archive_edge_row_identity(edge, model_sha256)
     }
 
     /// delegate the model-free Best Match identity.
     fn best_match_edge_row_identity(&mut self, edge: &AdmittedRainEdgeEvidence) -> Option<String> {
-        RainPerformanceEvidenceValues::best_match_edge_row_identity(self.owners, edge)
+        self.owners.archive_best_match_edge_row_identity(edge)
     }
 }
 

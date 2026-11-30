@@ -105,7 +105,7 @@ const sites = await request("GET", "/api/v1/sites");
 const sitesBody = await sites.json();
 const current = await request(
   "GET",
-  "/api/v1/sites/ballydidean/current?source=11",
+  "/api/v1/sites/%62allydidean/%63urrent?source=11",
 );
 const currentBody = await current.json();
 const tides = await request("HEAD", "/api/v1/sites/ballydidean/tides");
@@ -174,6 +174,15 @@ assert.deepEqual([
   "invalid_query",
   "internal_error",
 ]);
+assert.equal(clockReads - startupClockReads, 8);
+assert.equal(siteReads, 7);
+
+// keep path encoding failures separate from request-clock and repository work
+const invalidPath = await request("GET", "/api/v1/sit%C3");
+assert.equal(invalidPath.status, 400);
+assert.deepEqual(await invalidPath.json(), {
+  error: { code: "invalid_path", message: "Path is not valid UTF-8" },
+});
 assert.equal(clockReads - startupClockReads, 8);
 assert.equal(siteReads, 7);
 
@@ -582,6 +591,7 @@ process.stdout.write(`site-reads=${String(siteReads)}\n`);
 process.stdout.write("current=11|2026-08-22T05:00:00.000Z\n");
 process.stdout.write("history-limits=2|2\n");
 process.stdout.write("head-bytes=0\n");
+process.stdout.write("path-encoding=200|400\n");
 process.stdout.write("codes=method_not_allowed|not_found|site_not_found|invalid_query|internal_error\n");
 process.stdout.write("divergent=2026-08-20T05:00:00.000Z|2026-08-22T05:00:00.000Z|1\n");
 process.stdout.write("extended=daily|rain-collection|forecast|trends|pressure-fail-raw|head\n");

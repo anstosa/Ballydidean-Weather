@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hyper::Method;
-use hyper::header::{ACCEPT, CONTENT_TYPE, HeaderValue, RETRY_AFTER, USER_AGENT};
+use hyper::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER, USER_AGENT};
+use hyper::{Method, StatusCode};
 use url::Url;
 use weather_edge::{
     AdmittedXweatherTileTarget, EdgeXweatherCredentials, MAXIMUM_XWEATHER_TILE_BYTES,
@@ -13,6 +13,7 @@ use weather_edge::{
     XweatherTileDiagnostics, XweatherTileHttpMethod, XweatherTileHttpPort, XweatherTileHttpRequest,
     XweatherTileHttpResponse, XweatherTileHttpResponseHead, XweatherTileRedirectPolicy,
     XweatherTileTargetInput, XweatherTileTargetPort, XweatherTileTransportFailureKind,
+    xweather_tile_accepts_body,
 };
 
 use crate::{
@@ -117,7 +118,8 @@ impl XweatherTileHttpPort for NativeXweatherTileHttp {
             .map_err(|_| NativeOutboundHttpError::InvalidRequest)?;
         let outbound = NativeOutboundHttpRequest::new(Method::GET, target)?
             .header(ACCEPT, accept)
-            .header(USER_AGENT, user_agent);
+            .header(USER_AGENT, user_agent)
+            .admit_response_body(accepts_tile_body);
         let response = self.client.execute(
             outbound,
             Duration::from_millis(request.timeout_ms),
@@ -147,7 +149,7 @@ impl XweatherTileHttpPort for NativeXweatherTileHttp {
     }
 }
 
-/// One completely consumed native response exposed through the edge streaming contract.
+/// One admitted native response exposed through the edge streaming contract.
 pub struct NativeXweatherTileResponse {
     response: NativeOutboundHttpResponse,
 }
@@ -158,8 +160,8 @@ impl XweatherTileHttpResponse for NativeXweatherTileResponse {
     /// Decode only the status content type and numeric Retry-After metadata.
     fn head(&self) -> XweatherTileHttpResponseHead {
         XweatherTileHttpResponseHead {
-            content_type: header_text(&self.response, CONTENT_TYPE),
-            retry_after_seconds: header_text(&self.response, RETRY_AFTER)
+            content_type: header_text(&self.response.headers, CONTENT_TYPE).map(str::to_owned),
+            retry_after_seconds: header_text(&self.response.headers, RETRY_AFTER)
                 .and_then(|value| value.trim().parse::<f64>().ok()),
             status_code: self.response.status,
         }
@@ -260,24 +262,23 @@ fn encode_uri_component(value: &str) -> String {
     encoded
 }
 
-/// Decode one response header without retaining invalid protocol bytes.
-fn header_text(
-    response: &NativeOutboundHttpResponse,
-    name: hyper::header::HeaderName,
-) -> Option<String> {
-    response
-        .headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
+/// Apply the edge's status and media-type contract at the actual transport head.
+fn accepts_tile_body(status: StatusCode, headers: &HeaderMap) -> bool {
+    xweather_tile_accepts_body(status.as_u16(), header_text(headers, CONTENT_TYPE))
+}
+
+/// Borrow one response header without retaining invalid protocol bytes.
+fn header_text(headers: &HeaderMap, name: hyper::header::HeaderName) -> Option<&str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, Read, Write};
     use std::net::TcpListener;
     use std::path::Path;
+    use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
     use weather_edge::{
@@ -371,6 +372,66 @@ mod tests {
         let lower = observed.to_ascii_lowercase();
         assert!(lower.contains("accept: image/png\r\n"));
         assert!(lower.contains("user-agent: ballydidean-weather/1.0\r\n"));
+    }
+
+    /// Return a rejected head with its retry metadata before the provider releases the body.
+    #[test]
+    fn returns_rejected_head_while_provider_body_is_held() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release, held) = mpsc::sync_channel(1);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let mut line = String::new();
+            // wait for complete headers before publishing the provider refusal
+            loop {
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                // stop at the empty header delimiter
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            stream
+                .write_all(
+                    concat!(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\n",
+                        "Retry-After: 2\r\nContent-Length: 6\r\nConnection: close\r\n\r\n",
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            let returned_before_body = held.recv_timeout(Duration::from_secs(3)).is_ok();
+            // let an eager reader finish so its incorrect ordering fails the assertion
+            if !returned_before_body {
+                let _ = stream.write_all(b"denied");
+            }
+            returned_before_body
+        });
+        let http = NativeXweatherTileHttp::new(Arc::new(NativeOutboundHttp::new().unwrap()));
+        let reply = http.execute(&XweatherTileHttpRequest {
+            accept: "image/png",
+            method: XweatherTileHttpMethod::Get,
+            redirect: XweatherTileRedirectPolicy::Follow,
+            target: AdmittedXweatherTileTarget::admitted(format!("http://{address}/fixture")),
+            timeout_ms: XWEATHER_TILE_TIMEOUT_MS,
+            user_agent: "Ballydidean-Weather/1.0",
+        });
+        let _ = release.send(());
+        assert!(
+            server.join().unwrap(),
+            "transport waited for the refused body"
+        );
+        let response = reply.unwrap();
+        let head = response.head();
+        assert_eq!(head.status_code, 429);
+        assert_eq!(head.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(head.retry_after_seconds, Some(2.0));
+        assert!(response.response.body.is_empty());
     }
 
     /// Reject non-loopback cleartext origins before credentials can enter a target.

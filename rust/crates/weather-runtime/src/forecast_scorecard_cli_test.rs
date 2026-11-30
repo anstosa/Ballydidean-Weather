@@ -194,7 +194,7 @@ impl RainPerformanceTimestampValues for FixtureValues {
     }
 }
 
-impl ScorecardCommandValues for FixtureValues {
+impl ScorecardVerificationValues for FixtureValues {
     type Error = io::Error;
 
     /// capture one deterministic creation and verification clock.
@@ -206,7 +206,9 @@ impl ScorecardCommandValues for FixtureValues {
     fn read_scorecard_file(&mut self, raw: &str) -> Result<Vec<u8>, Self::Error> {
         fs::read(raw)
     }
+}
 
+impl ScorecardCommandValues for FixtureValues {
     /// order fixed-width fixture dates like javascript labels.
     fn compare_scorecard_labels(&self, left: &str, right: &str) -> Ordering {
         left.encode_utf16().cmp(right.encode_utf16())
@@ -313,6 +315,47 @@ fn v1_scorecard_cli_writes_and_verifies_exact_native_output() {
 
     assert_eq!(verify_status, 0);
     assert_eq!(verify_stdout, format!("{SCORECARD_HASH}\n").as_bytes());
+
+    // the standalone verifier requires no result writer or creation effect
+    let mut standalone_stdout = Vec::new();
+    assert_eq!(
+        run_forecast_scorecard_verification_cli(&verify_argv, &mut values, &mut standalone_stdout),
+        Ok(0)
+    );
+    assert_eq!(standalone_stdout, verify_stdout);
+}
+
+/// Read only the exact scorecard ceiling plus a refusal byte from an oversized file.
+#[test]
+fn native_scorecard_verification_file_bound_and_diagnostics() {
+    let directory = FixtureDirectory::new();
+    let files =
+        NativeScorecardFiles::new(directory.path().to_path_buf()).expect("bounded file owner");
+    let bytes = vec![b' '; FORECAST_SCORECARD_MAX_BYTES + 64];
+    write_fixture(directory.path(), "large.json", &bytes);
+    assert_eq!(
+        files
+            .read_verified_input("large.json")
+            .expect("bounded input")
+            .len(),
+        FORECAST_SCORECARD_MAX_BYTES + 1
+    );
+    let missing = files
+        .read_verified_input("absent.json")
+        .expect_err("missing file");
+    assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+    assert_eq!(
+        missing.to_string(),
+        format!(
+            "ENOENT: no such file or directory, open '{}'",
+            directory.path().join("absent.json").display()
+        )
+    );
+    let directory_error = files.read_verified_input(".").expect_err("directory input");
+    assert_eq!(
+        directory_error.to_string(),
+        "EISDIR: illegal operation on a directory, read"
+    );
 }
 
 /// build one reusable complete ordinary family card.

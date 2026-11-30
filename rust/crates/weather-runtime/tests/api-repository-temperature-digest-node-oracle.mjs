@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { canonicalSha256 } from "../../../../packages/forecast-adjustment/dist/index.js";
 
 const recentErrorState = {
   b24C: null,
@@ -16,4 +17,6 @@ const recentErrorState = {
   windowEndValidAt: "2026-09-07T05:00:00.000Z",
 };
 
+// report the distinct persisted and public response digests
 console.log(createHash("sha256").update(JSON.stringify(recentErrorState)).digest("hex"));
+console.log(canonicalSha256(recentErrorState));

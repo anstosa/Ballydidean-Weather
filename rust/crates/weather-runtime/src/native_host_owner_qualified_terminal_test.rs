@@ -1,3 +1,5 @@
+use std::io::{Read, Write};
+
 use weather_contracts::JsonValue;
 use weather_edge::{ArchiveWirePrimitives, RevisionArchiveCanonicalCodec};
 
@@ -92,6 +94,59 @@ fn qualified_terminal_projects_resource_and_operator_off_classes() {
         .expect("project qualified no-action terminal SQL");
     assert!(sql.contains("resource_refused_no_action"));
     assert!(sql.contains("weather_record_adjustment_shadow_terminal_result_v2"));
+}
+
+/// Check a normal no-action projection or emit the exact SQL for a disposable PostgreSQL fixture.
+#[test]
+fn qualified_terminal_disposable_postgres_projection() {
+    // keep the default CI invocation independent of local fixture inputs
+    let Some(mode) = std::env::var_os("WEATHER_LOCAL_TERMINAL_SQL_FIXTURE") else {
+        let request = record_request("rejected", "verified_no_action");
+        let sql = qualified_terminal_sql(&request, &hash('8'), "2026-11-25T12:00:00.000Z")
+            .expect("project rejected no-action terminal SQL");
+        assert!(sql.contains("rejected_no_action"));
+        assert!(sql.ends_with("COMMIT;\n"));
+        return;
+    };
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(64 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .expect("read disposable fixture request");
+    assert!(bytes.len() <= 64 * 1024);
+    let request = NativeWirePrimitives
+        .decode_json(&bytes)
+        .expect("decode disposable fixture request");
+    let canonical = NativeWirePrimitives
+        .encode_sorted_json(&request)
+        .expect("canonical fixture request");
+    assert_eq!(bytes, canonical);
+    let identity = format_digest(RevisionArchiveCanonicalCodec::sha256(
+        &NativeWirePrimitives,
+        &bytes,
+    ));
+    // select only the two compiled projection functions without changing runtime admission
+    let sql = match mode.to_str() {
+        Some("terminal") => {
+            let receipt = crate::maintenance_canonical_json::field(&request, "actionReceipt")
+                .expect("fixture action receipt");
+            let completed_at = crate::maintenance_canonical_json::text(receipt, "completedAt")
+                .expect("fixture clock");
+            qualified_terminal_sql(&request, &identity, &completed_at)
+        }
+        Some("retire") => qualified_retirement_sql(&request, &identity),
+        _ => panic!("unsupported disposable fixture projection"),
+    }
+    .expect("project terminal fixture SQL");
+    assert!(sql.starts_with("BEGIN;\n"));
+    assert!(sql.ends_with("COMMIT;\n"));
+    // frame only the generated SQL so the fixture runner can retain the exact bytes
+    write!(
+        std::io::stdout().lock(),
+        "WEATHER-LOCAL-TERMINAL-SQL-BEGIN\n{sql}WEATHER-LOCAL-TERMINAL-SQL-END\n"
+    )
+    .expect("emit disposable fixture SQL");
 }
 
 /// Build only fields consumed by the already validated terminal SQL projection.

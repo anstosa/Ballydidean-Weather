@@ -19,11 +19,11 @@
     "weather:tempest:backfill": "npm run build && node dist/tempest-backfill-cli.js",
     "weather:public-stations:backfill": "npm run build && node dist/public-stations-backfill-cli.js",
     "weather:backfill": "npm run build && node dist/backfill-cli.js",
-    "weather:forecast-adjustment:bundle": "npm run build && cd ../.. && node apps/worker/dist/forecast-adjustment-bundle-cli.js",
-    "weather:forecast-adjustment:evaluate": "npm run build && cd ../.. && node apps/worker/dist/forecast-adjustment-evaluate-cli.js",
-    "weather:forecast-adjustment:evaluate-retained": "npm run build && cd ../.. && node apps/worker/dist/forecast-adjustment-evaluate-retained-cli.js",
-    "weather:forecast-adjustment:evidence": "npm run build && cd ../.. && node apps/worker/dist/forecast-adjustment-evidence-cli.js",
-    "weather:forecast-adjustment:performance": "npm run build && cd ../.. && node apps/worker/dist/forecast-adjustment-performance-cli.js",
+    "weather:forecast-adjustment:bundle": "cd ../.. && bash scripts/forecast-adjustment-evidence-operator.sh bundle",
+    "weather:forecast-adjustment:evaluate": "cd ../.. && bash scripts/forecast-adjustment-evidence-operator.sh evaluate",
+    "weather:forecast-adjustment:evaluate-retained": "cd ../.. && bash scripts/forecast-adjustment-evidence-operator.sh evaluate-retained",
+    "weather:forecast-adjustment:evidence": "cd ../.. && bash scripts/forecast-adjustment-evidence-operator.sh evidence",
+    "weather:forecast-adjustment:performance": "cd ../.. && bash scripts/forecast-adjustment-evidence-operator.sh performance",
     "typecheck": "npm run build:dependencies && tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {

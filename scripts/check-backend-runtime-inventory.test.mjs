@@ -1576,16 +1576,23 @@ test("runtime map covers Compose probes and worker performance executables", asy
   }
   const executableEntryId =
     "import:apps/worker/src/forecast-adjustment-performance-cli.ts";
-  const oneShotRoots = inventory.entries.filter(
-    // select both package declarations that invoke this one-shot
-    (entry) => entry.kind === "package-script" &&
-      entry.command?.includes("forecast-adjustment-performance-cli.js"),
-  );
-  assert.equal(oneShotRoots.length, 2);
+  const operatorEntryId = "private-command:scripts/forecast-adjustment-evidence-operator.sh";
+  const operator = "bash scripts/forecast-adjustment-evidence-operator.sh performance";
 
-  // require the invoked executable in every package one-shot context
-  for (const root of oneShotRoots) {
-    const context = requireMapContext(runtimeMap, root.id);
+  // verify both package declarations route through the shared operator and retain the Node artifact
+  for (const [path, command] of [["package.json", operator], ["apps/worker/package.json", `cd ../.. && ${operator}`]]) {
+    const root = requireEntryId(inventory.entries, `package-script:${path}#weather:forecast-adjustment:performance`);
+    assert.equal(root.command, command);
+    const context = runtimeMap.contexts.find(
+      // choose the server image, where the Node predecessor still ships
+      (candidate) => candidate.rootEntryId === root.id && candidate.imageTarget === "server",
+    );
+    assert.ok(context, `missing server context ${root.id}`);
+    assert.ok(runtimeMap.bindings.some(
+      // cover the new dispatcher edge as well as the retained executable
+      (candidate) => candidate.entryId === operatorEntryId &&
+        candidate.rootEntryId === root.id && candidate.contextId === context.id,
+    ), `missing operator binding ${root.id}`);
     const binding = runtimeMap.bindings.find(
       // match the invoked executable tuple
       (candidate) => candidate.entryId === executableEntryId &&
@@ -2722,6 +2729,27 @@ test("reviewed static inventory preserves metadata policy and derived map", asyn
   ), false);
 
   const buildGeneration = { reachable: true, command: "@entry.command", probe: null, replacement: null };
+  const absentGeneration = { reachable: false, command: null, probe: null, replacement: null };
+  // account for image startup as a candidate build step and not a live application
+  const imageStartup = requireEntryId(
+    inventory.entries,
+    "shell-invocation:scripts/verify-native-runtime-image-startup.sh",
+  );
+  assert.equal(imageStartup.classification, "build");
+  assert.equal(imageStartup.runtime, "shell");
+  assert.deepEqual(imageStartup.invokedRuntimes, ["rust"]);
+  assert.deepEqual(imageStartup.installedPaths, []);
+  assert.deepEqual(reviewedAnnotations(imageStartup), {
+    owner: "release-operations",
+    parityTest: "bash scripts/verify-native-runtime-image-startup.sh",
+    accountingScope: "build-only",
+    generations: {
+      "node-v1": absentGeneration,
+      "node-v1-rollback": absentGeneration,
+      "rust-v1": buildGeneration,
+      mixed: buildGeneration,
+    },
+  });
 
   // keep both contract workspace commands outside the runtime closure
   for (const contractId of contractBuildIds) {

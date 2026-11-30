@@ -8,17 +8,17 @@ use std::time::Duration;
 use weather_contracts::JsonValue;
 use weather_edge::{
     AdmittedPublicApiOrigin, BorrowedForecastSchedulerPublicReadyStarter,
-    BoundedForecastSchedulerSlotReader, ForecastAllocationStatfsPort,
-    ForecastAllocationStatfsSample, ForecastEvidenceMaterial, ForecastEvidenceMaterialCodec,
-    ForecastEvidenceOutcome, ForecastScheduleSettlement, ForecastSchedulerCalendarPort,
-    ForecastSchedulerCaptureRequest, ForecastSchedulerConfiguration, ForecastSchedulerDayOffset,
-    ForecastSchedulerPollDriver, ForecastSchedulerPollStep, ForecastSchedulerPollTimerPort,
-    ForecastSchedulerPorts, ForecastSchedulerPublicReadyStarter, ForecastSchedulerStateCodec,
-    ForecastSchedulerTick, ForecastSchedulerTriggerPort, ForecastSchedulerUtcBase,
-    ForecastSchedulerUtcDay, NativeForecastScheduler, NativeForecastSchedulerPollTarget,
-    PublicApiBodyReadOutcome, PublicApiHttpMethod, PublicApiHttpPort, PublicApiHttpRequest,
-    PublicApiHttpResponse, PublicApiHttpResponseHead, PublicApiRedirectPolicy,
-    RevisionArchiveCanonicalClock,
+    BoundedForecastSchedulerSlotReader, EdgeForecastCaptureActivation,
+    ForecastAllocationStatfsPort, ForecastAllocationStatfsSample, ForecastEvidenceMaterial,
+    ForecastEvidenceMaterialCodec, ForecastEvidenceOutcome, ForecastScheduleSettlement,
+    ForecastSchedulerCalendarPort, ForecastSchedulerCaptureRequest, ForecastSchedulerConfiguration,
+    ForecastSchedulerDayOffset, ForecastSchedulerPollDriver, ForecastSchedulerPollStep,
+    ForecastSchedulerPollTimerPort, ForecastSchedulerPorts, ForecastSchedulerPublicReadyStarter,
+    ForecastSchedulerStateCodec, ForecastSchedulerTick, ForecastSchedulerTriggerPort,
+    ForecastSchedulerUtcBase, ForecastSchedulerUtcDay, NativeForecastScheduler,
+    NativeForecastSchedulerPollTarget, PublicApiBodyReadOutcome, PublicApiHttpMethod,
+    PublicApiHttpPort, PublicApiHttpRequest, PublicApiHttpResponse, PublicApiHttpResponseHead,
+    PublicApiRedirectPolicy, RevisionArchiveCanonicalClock,
 };
 
 use super::{Codec, Fixture, node, read_typed};
@@ -197,19 +197,20 @@ impl PublicApiHttpResponse for SlotsBody {
 struct Trigger(Vec<ForecastSchedulerCaptureRequest>);
 
 impl ForecastSchedulerTriggerPort for Trigger {
-    /// Accept first and catch-up captures, then return the exact injected failure.
+    /// Mirror the retained successful, thrown, and optional archive outcomes.
     fn trigger_forecast_capture(
         &mut self,
         request: ForecastSchedulerCaptureRequest,
     ) -> Result<ForecastScheduleSettlement, Option<String>> {
         self.0.push(request);
-        // only the last attempt receives the source's categorical failure witness
-        if self.0.len() == 3 {
-            return Err(Some("injected_failure".to_owned()));
+        // keep thrown capture failures distinct from ordinary archive settlement
+        match self.0.len() {
+            3 => Err(Some("injected_failure".to_owned())),
+            4 => Ok(ForecastScheduleSettlement::ArchiveUnavailable),
+            _ => Ok(ForecastScheduleSettlement::Evidence(
+                ForecastEvidenceOutcome::Created,
+            )),
         }
-        Ok(ForecastScheduleSettlement::Evidence(
-            ForecastEvidenceOutcome::Created,
-        ))
     }
 }
 
@@ -364,6 +365,8 @@ fn scheduler_lifecycle_matches_node_with_real_native_restart_state() {
     }
     let mut scheduler =
         NativeForecastScheduler::initialize(root.0.clone(), configuration, &mut ports);
+    let activation = scheduler.capture_activation();
+    assert!(activation.channel_bound_active());
     let mut timer = Timer::default();
     let mut driver = ForecastSchedulerPollDriver::new();
     assert!(
@@ -395,6 +398,7 @@ fn scheduler_lifecycle_matches_node_with_real_native_restart_state() {
         assert_stage(&oracle, stage, tick, &scheduler, &codec, &bytes());
     }
     assert!(!scheduler.is_polling());
+    assert!(!activation.channel_bound_active());
     assert!(!driver.has_interval());
     assert_eq!(timer.0, ["immediate", "interval", "clear"]);
     for (name, oracle_key) in [
@@ -406,6 +410,24 @@ fn scheduler_lifecycle_matches_node_with_real_native_restart_state() {
             string(field(&oracle, oracle_key)).as_bytes()
         );
     }
+    // compare a distinct local root whose optional archive is unavailable
+    let outage_root = Root::create();
+    ports.clock.0 = "2026-10-09T00:40:00.000Z";
+    let mut outage =
+        NativeForecastScheduler::initialize(outage_root.0.clone(), configuration, &mut ports);
+    let outage_activation = outage.capture_activation();
+    let outage_tick = outage
+        .run_due(&mut ports)
+        .expect("record the archive outage");
+    assert_stage(
+        &oracle,
+        "archiveOutage",
+        outage_tick,
+        &outage,
+        &codec,
+        &bytes(),
+    );
+    assert!(outage_activation.channel_bound_active());
     let expected = array(field(&oracle, "triggers"));
     assert_eq!(trigger.0.len(), expected.len());
     // prove no extra retry or skipped capture was emitted after a warm restart
@@ -418,7 +440,7 @@ fn scheduler_lifecycle_matches_node_with_real_native_restart_state() {
             weather_edge::ForecastCaptureChannel::SchedulerRequest
         );
     }
-    assert_eq!(calls.borrow().len(), 8);
+    assert_eq!(calls.borrow().len(), 10);
     // bind the exact bounded HTTP method, origin, route, timeout, and content negotiation
     for call in calls.borrow().iter() {
         assert_eq!(call.accept, "application/json");

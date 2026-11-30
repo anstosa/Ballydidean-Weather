@@ -10,15 +10,16 @@ const queryable = {
     queries.push({ sql, values });
     return {
       rows: [{
+        // match PostgreSQL's jsonb field order which the original handler preserves
         value: {
+          state: "free",
+          family: values[0],
+          terminalAt: null,
+          horizonEndAt: "2028-08-26T07:00:00.000Z",
           contractVersion: "adjustment-shadow-registration-slot/v3",
           epochWitnessSha256: "d".repeat(64),
-          family: values[0],
-          horizonEndAt: "2028-08-26T07:00:00.000Z",
           registrationSha256: null,
           scheduleContractSha256: "e".repeat(64),
-          state: "free",
-          terminalAt: null,
         },
       }],
     };

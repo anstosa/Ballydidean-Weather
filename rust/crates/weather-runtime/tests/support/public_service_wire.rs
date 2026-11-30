@@ -60,10 +60,23 @@ fn public_service_wire_matches_original_node() {
         revisionCount: forecast.revisionCount,
         validAt: forecast.validAt.clone(),
     };
+    let mut current_metadata = record.metadata.clone();
+    // only the current route includes explicit unavailable sensor air quality
+    let Nullable::Value(provider) = &mut current_metadata.provider else {
+        panic!("fixture provider metadata must be present");
+    };
+    // assert that the invalid truncated sensor key was omitted
+    let Nullable::Value(sensors) = &mut provider.propertySensors else {
+        panic!("fixture sensor metadata must be present");
+    };
+    let [sensor] = sensors.as_mut_slice() else {
+        panic!("only the valid fixture sensor should remain");
+    };
+    sensor.airQuality = FieldPresence::Value(Nullable::Null);
     let current = c::ApiCurrentWeatherRecord {
         freshness: record.freshness.clone(),
         id: record.id.clone(),
-        metadata: record.metadata.clone(),
+        metadata: current_metadata,
         metrics: record.metrics.clone(),
         productRunAt: record.productRunAt.clone(),
         provenance: record.provenance.clone(),
@@ -267,7 +280,7 @@ fn source(gauge: bool) -> ActiveSiteRow {
     row
 }
 
-/// Build the exact typed raw record projected by the original forecast implementation.
+/// build the same raw record including strings that cross JavaScript slice bounds
 fn forecast_row() -> c::WeatherRecordRow {
     c::WeatherRecordRow {
         adapterVersion: s("open-meteo-forecast-daily/v4"),
@@ -289,14 +302,34 @@ fn forecast_row() -> c::WeatherRecordRow {
         productRunAt: Nullable::Value(instant(RECEIVED_AT)),
         providerKey: "open-meteo".to_owned(),
         providerMetadata: Nullable::Value(vec![
-            field("dataset", json_text("forecast")),
+            field("dataset", json_text(&format!("{}😀", "d".repeat(255)))),
             field("elevation_m", JsonValue::Number(15.5)),
-            field("grid_cell", json_text("cell-1")),
+            field("grid_cell", json_text(&format!("{}😀", "g".repeat(255)))),
+            field(
+                "property_sensors",
+                JsonValue::Array(vec![
+                    JsonValue::Object(vec![
+                        field("key", json_text("pm25-yard")),
+                        field("model", json_text(&format!("{}😀", "m".repeat(255)))),
+                    ]),
+                    JsonValue::Object(vec![
+                        field("key", json_text(&format!("{}😀", "k".repeat(255)))),
+                        field("model", json_text("omit this sensor")),
+                    ]),
+                ]),
+            ),
         ]),
         qualityMetadata: Nullable::Value(vec![
             field("confidence_percent", JsonValue::Number(95.0)),
-            field("flags", JsonValue::Array(vec![json_text("fixture")])),
-            field("status", json_text("ready")),
+            field(
+                "flags",
+                JsonValue::Array(vec![json_text(&format!("{}😀", "f".repeat(127)))]),
+            ),
+            field(
+                "interpolation",
+                json_text(&format!("{}😀", "i".repeat(254))),
+            ),
+            field("status", json_text(&format!("{}😀", "s".repeat(255)))),
         ]),
         relativeHumidityPercent: n(83.0),
         revisionCount: 2,

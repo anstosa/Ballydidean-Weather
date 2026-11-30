@@ -409,10 +409,12 @@ pub struct ApiWeatherRecordMetadataDevice {
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApiWeatherRecordMetadataProvider {
-    pub dataset: Nullable<String>,
+    #[doc = "wire rule: raw-utf16-string, exact UTF-16 code units including lone surrogates"]
+    pub dataset: Nullable<Vec<u16>>,
     #[doc = "wire rule: finite-f64, NaN and infinities excluded"]
     pub elevationM: Nullable<f64>,
-    pub gridCell: Nullable<String>,
+    #[doc = "wire rule: raw-utf16-string, exact UTF-16 code units including lone surrogates"]
+    pub gridCell: Nullable<Vec<u16>>,
     pub propertySensors: Nullable<Vec<ApiPropertySensorSnapshot>>,
 }
 
@@ -421,9 +423,12 @@ pub struct ApiWeatherRecordMetadataProvider {
 pub struct ApiWeatherRecordMetadataQuality {
     #[doc = "wire rule: finite-f64, NaN and infinities excluded"]
     pub confidencePercent: Nullable<f64>,
-    pub flags: Nullable<Vec<String>>,
-    pub interpolation: Nullable<String>,
-    pub status: Nullable<String>,
+    #[doc = "wire rule: raw-utf16-string, exact UTF-16 code units including lone surrogates"]
+    pub flags: Nullable<Vec<Vec<u16>>>,
+    #[doc = "wire rule: raw-utf16-string, exact UTF-16 code units including lone surrogates"]
+    pub interpolation: Nullable<Vec<u16>>,
+    #[doc = "wire rule: raw-utf16-string, exact UTF-16 code units including lone surrogates"]
+    pub status: Nullable<Vec<u16>>,
 }
 
 #[allow(non_snake_case)]
@@ -5097,7 +5102,8 @@ pub struct ApiPropertySensorSnapshot {
     #[doc = "wire rule: safe-unsigned-integer, range 0..=9007199254740991"]
     pub channel: Nullable<u64>,
     pub key: String,
-    pub model: String,
+    #[doc = "wire rule: raw-utf16-string, exact UTF-16 code units including lone surrogates"]
+    pub model: Vec<u16>,
     #[doc = "wire rule: ordered-finite-f64-record, ordered unique string keys and finite values"]
     pub readings: OrderedFiniteNumberRecord,
 }

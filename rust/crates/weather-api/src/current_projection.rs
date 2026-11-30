@@ -134,7 +134,7 @@ fn project_metadata(
             vendor: row.deviceVendor.clone(),
         }),
     };
-    let quality = project_quality(&row.qualityMetadata)?;
+    let quality = project_quality(&row.qualityMetadata);
     let provider = project_provider(
         &row.providerMetadata,
         Some(SensorAirQualityContext {
@@ -158,17 +158,18 @@ fn project_metadata(
 /// project allowlisted quality metadata
 pub(crate) fn project_quality(
     metadata: &Nullable<Vec<(Vec<u16>, JsonValue)>>,
-) -> Result<Nullable<ApiWeatherRecordMetadataQuality>, CurrentProjectionError> {
+) -> Nullable<ApiWeatherRecordMetadataQuality> {
+    // preserve an absent quality object
     let Nullable::Value(metadata) = metadata else {
-        return Ok(Nullable::Null);
+        return Nullable::Null;
     };
 
-    Ok(Nullable::Value(ApiWeatherRecordMetadataQuality {
+    Nullable::Value(ApiWeatherRecordMetadataQuality {
         confidencePercent: bounded_number(object_value(metadata, "confidence_percent")),
-        flags: bounded_strings(object_value(metadata, "flags"))?,
-        interpolation: bounded_string(object_value(metadata, "interpolation"), 256)?,
-        status: bounded_string(object_value(metadata, "status"), 256)?,
-    }))
+        flags: bounded_strings(object_value(metadata, "flags")),
+        interpolation: bounded_string(object_value(metadata, "interpolation"), 256),
+        status: bounded_string(object_value(metadata, "status"), 256),
+    })
 }
 
 /// project allowlisted provider metadata
@@ -182,9 +183,9 @@ pub(crate) fn project_provider(
     };
 
     Ok(Nullable::Value(ApiWeatherRecordMetadataProvider {
-        dataset: bounded_string(object_value(metadata, "dataset"), 256)?,
+        dataset: bounded_string(object_value(metadata, "dataset"), 256),
         elevationM: bounded_number(object_value(metadata, "elevation_m")),
-        gridCell: bounded_string(object_value(metadata, "grid_cell"), 256)?,
+        gridCell: bounded_string(object_value(metadata, "grid_cell"), 256),
         propertySensors: project_property_sensors(
             object_value(metadata, "property_sensors"),
             sensor_air_quality,
@@ -209,13 +210,16 @@ fn project_property_sensors(
         let JsonValue::Object(candidate) = candidate else {
             continue;
         };
-        let key = bounded_string(object_value(candidate, "key"), 256)?;
-        let model = bounded_string(object_value(candidate, "model"), 256)?;
+        let key = bounded_code_units(object_value(candidate, "key"), 256);
+        let model = bounded_code_units(object_value(candidate, "model"), 256);
         let channel = project_channel(object_value(candidate, "channel"));
 
         // require stable sensor identity and an optional bounded channel
-        let (Nullable::Value(key), Nullable::Value(model), Some(channel)) = (key, model, channel)
-        else {
+        let (Some(key), Some(model), Some(channel)) = (key, model, channel) else {
+            continue;
+        };
+        // omit keys with an incomplete surrogate before checking the ascii grammar
+        let Ok(key) = String::from_utf16(key) else {
             continue;
         };
 
@@ -241,7 +245,7 @@ fn project_property_sensors(
             airQuality: air_quality,
             channel,
             key,
-            model,
+            model: model.to_vec(),
             readings,
         });
     }
@@ -449,16 +453,21 @@ pub(crate) fn object_value<'a>(
     })
 }
 
-/// project one bounded string
-fn bounded_string(
-    value: Option<&JsonValue>,
-    maximum_utf16: usize,
-) -> Result<Nullable<String>, CurrentProjectionError> {
+/// borrow the same code units returned by JavaScript string slicing
+fn bounded_code_units(value: Option<&JsonValue>, maximum: usize) -> Option<&[u16]> {
+    // omit values that are not strings
     let Some(JsonValue::String(value)) = value else {
-        return Ok(Nullable::Null);
+        return None;
     };
-    let end = value.len().min(maximum_utf16);
-    Ok(Nullable::Value(utf16_string(&value[..end])?))
+    Some(&value[..value.len().min(maximum)])
+}
+
+/// project one string without normalizing a split surrogate
+fn bounded_string(value: Option<&JsonValue>, maximum: usize) -> Nullable<Vec<u16>> {
+    match bounded_code_units(value, maximum) {
+        Some(units) => Nullable::Value(units.to_vec()),
+        None => Nullable::Null,
+    }
 }
 
 /// project one finite number
@@ -471,24 +480,22 @@ fn bounded_number(value: Option<&JsonValue>) -> Nullable<f64> {
 }
 
 /// project one bounded string list
-fn bounded_strings(
-    value: Option<&JsonValue>,
-) -> Result<Nullable<Vec<String>>, CurrentProjectionError> {
+fn bounded_strings(value: Option<&JsonValue>) -> Nullable<Vec<Vec<u16>>> {
+    // preserve the null versus empty array distinction
     let Some(JsonValue::Array(values)) = value else {
-        return Ok(Nullable::Null);
+        return Nullable::Null;
     };
     let mut result = Vec::new();
 
     // retain the first twenty string entries
     for value in values.iter().take(20) {
-        let JsonValue::String(value) = value else {
-            continue;
-        };
-        let end = value.len().min(128);
-        result.push(utf16_string(&value[..end])?);
+        // omit nonstrings without moving the twenty slot boundary
+        if let Some(units) = bounded_code_units(Some(value), 128) {
+            result.push(units.to_vec());
+        }
     }
 
-    Ok(Nullable::Value(result))
+    Nullable::Value(result)
 }
 
 /// decode generated storage text

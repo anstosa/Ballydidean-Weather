@@ -1722,6 +1722,8 @@ test("receipt module deletes unpublished v1 baseline and target surfaces", () =>
     "canonicalReceiptBytes",
     "materializeSyntheticBlueberryLifecycleHelpers",
     "materializeSyntheticWorkstationRootHelper",
+    "readCanonicalPerformanceBaselineSource",
+    "readSyntheticPerformanceBaselineSource",
     "receiptSha256",
     "validateLiveStatusReceipt",
     "validateSyntheticCanonicalChainAdmission",
@@ -1745,6 +1747,8 @@ test("receipt module deletes unpublished v1 baseline and target surfaces", () =>
   assert.equal(typeof receipts.appendSyntheticLiveStatusReceipt, "function");
   assert.equal(typeof receipts.appendSyntheticMainCustodyReceipt, "function");
   assert.equal(typeof receipts.appendLiveStatusReceipt, "function");
+  assert.equal(typeof receipts.readCanonicalPerformanceBaselineSource, "function");
+  assert.equal(typeof receipts.readSyntheticPerformanceBaselineSource, "function");
   assert.equal(typeof receipts.materializeSyntheticBlueberryLifecycleHelpers, "function");
   assert.equal(typeof receipts.materializeSyntheticWorkstationRootHelper, "function");
   assert.equal(typeof receipts.validateLiveStatusReceipt, "function");
@@ -3706,6 +3710,76 @@ test("canonical chain admission accepts empty private history without authority"
     await mkdir(join(rootDir, "live-status", "receipts"), { mode: 0o700 });
     const result = await receipts.validateSyntheticCanonicalChainAdmission({ rootDir });
     assert.deepEqual(result, { canonicalEligible: false, ok: true });
+  } finally {
+    await rm(rootDir, { force: true, recursive: true });
+  }
+});
+
+// bind the baseline reader to the exact initial receipt without granting test authority
+test("performance baseline reader retains the initial synthetic bytes and rejects later phases", async () => {
+  const rootDir = await privateRoot();
+  try {
+    const baseline = await appendPhase(rootDir, "baseline", Date.parse("2026-11-13T18:00:00.000Z"));
+    const source = await receipts.readSyntheticPerformanceBaselineSource({ rootDir });
+    assert.equal(source.authority, "synthetic-test-only");
+    assert.equal(source.canonicalEligible, false);
+    assert.equal(source.sourceIdentity, null);
+    assert.equal(source.receipt.phase, "baseline");
+    assert.equal(source.receipt.generation, "node-v1");
+    assert.equal(source.receiptSha256, receipts.receiptSha256(source.receipt));
+    const bytes = await readFile(join(rootDir, "live-status", "receipts", "000000-baseline.json"));
+    assert.equal(source.receiptSha256, receipts.receiptSha256(bytes));
+    assert.equal(source.receiptSha256, baseline.sha256);
+    await appendPhase(rootDir, "pre-cutover", Date.parse("2026-11-13T18:01:00.000Z"));
+    await assertRejectCode(
+      () => receipts.readSyntheticPerformanceBaselineSource({ rootDir }),
+      "receipt.phase",
+    );
+  } finally {
+    await rm(rootDir, { force: true, recursive: true });
+  }
+});
+
+// derive deployed identity only from the retained source-backed custody sidecars
+test("performance baseline reader projects retained source-backed identities without promotion", async () => {
+  const rootDir = await privateRoot();
+  try {
+    const fixture = await writeSyntheticMainCustody(rootDir);
+    const baseline = await receipts.appendSyntheticMainCustodyReceipt({
+      clock: { now: () => fixture.intervals.writerNow },
+      rootDir,
+    });
+    const source = await receipts.readSyntheticPerformanceBaselineSource({ rootDir });
+    const blueberry = baseline.receipt.captures.find(
+      // select the retained Blueberry observation
+      (capture) => capture.profile === "blueberry-compose",
+    );
+    assert.equal(source.canonicalEligible, false);
+    assert.equal(source.authority, "synthetic-test-only");
+    assert.equal(source.sourceIdentity.release, blueberry.observation.release.currentRelease);
+    assert.equal(source.sourceIdentity.schemaRelease, blueberry.observation.release.schemaRelease);
+    assert.equal(source.sourceIdentity.targetHostReceiptSha256, blueberry.observationSha256);
+    assert.equal(source.sourceIdentity.imageIdentitiesSha256, receipts.receiptSha256(blueberry.observation.docker.images));
+    assert.equal(source.sourceIdentity.inventorySha256, baseline.receipt.artifacts.inventory.sha256);
+    assert.match(source.sourceIdentity.sourceRevision, /^[a-f0-9]{40}$/u);
+    assert.match(source.sourceIdentity.releaseEnvironmentSha256, /^[a-f0-9]{64}$/u);
+  } finally {
+    await rm(rootDir, { force: true, recursive: true });
+  }
+});
+
+// reject caller-selected canonical roots and authority options
+test("canonical performance baseline source cannot use a synthetic root", async () => {
+  const rootDir = await privateRoot();
+  try {
+    await assertRejectCode(
+      () => receipts.readCanonicalPerformanceBaselineSource({ rootDir }),
+      "receipt.authority",
+    );
+    await assertRejectCode(
+      () => receipts.readSyntheticPerformanceBaselineSource({ rootDir, canonicalEligible: true }),
+      "receipt.authority",
+    );
   } finally {
     await rm(rootDir, { force: true, recursive: true });
   }

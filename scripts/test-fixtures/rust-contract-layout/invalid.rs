@@ -17,14 +17,14 @@ pub fn invalid_air_quality() {
         airQuality: FieldPresence::Value(Nullable::Value(7_u64)), // mismatch:invalid-air-quality
         channel: Nullable::Null,
         key: String::new(),
-        model: String::new(),
+        model: Vec::new(),
         readings: OrderedFiniteNumberRecord(Vec::new()),
     };
 }
 
 // rejects an omitted required channel
 pub fn missing_channel() {
-    let _ = ApiPropertySensorSnapshot { airQuality: FieldPresence::Missing, key: String::new(), model: String::new(), readings: OrderedFiniteNumberRecord(Vec::new()) }; // mismatch:missing-channel
+    let _ = ApiPropertySensorSnapshot { airQuality: FieldPresence::Missing, key: String::new(), model: Vec::new(), readings: OrderedFiniteNumberRecord(Vec::new()) }; // mismatch:missing-channel
 }
 
 // rejects an unsupported forecast day

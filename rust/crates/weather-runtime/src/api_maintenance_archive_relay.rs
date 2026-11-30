@@ -137,7 +137,10 @@ pub enum ApiMaintenanceArchiveResponse {
     RevisionPublish(AdjustmentRevisionPublishReceipt),
     RevisionBatchPublish(AdjustmentRevisionBatchPublishReceipt),
     RainControlStateStage(RainMaintenanceControlStateStageReceipt),
-    RainFixedGaugeTargetGap(RainFixedGaugeTargetGapReceipt),
+    RainFixedGaugeTargetGap {
+        receipt: RainFixedGaugeTargetGapReceipt,
+        fresh: bool,
+    },
     RainFixedGaugeTargetGapStatus(RainFixedGaugeTargetGapStatus),
 }
 
@@ -454,17 +457,19 @@ impl<Owner: ApiMaintenanceArchiveHttpJson> AdjustmentMaintenancePublicationRelay
         )
     }
 
-    /// Relay one admitted fixed-gauge permanent gap and decode its receipt.
+    /// Relay a permanent gap and keep the archive's fresh or replayed receipt shape.
     fn record_rain_fixed_gauge_target_gap(
         &mut self,
         input: &AdmittedRainFixedGaugeTargetGap,
-    ) -> Result<RainFixedGaugeTargetGapReceipt, OperationError> {
+    ) -> Result<(RainFixedGaugeTargetGapReceipt, bool), OperationError> {
         // require the exact fixed-gauge receipt response variant
         match self.post(
             RAIN_FIXED_GAUGE_TARGET_GAP_PATH,
             ApiMaintenanceArchiveRequest::RainFixedGaugeTargetGap(&input.request),
         )? {
-            ApiMaintenanceArchiveResponse::RainFixedGaugeTargetGap(receipt) => Ok(receipt),
+            ApiMaintenanceArchiveResponse::RainFixedGaugeTargetGap { receipt, fresh } => {
+                Ok((receipt, fresh))
+            }
             _ => Err(OperationError::Rejected),
         }
     }

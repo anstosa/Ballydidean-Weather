@@ -108,8 +108,19 @@ const LIVE_MAP_ARTIFACT_KINDS = new Set([
   "systemd-unit",
   "runner-file",
 ]);
+const RETAINED_EVIDENCE_DISPATCHER = "scripts/forecast-adjustment-evidence-operator.sh";
+const RETAINED_EVIDENCE_PACKAGE_PREFIX = `bash ${RETAINED_EVIDENCE_DISPATCHER} `;
 const RUNNER_HOME_PREFIX = "${HOME}/.weather/adjustment-maintenance/runner/current/";
 const RUNNER_LITERAL_HOME_PREFIX = "/home/ubuntu/.weather/adjustment-maintenance/runner/current/";
+
+// recognize the two exact working-directory forms of the retained operator
+function retainedEvidenceOperation(command) {
+  const workspacePrefix = "cd ../.. && ";
+  const local = command.startsWith(workspacePrefix) ? command.slice(workspacePrefix.length) : command;
+  return local.startsWith(RETAINED_EVIDENCE_PACKAGE_PREFIX)
+    ? local.slice(RETAINED_EVIDENCE_PACKAGE_PREFIX.length)
+    : null;
+}
 
 // derive executable runtimes from static command evidence
 function invokedRuntimesFromText(text) {
@@ -1512,13 +1523,20 @@ async function discoverShell(context) {
         : sourcePath.startsWith("deploy/")
           ? [`/opt/weather/current/${sourcePath}`]
           : [];
+    // bind the shared evidence dispatcher to its exact package-script callers
+    const parents = sourcePath === RETAINED_EVIDENCE_DISPATCHER
+      ? [...context.entries.values()]
+        .filter((entry) => entry.kind === "package-script" &&
+          retainedEvidenceOperation(entry.command) !== null)
+        .map((entry) => ({ type: "invocation", id: entry.id, path: entry.sourcePath }))
+      : [];
     addEntry(context, discoveredEntry({
       id: `${kind}:${sourcePath}`,
       kind,
       sourcePath,
       installedPaths,
       sourceDigest: source.digest,
-      parents: [],
+      parents,
       classification: classifyShellRoot(kind, sourcePath, invokedRuntimes),
       runtime: "shell",
       invokedRuntimes,
@@ -2350,6 +2368,11 @@ async function executionModuleRoots(context) {
       continue;
     }
 
+    // account the closed fallback branches at their exact package invocations
+    if (entry.sourcePath === RETAINED_EVIDENCE_DISPATCHER && entry.parents.length > 0) {
+      continue;
+    }
+
     // read shell source instead of its observation digest
     if (["shell-invocation", "private-command", "forced-remote"].includes(entry.kind)) {
       const source = await readSource(context, entry.sourcePath);
@@ -2363,6 +2386,22 @@ async function executionModuleRoots(context) {
       installRoot = "/opt/weather/current";
     } else if (entry.kind === "package-script") {
       tokens = nodeExecutableModuleTokens(evidence);
+
+      // resolve only the literal predecessor arm for this exact operator command
+      const operation = retainedEvidenceOperation(entry.command);
+      if (operation !== null) {
+        const dispatcher = await readSource(context, RETAINED_EVIDENCE_DISPATCHER);
+        tokens = dispatcher === null ? [] : shellLogicalLines(dispatcher.text)
+          .filter((line) => line.startsWith(`${operation}) exec node `))
+          .flatMap(nodeExecutableModuleTokens);
+        if (tokens.length !== 1) {
+          context.diagnostics.push(diagnostic(
+            "discovery.unsupported",
+            "retained evidence dispatcher must map the script to one literal predecessor",
+            { entryId: entry.id, path: RETAINED_EVIDENCE_DISPATCHER },
+          ));
+        }
+      }
       basePath = dirname(entry.sourcePath) === "." ? "" : dirname(entry.sourcePath);
       installRoot = "/opt/weather/current";
     } else if ([

@@ -16,7 +16,9 @@ use weather_providers::{ProviderControls, ProviderRequestPolicy, run_provider_re
 use weather_worker::{OpenMeteoSourceKind, ProviderRequest, ScheduledWindow};
 
 use super::{NativeOpenMeteoScheduledTransport, grid_cell_text};
-use crate::{OpenMeteoWorkerLocation, WorkerOpenMeteoForecastTransport, provider_task_failure};
+use crate::{
+    OpenMeteoWorkerLocation, WorkerOpenMeteoForecastTransport, scheduled_provider_failure,
+};
 
 const WEATHER_BODY: &str = r#"{
   "latitude":54.123,
@@ -158,8 +160,12 @@ fn forecast_pair_is_concurrent_and_decodes_native_products() {
                 longitude: -6.5,
             },
             &request,
-            move |exchange| run_provider_request(policy, exchange).map_err(provider_task_failure),
-            move |exchange| run_provider_request(policy, exchange).map_err(provider_task_failure),
+            move |exchange| {
+                run_provider_request(policy, exchange).map_err(scheduled_provider_failure)
+            },
+            move |exchange| {
+                run_provider_request(policy, exchange).map_err(scheduled_provider_failure)
+            },
         )
         .expect("complete concurrent forecast pair");
 

@@ -47,32 +47,56 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedServiceRequest<'a> {
     pub method: &'a str,
+    // normalize the url before dispatch but leave segment escapes intact
     pub pathname: &'a str,
     pub query: &'a [QueryParameter<'a>],
 }
 
-/// one bounded repository execution failure without private database detail
+/// One repository failure with only its bounded diagnostic identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ServiceRepositoryError;
+pub struct ServiceRepositoryError {
+    sqlstate: Option<[u8; 5]>,
+}
+
+impl ServiceRepositoryError {
+    /// Retain a failure with no server-provided diagnostic code.
+    pub const UNAVAILABLE: Self = Self { sqlstate: None };
+
+    /// Retain only the five-character PostgreSQL error identity.
+    pub fn postgres(sqlstate: &str) -> Self {
+        let sqlstate = <[u8; 5]>::try_from(sqlstate.as_bytes()).ok();
+        Self {
+            sqlstate: sqlstate.filter(|code| {
+                code.iter()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+            }),
+        }
+    }
+
+    /// Borrow the code for stderr only, not the application's response body.
+    pub fn sqlstate(&self) -> Option<&str> {
+        std::str::from_utf8(self.sqlstate.as_ref()?).ok()
+    }
+}
 
 /// one request-clock failure without transport detail
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceClockError;
 
-/// one process-wiring owner for the separate private service listener
+/// one process-wiring owner for a separately admitted private application path
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrivateServiceListenerOwner {
     ForecastObservationProjection,
 }
 
-/// admitted private-route ownership passed only by the separate listener adapter
+/// admitted private-route ownership passed only by the selected application-path adapter
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdmittedPrivateRouteAuthority {
     owner: PrivateServiceListenerOwner,
 }
 
 impl AdmittedPrivateRouteAuthority {
-    /// bind one already separated listener owner to private application dispatch
+    /// bind one already selected application-path owner to private application dispatch
     pub const fn admitted(owner: PrivateServiceListenerOwner) -> Self {
         Self { owner }
     }
@@ -315,6 +339,42 @@ pub struct WeatherServiceResponse {
     pub status: u16,
     pub allow_get_head: bool,
     pub body: Option<WeatherServiceBody>,
+    pub repository_failure: Option<ServiceRepositoryError>,
+}
+
+/// Bounded request-local diagnostics for optional temperature operations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TemperatureCanaryFallbacks {
+    sidecar_read: Option<ServiceRepositoryError>,
+    status_read: Option<ServiceRepositoryError>,
+    inference: Option<ServiceRepositoryError>,
+}
+
+impl TemperatureCanaryFallbacks {
+    /// No optional temperature failures were observed.
+    pub const EMPTY: Self = Self {
+        sidecar_read: None,
+        status_read: None,
+        inference: None,
+    };
+
+    /// Read each recorded operation at most once.
+    pub fn entries(self) -> impl Iterator<Item = (&'static str, ServiceRepositoryError)> {
+        [
+            ("sidecar_read", self.sidecar_read),
+            ("status_read", self.status_read),
+            ("inference", self.inference),
+        ]
+        .into_iter()
+        .filter_map(|(operation, result)| result.map(|error| (operation, error)))
+    }
+}
+
+/// The request's optional failure signals stay separate from route results.
+#[derive(Default)]
+pub(crate) struct WeatherServiceFallbacks {
+    pub(crate) rain_read_failed: bool,
+    pub(crate) temperature: TemperatureCanaryFallbacks,
 }
 
 /// execute one decoded public request through real query plans and DTO projections
@@ -336,16 +396,22 @@ pub(crate) fn serve_decoded_request_representation(
     boundaries: &WeatherServiceBoundaries<'_>,
     request: DecodedServiceRequest<'_>,
 ) -> WeatherServiceResponse {
-    serve_decoded_request_representation_reporting(repository, clock, boundaries, request, None)
+    serve_decoded_request_representation_reporting(
+        repository,
+        clock,
+        boundaries,
+        request,
+        &mut WeatherServiceFallbacks::default(),
+    )
 }
 
-/// execute one decoded public request with optional private rain-read failure reporting
+/// Execute one decoded public request with separate optional failure reporting.
 pub(crate) fn serve_decoded_request_representation_reporting(
     repository: &mut dyn WeatherServiceRepository,
     clock: &mut dyn WeatherServiceClock,
     boundaries: &WeatherServiceBoundaries<'_>,
     request: DecodedServiceRequest<'_>,
-    rain_read_failed: Option<&mut bool>,
+    fallbacks: &mut WeatherServiceFallbacks,
 ) -> WeatherServiceResponse {
     let route = match match_route(request.pathname) {
         Ok(route) => route,
@@ -381,7 +447,12 @@ pub(crate) fn serve_decoded_request_representation_reporting(
         if let Some(parameter) = request.query.first() {
             return public_error(unsupported_query(parameter.name));
         }
-        return serve_health(repository, boundaries, &safety_at);
+        return serve_health(
+            repository,
+            boundaries,
+            &safety_at,
+            &mut fallbacks.temperature,
+        );
     }
 
     // serve discovery without a second site lookup
@@ -392,7 +463,7 @@ pub(crate) fn serve_decoded_request_representation_reporting(
         }
         let rows = match repository.active_sites(list_active_sites_query()) {
             Ok(rows) => rows,
-            Err(_) => return internal_error(),
+            Err(error) => return repository_error(error),
         };
         return success(WeatherServiceBody::Sites(group_active_sites(rows)));
     }
@@ -402,7 +473,7 @@ pub(crate) fn serve_decoded_request_representation_reporting(
     };
     let rows = match repository.active_sites(list_active_sites_query()) {
         Ok(rows) => rows,
-        Err(_) => return internal_error(),
+        Err(error) => return repository_error(error),
     };
     let sites = group_active_sites(rows);
     let site = sites.data.into_iter().find(|site| site.slug == site_slug);
@@ -431,7 +502,7 @@ pub(crate) fn serve_decoded_request_representation_reporting(
             site,
             data_at,
             safety_at,
-            rain_read_failed,
+            fallbacks,
         ),
         Route::Trends { .. } => serve_trends(repository, boundaries, request.query, site, data_at),
         Route::DailyPrecipitation { .. } => {
@@ -444,13 +515,13 @@ pub(crate) fn serve_decoded_request_representation_reporting(
             site,
             data_at,
             safety_at,
-            rain_read_failed,
+            Some(&mut fallbacks.rain_read_failed),
         ),
         _ => unsupported_route(),
     }
 }
 
-/// execute one decoded request owned by the separate private listener
+/// execute one decoded request for the separately admitted private application path
 pub fn serve_private_decoded_request(
     authority: AdmittedPrivateRouteAuthority,
     repository: &mut dyn WeatherServiceRepository,
@@ -510,7 +581,7 @@ pub(crate) fn serve_private_decoded_request_representation(
     let input = match repository.forecast_observation_input(plan) {
         Ok(Some(input)) => input,
         Ok(None) => return public_error(not_found()),
-        Err(_) => return internal_error(),
+        Err(error) => return repository_error(error),
     };
 
     // fail closed when a non-database adapter exceeds the fixed archive bound
@@ -551,7 +622,7 @@ fn serve_current(
     });
     let rows = match repository.current(plan) {
         Ok(rows) => rows,
-        Err(_) => return internal_error(),
+        Err(error) => return repository_error(error),
     };
     let response =
         match project_current_weather_response(rows, site, data_at, boundaries.time_resolver) {
@@ -579,7 +650,7 @@ fn serve_history(
     };
     let rows = match repository.history(plan) {
         Ok(rows) => rows,
-        Err(_) => return internal_error(),
+        Err(error) => return repository_error(error),
     };
     let response = match project_history_response(
         rows,
@@ -613,7 +684,7 @@ fn serve_tides(
     };
     let rows = match repository.tides(plan) {
         Ok(rows) => rows,
-        Err(_) => return internal_error(),
+        Err(error) => return repository_error(error),
     };
     let response = match project_tides_response(rows, site, &data_at, boundaries.time_resolver) {
         Ok(response) => response,
@@ -630,7 +701,7 @@ fn serve_forecast(
     site: weather_contracts::ApiSite,
     data_at: CanonicalInstant,
     safety_at: CanonicalInstant,
-    rain_read_failed: Option<&mut bool>,
+    fallbacks: &mut WeatherServiceFallbacks,
 ) -> WeatherServiceResponse {
     let selection = match parse_forecast_selection(query) {
         Ok(selection) => selection,
@@ -653,7 +724,7 @@ fn serve_forecast(
     };
     let rows = match repository.forecast(plan) {
         Ok(rows) => rows,
-        Err(_) => return internal_error(),
+        Err(error) => return repository_error(error),
     };
     let pressure_rows = repository
         .forecast_pressure_context(pressure_plan)
@@ -693,20 +764,22 @@ fn serve_forecast(
 
     // query optional sidecar data only while the safety-projected runtime is active
     let (temperature_sidecar, temperature_status) = if temperature_runtime_is_active {
-        let sidecar = repository
-            .temperature_canary_sidecar(ForecastTemperatureSidecarRead {
+        let sidecar = temperature_read_or_fallback(
+            repository.temperature_canary_sidecar(ForecastTemperatureSidecarRead {
                 site_slug: site.slug.clone(),
                 as_of: data_at.utc.clone(),
                 from: window.public_start.utc.clone(),
                 to: window.public_end.utc.clone(),
-            })
-            .unwrap_or(None);
-        let status = repository
-            .temperature_canary_status(ForecastTemperatureStatusRead {
+            }),
+            &mut fallbacks.temperature.sidecar_read,
+        );
+        let status = temperature_read_or_fallback(
+            repository.temperature_canary_status(ForecastTemperatureStatusRead {
                 site_slug: site.slug.clone(),
                 as_of: safety_at.utc.clone(),
-            })
-            .unwrap_or(None);
+            }),
+            &mut fallbacks.temperature.status_read,
+        );
         (sidecar, status)
     } else {
         (None, None)
@@ -717,7 +790,7 @@ fn serve_forecast(
         &site.slug,
         &data_at,
         &safety_at,
-        rain_read_failed,
+        Some(&mut fallbacks.rain_read_failed),
     );
     let rain_decisions = match crate::rain_forecast::project_admitted_rain_adjustments(
         &rows,
@@ -755,6 +828,11 @@ fn serve_forecast(
                                 .map(|material| material.recent_error_state_sha256.as_str()),
                         )
                         .unwrap_or_else(|_| {
+                            // retain one inference failure even when several rows fall back
+                            fallbacks
+                                .temperature
+                                .inference
+                                .get_or_insert(ServiceRepositoryError::UNAVAILABLE);
                             temperature_application_failure(row.temperatureC.clone())
                         })
                 })
@@ -953,7 +1031,7 @@ fn serve_trends(
     };
     let rows = match repository.trends(plan) {
         Ok(rows) => rows,
-        Err(_) => return internal_error(),
+        Err(error) => return repository_error(error),
     };
     let response = match project_trends_response(rows, site, &data_at, boundaries.trends) {
         Ok(response) => response,
@@ -1000,7 +1078,7 @@ fn serve_daily_precipitation(
     };
     let row = match repository.daily_precipitation(plan) {
         Ok(row) => row,
-        Err(_) => return internal_error(),
+        Err(error) => return repository_error(error),
     };
     let response = match project_daily_precipitation_response(
         row,
@@ -1044,7 +1122,7 @@ fn serve_rain_collection(
     let status = match repository.rain_collection_status() {
         Ok(Some(status)) => status,
         Ok(None) => return public_error(not_found()),
-        Err(_) => return internal_error(),
+        Err(error) => return repository_error(error),
     };
     let model_enabled = crate::rain_forecast::admitted_rain_adjustment_model_enabled(
         rain_run.as_ref(),
@@ -1106,11 +1184,27 @@ fn read_rain_adjustment_run(
     Some(run)
 }
 
+/// Preserve the optional raw/absent fallback and remember only the first failure.
+fn temperature_read_or_fallback<T>(
+    result: Result<Option<T>, ServiceRepositoryError>,
+    failure: &mut Option<ServiceRepositoryError>,
+) -> Option<T> {
+    // absence is ordinary and only an execution failure produces a diagnostic
+    match result {
+        Ok(result) => result,
+        Err(error) => {
+            failure.get_or_insert(error);
+            None
+        }
+    }
+}
+
 /// project one readiness response without active-site discovery
 fn serve_health(
     repository: &mut dyn WeatherServiceRepository,
     boundaries: &WeatherServiceBoundaries<'_>,
     safety_at: &CanonicalInstant,
+    temperature_failures: &mut TemperatureCanaryFallbacks,
 ) -> WeatherServiceResponse {
     let adjustment_refusal = boundaries.forecast_runtime.adjustment_refusal();
     let temperature_refusal = boundaries.forecast_runtime.temperature_refusal();
@@ -1165,12 +1259,13 @@ fn serve_health(
                 .authorization
                 .is_active_at(safety_at.epoch_milliseconds)
             {
-                repository
-                    .temperature_canary_status(ForecastTemperatureStatusRead {
+                temperature_read_or_fallback(
+                    repository.temperature_canary_status(ForecastTemperatureStatusRead {
                         site_slug: "ballydidean".to_owned(),
                         as_of: safety_at.utc.clone(),
-                    })
-                    .unwrap_or(None)
+                    }),
+                    &mut temperature_failures.status_read,
+                )
             } else {
                 None
             };
@@ -1219,6 +1314,7 @@ fn serve_health(
         status: projection.status,
         allow_get_head: false,
         body: Some(WeatherServiceBody::Health(Box::new(body))),
+        repository_failure: None,
     }
 }
 
@@ -1358,11 +1454,12 @@ fn success(body: WeatherServiceBody) -> WeatherServiceResponse {
         status: 200,
         allow_get_head: false,
         body: Some(body),
+        repository_failure: None,
     }
 }
 
 /// map one bounded public application error
-fn public_error(error: ErrorDispatch) -> WeatherServiceResponse {
+pub(crate) fn public_error(error: ErrorDispatch) -> WeatherServiceResponse {
     let body = WeatherServiceBody::Error(ApiErrorResponse {
         error: ApiErrorResponseError {
             code: error.code.to_owned(),
@@ -1373,6 +1470,7 @@ fn public_error(error: ErrorDispatch) -> WeatherServiceResponse {
         status: error.status,
         allow_get_head: error.allow_get_head,
         body: Some(body),
+        repository_failure: None,
     }
 }
 
@@ -1384,6 +1482,13 @@ fn internal_error() -> WeatherServiceResponse {
         message: "Unexpected server error".to_owned(),
         allow_get_head: false,
     })
+}
+
+/// Keep the real fatal repository diagnostic out of the public error envelope.
+fn repository_error(error: ServiceRepositoryError) -> WeatherServiceResponse {
+    let mut response = internal_error();
+    response.repository_failure = Some(error);
+    response
 }
 
 /// identify a matched route that this service slice does not yet implement

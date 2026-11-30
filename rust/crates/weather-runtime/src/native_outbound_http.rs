@@ -1,9 +1,15 @@
 //! Pooled native HTTP/1.1 and TLS transport for provider exchanges.
 
 use std::fmt::{self, Display, Formatter};
+use std::future::{Future, poll_fn};
 use std::io::{self, Read};
-use std::sync::{Arc, mpsc};
-use std::thread::{self, JoinHandle};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+    mpsc,
+};
+use std::task::Poll;
+use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
@@ -19,7 +25,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use rustls::{ClientConfig, RootCertStore};
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{mpsc as tokio_mpsc, watch};
 use url::Url;
 use weather_providers::{
     ContentBudgetRole, ProviderAttempt, ProviderAttemptError, ProviderAttemptResponse,
@@ -36,6 +42,8 @@ const PROVIDER_RESPONSE_TOO_LARGE: &str = "provider_response_too_large";
 
 type NativeHttpsConnector = HttpsConnector<HttpConnector>;
 type NativeHyperClient = Client<NativeHttpsConnector, Full<Bytes>>;
+type NativeOutboundResult = Result<NativeOutboundHttpResponse, NativeOutboundHttpError>;
+type NativeResponseBodyAdmission = fn(StatusCode, &HeaderMap) -> bool;
 
 /// A request with source-owned method, headers, body, and redirect policy.
 #[derive(Clone, Debug)]
@@ -46,6 +54,7 @@ pub struct NativeOutboundHttpRequest {
     redirect_limit: u8,
     manual_redirect: bool,
     check_declared_length: bool,
+    response_body_admission: Option<NativeResponseBodyAdmission>,
     url: Url,
 }
 
@@ -60,6 +69,7 @@ impl NativeOutboundHttpRequest {
             redirect_limit: DEFAULT_REDIRECT_LIMIT,
             manual_redirect: false,
             check_declared_length: true,
+            response_body_admission: None,
             url,
         })
     }
@@ -88,6 +98,12 @@ impl NativeOutboundHttpRequest {
         self
     }
 
+    /// Keep the final response head but drop an unneeded body without reading it.
+    pub(crate) fn admit_response_body(mut self, admit: NativeResponseBodyAdmission) -> Self {
+        self.response_body_admission = Some(admit);
+        self
+    }
+
     /// Override the Fetch-compatible maximum redirect count.
     pub fn redirect_limit(mut self, redirect_limit: u8) -> Self {
         self.redirect_limit = redirect_limit;
@@ -95,7 +111,7 @@ impl NativeOutboundHttpRequest {
     }
 }
 
-/// One completely consumed response with transport evidence retained for provider policy.
+/// One final response head and any body retained under the caller's policy.
 #[derive(Clone, Debug)]
 pub struct NativeOutboundHttpResponse {
     pub body: Vec<u8>,
@@ -135,6 +151,7 @@ pub enum NativeOutboundHttpError {
         role: ContentBudgetRole,
         status: u16,
     },
+    Cancelled,
     Deadline,
     InvalidRedirect,
     InvalidRequest,
@@ -157,6 +174,7 @@ impl Display for NativeOutboundHttpError {
             Self::BodyTooLarge { .. } => {
                 formatter.write_str("provider response exceeded the byte limit")
             }
+            Self::Cancelled => formatter.write_str("provider request cancelled after pair failure"),
             Self::Deadline => formatter.write_str("provider request timed out"),
             Self::InvalidRedirect => formatter.write_str("provider redirect target is invalid"),
             Self::InvalidRequest => formatter.write_str("provider request is invalid"),
@@ -210,7 +228,48 @@ struct NativeOutboundCommand {
     deadline: Instant,
     maximum_body_bytes: u64,
     request: NativeOutboundHttpRequest,
-    result: mpsc::SyncSender<Result<NativeOutboundHttpResponse, NativeOutboundHttpError>>,
+    result: mpsc::SyncSender<NativeOutboundResult>,
+    cancellation: Option<NativeOutboundCancellation>,
+}
+
+struct NativeOutboundCancellation {
+    signal: watch::Receiver<bool>,
+    waiter: Thread,
+    admission: Arc<NativeOutboundAdmission>,
+}
+
+/// The runtime can start only a pending command, and a waiter can abandon only that state.
+#[derive(Default)]
+struct NativeOutboundAdmission(AtomicU8);
+
+impl NativeOutboundAdmission {
+    const PENDING: u8 = 0;
+    const STARTED: u8 = 1;
+    const ABANDONED: u8 = 2;
+
+    /// Reserve the actual HTTP owner before polling or spawning the exchange.
+    fn start(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::PENDING,
+                Self::STARTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Foreclose a queued command without waiting behind unrelated outbound work.
+    fn abandon_pending(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::PENDING,
+                Self::ABANDONED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
 }
 
 /// A pooled Hyper client retained on one continuously polled Tokio runtime thread.
@@ -240,12 +299,23 @@ impl NativeOutboundHttp {
         })
     }
 
-    /// Execute one full request and response-body exchange on the retained runtime.
+    /// Execute one request and its admitted response on the retained runtime.
     pub fn execute(
         &self,
         request: NativeOutboundHttpRequest,
         timeout: Duration,
         maximum_body_bytes: u64,
+    ) -> Result<NativeOutboundHttpResponse, NativeOutboundHttpError> {
+        self.execute_with_cancellation(request, timeout, maximum_body_bytes, None)
+    }
+
+    /// Bind optional owned pair cancellation to the same runtime and attempt deadline.
+    fn execute_with_cancellation(
+        &self,
+        request: NativeOutboundHttpRequest,
+        timeout: Duration,
+        maximum_body_bytes: u64,
+        cancellation: Option<&watch::Receiver<bool>>,
     ) -> Result<NativeOutboundHttpResponse, NativeOutboundHttpError> {
         // reject limits which cannot bound a useful response allocation
         if timeout.is_zero() || maximum_body_bytes == 0 || maximum_body_bytes > usize::MAX as u64 {
@@ -254,7 +324,12 @@ impl NativeOutboundHttp {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(NativeOutboundHttpError::InvalidRequest)?;
+        // never enqueue a retry after the paired controller has been cancelled
+        if cancellation.is_some_and(|signal| *signal.borrow()) {
+            return Err(NativeOutboundHttpError::Cancelled);
+        }
         let (result, response) = mpsc::sync_channel(1);
+        let admission = cancellation.map(|_| Arc::new(NativeOutboundAdmission::default()));
         self.commands
             .as_ref()
             .ok_or(NativeOutboundHttpError::RuntimeStopped)?
@@ -263,6 +338,13 @@ impl NativeOutboundHttp {
                 maximum_body_bytes,
                 request,
                 result,
+                cancellation: cancellation
+                    .zip(admission.as_ref())
+                    .map(|(signal, admission)| NativeOutboundCancellation {
+                        signal: signal.clone(),
+                        waiter: thread::current(),
+                        admission: Arc::clone(admission),
+                    }),
             })
             .map_err(|error| {
                 // fail immediately rather than retaining an unbounded request backlog
@@ -272,6 +354,10 @@ impl NativeOutboundHttp {
                     NativeOutboundHttpError::RuntimeStopped
                 }
             })?;
+        // paired lanes can leave the bounded queue immediately on sibling failure
+        if let Some((signal, admission)) = cancellation.zip(admission) {
+            return receive_cancellable(response, signal, &admission, deadline);
+        }
         // the waiting caller observes the same monotonic deadline as the runtime
         response
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -279,6 +365,51 @@ impl NativeOutboundHttp {
                 mpsc::RecvTimeoutError::Timeout => NativeOutboundHttpError::Deadline,
                 mpsc::RecvTimeoutError::Disconnected => NativeOutboundHttpError::RuntimeStopped,
             })?
+    }
+}
+
+/// Wait for one response, pair cancellation, or the existing attempt deadline.
+fn receive_cancellable(
+    response: mpsc::Receiver<NativeOutboundResult>,
+    signal: &watch::Receiver<bool>,
+    admission: &NativeOutboundAdmission,
+    deadline: Instant,
+) -> Result<NativeOutboundHttpResponse, NativeOutboundHttpError> {
+    // completion and cancellation publish their state before unparking this lane
+    loop {
+        // return early only when the runtime cannot still start the exchange
+        if *signal.borrow() && admission.abandon_pending() {
+            return Err(NativeOutboundHttpError::Cancelled);
+        }
+        match response.try_recv() {
+            // a started exchange has already terminated before its reply is sent
+            Ok(result) => {
+                if *signal.borrow() {
+                    return Err(NativeOutboundHttpError::Cancelled);
+                }
+                return result;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err(NativeOutboundHttpError::RuntimeStopped);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        // prevent late admission or wait for the running runtime's same-deadline cleanup
+        if remaining.is_zero() {
+            // only a command that can no longer start may return without an acknowledgement
+            if !admission.abandon_pending() {
+                let _ = response
+                    .recv()
+                    .map_err(|_| NativeOutboundHttpError::RuntimeStopped)?;
+            }
+            return Err(if *signal.borrow() {
+                NativeOutboundHttpError::Cancelled
+            } else {
+                NativeOutboundHttpError::Deadline
+            });
+        }
+        thread::park_timeout(remaining);
     }
 }
 
@@ -312,12 +443,17 @@ pub trait NativeProviderCodec<Product> {
 pub struct NativeProviderExchange<'a, Codec> {
     client: &'a NativeOutboundHttp,
     codec: Codec,
+    cancellation: Option<&'a watch::Receiver<bool>>,
 }
 
 impl<'a, Codec> NativeProviderExchange<'a, Codec> {
     /// Bind one source codec to the shared pooled transport.
     pub const fn new(client: &'a NativeOutboundHttp, codec: Codec) -> Self {
-        Self { client, codec }
+        Self {
+            client,
+            codec,
+            cancellation: None,
+        }
     }
 
     /// Return the source codec after an exchange completes.
@@ -352,10 +488,11 @@ impl<Product, Codec: NativeProviderCodec<Product>> ProviderIo<Product>
         let request = self.codec.request(attempt)?;
         let response = self
             .client
-            .execute(
+            .execute_with_cancellation(
                 request,
                 Duration::from_millis(attempt.timeout_ms),
                 attempt.max_body_bytes,
+                self.cancellation,
             )
             .map_err(|error| provider_attempt_error(error, attempt.attempt))?;
         self.codec.decode(response)
@@ -363,8 +500,35 @@ impl<Product, Codec: NativeProviderCodec<Product>> ProviderIo<Product>
 
     /// Sleep synchronously on the worker lane within the controller-admitted duration.
     fn sleep(&mut self, sleep: ProviderSleep) -> Result<(), ProviderSleepError> {
+        // leave unrelated provider pacing on its original synchronous sleep
+        if let Some(cancellation) = self.cancellation {
+            return wait_for_paired_retry(sleep, cancellation);
+        }
         thread::sleep(Duration::from_millis(sleep.delay_ms));
         Ok(())
+    }
+}
+
+/// Wake a retrying paired sibling without giving it another provider attempt.
+fn wait_for_paired_retry(
+    sleep: ProviderSleep,
+    cancellation: &watch::Receiver<bool>,
+) -> Result<(), ProviderSleepError> {
+    let deadline = Instant::now() + Duration::from_millis(sleep.delay_ms);
+    // recheck after each wake without resetting the existing delay
+    loop {
+        // preserve the existing provider controller terminal failure boundary
+        if *cancellation.borrow() {
+            return Err(ProviderSleepError::Failure(pair_cancellation_failure(
+                sleep.attempts,
+            )));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        // do not shorten an ordinary retry delay on an unrelated wake
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        thread::park_timeout(remaining);
     }
 }
 
@@ -372,12 +536,32 @@ impl<Product, Codec: NativeProviderCodec<Product>> ProviderIo<Product>
 pub struct OwnedNativeProviderExchange<Codec> {
     client: Arc<NativeOutboundHttp>,
     codec: Codec,
+    cancellation: Option<watch::Receiver<bool>>,
 }
 
 impl<Codec> OwnedNativeProviderExchange<Codec> {
     /// Retain one clone of the process client rather than create another runtime or pool.
     pub const fn new(client: Arc<NativeOutboundHttp>, codec: Codec) -> Self {
-        Self { client, codec }
+        Self {
+            client,
+            codec,
+            cancellation: None,
+        }
+    }
+
+    /// Stop only the paired controller when its sibling has already failed.
+    pub(crate) fn with_cancellation(mut self, cancellation: watch::Receiver<bool>) -> Self {
+        self.cancellation = Some(cancellation);
+        self
+    }
+
+    /// Borrow the shared transport and preserve this controller's cancellation signal.
+    fn exchange(&mut self) -> NativeProviderExchange<'_, &mut Codec> {
+        NativeProviderExchange {
+            client: &self.client,
+            codec: &mut self.codec,
+            cancellation: self.cancellation.as_ref(),
+        }
     }
 }
 
@@ -404,18 +588,12 @@ impl<Product, Codec: NativeProviderCodec<Product>> ProviderIo<Product>
 {
     /// Share the same process clock with the borrowed provider exchange.
     fn now_ms(&mut self) -> i64 {
-        ProviderIo::<Product>::now_ms(&mut NativeProviderExchange::new(
-            &self.client,
-            &mut self.codec,
-        ))
+        ProviderIo::<Product>::now_ms(&mut self.exchange())
     }
 
     /// Share the same entropy owner without copying the codec.
     fn random_unit(&mut self) -> f64 {
-        ProviderIo::<Product>::random_unit(&mut NativeProviderExchange::new(
-            &self.client,
-            &mut self.codec,
-        ))
+        ProviderIo::<Product>::random_unit(&mut self.exchange())
     }
 
     /// Use the owned process client and independent retained retry state.
@@ -423,15 +601,12 @@ impl<Product, Codec: NativeProviderCodec<Product>> ProviderIo<Product>
         &mut self,
         attempt: ProviderAttempt,
     ) -> Result<ProviderAttemptResponse<Product>, ProviderAttemptError> {
-        NativeProviderExchange::new(&self.client, &mut self.codec).execute(attempt)
+        self.exchange().execute(attempt)
     }
 
     /// Sleep only the calling controller lane, not the shared native HTTP runtime.
     fn sleep(&mut self, sleep: ProviderSleep) -> Result<(), ProviderSleepError> {
-        ProviderIo::<Product>::sleep(
-            &mut NativeProviderExchange::new(&self.client, &mut self.codec),
-            sleep,
-        )
+        ProviderIo::<Product>::sleep(&mut self.exchange(), sleep)
     }
 }
 
@@ -443,34 +618,103 @@ async fn run_outbound_runtime(
     let capacity = Arc::new(tokio::sync::Semaphore::new(OUTBOUND_CONCURRENCY_LIMIT));
     let mut active = tokio::task::JoinSet::new();
     // admit independent bounded exchanges while retaining the same pooled client
-    while let Some(command) = commands.recv().await {
-        let permit = match Arc::clone(&capacity).acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => break,
-        };
+    while let Some(NativeOutboundCommand {
+        deadline,
+        maximum_body_bytes,
+        request,
+        result,
+        mut cancellation,
+    }) = commands.recv().await
+    {
+        let permit =
+            match run_if_active(cancellation.as_mut(), Arc::clone(&capacity).acquire_owned()).await
+            {
+                Some(Ok(permit)) => permit,
+                Some(Err(_)) => break,
+                None => {
+                    finish_outbound(
+                        result,
+                        cancellation,
+                        Err(NativeOutboundHttpError::Cancelled),
+                    );
+                    continue;
+                }
+            };
         // an expired queued command cannot start a new provider exchange
-        if Instant::now() >= command.deadline {
-            let _ = command.result.send(Err(NativeOutboundHttpError::Deadline));
+        if Instant::now() >= deadline {
+            drop(permit);
+            finish_outbound(result, cancellation, Err(NativeOutboundHttpError::Deadline));
+            continue;
+        }
+        // win admission against the caller before spawning real HTTP work
+        if cancellation
+            .as_ref()
+            .is_some_and(|cancel| !cancel.admission.start())
+        {
+            drop(permit);
+            finish_outbound(
+                result,
+                cancellation,
+                Err(NativeOutboundHttpError::Cancelled),
+            );
             continue;
         }
         let client = client.clone();
         active.spawn(async move {
-            let _permit = permit;
             // count queue delay against the same overall request and body deadline
-            let outcome = tokio::time::timeout_at(
-                command.deadline.into(),
-                execute_request(&client, command.request, command.maximum_body_bytes),
-            )
-            .await
-            .map_err(|_| NativeOutboundHttpError::Deadline)
-            .and_then(|result| result);
-            let _ = command.result.send(outcome);
+            let exchange = tokio::time::timeout_at(
+                deadline.into(),
+                execute_request(&client, request, maximum_body_bytes),
+            );
+            let outcome = match run_if_active(cancellation.as_mut(), exchange).await {
+                Some(Ok(result)) => result,
+                Some(Err(_)) => Err(NativeOutboundHttpError::Deadline),
+                None => Err(NativeOutboundHttpError::Cancelled),
+            };
+            // release the actual request capacity before acknowledging cleanup
+            drop(permit);
+            finish_outbound(result, cancellation, outcome);
         });
         // reap completed work without waiting on a different provider request
         while active.try_join_next().is_some() {}
     }
     // finish all already-admitted attempts before dropping the runtime
     while active.join_next().await.is_some() {}
+}
+
+/// Drop only the canceled paired operation, whether queued or already in flight.
+async fn run_if_active<Value>(
+    cancellation: Option<&mut NativeOutboundCancellation>,
+    operation: impl Future<Output = Value>,
+) -> Option<Value> {
+    // keep the ordinary fast path free from pair cancellation state
+    let Some(cancellation) = cancellation else {
+        return Some(operation.await);
+    };
+    let mut signal = std::pin::pin!(cancellation.signal.wait_for(|cancelled| *cancelled));
+    let mut operation = std::pin::pin!(operation);
+    // prioritize cancellation without enabling new Tokio features
+    poll_fn(|context| {
+        // closed signals also stop work after their paired owner has gone away
+        if signal.as_mut().poll(context).is_ready() {
+            return Poll::Ready(None);
+        }
+        operation.as_mut().poll(context).map(Some)
+    })
+    .await
+}
+
+/// Publish completion before waking a paired blocking controller.
+fn finish_outbound(
+    result: mpsc::SyncSender<NativeOutboundResult>,
+    cancellation: Option<NativeOutboundCancellation>,
+    outcome: NativeOutboundResult,
+) {
+    let _ = result.send(outcome);
+    // ordinary callers remain blocked on the result channel itself
+    if let Some(cancellation) = cancellation {
+        cancellation.waiter.unpark();
+    }
 }
 
 /// Build one HTTP-or-HTTPS connector with HTTP/1.1 ALPN selected by Hyper-Rustls.
@@ -495,6 +739,7 @@ async fn execute_request(
     let redirect_limit = request.redirect_limit;
     let manual_redirect = request.manual_redirect;
     let check_declared_length = request.check_declared_length;
+    let response_body_admission = request.response_body_admission;
     let mut url = request.url;
     let mut redirects = 0_u8;
 
@@ -565,6 +810,7 @@ async fn execute_request(
             maximum_body_bytes,
             method == Method::HEAD,
             check_declared_length,
+            response_body_admission,
         )
         .await;
     }
@@ -576,14 +822,17 @@ async fn consume_response(
     maximum_body_bytes: u64,
     head_only: bool,
     check_declared_length: bool,
+    response_body_admission: Option<NativeResponseBodyAdmission>,
 ) -> Result<NativeOutboundHttpResponse, NativeOutboundHttpError> {
-    let fetch_null_body = fetch_null_body_status(response.status());
-    let status = response.status().as_u16();
-    let headers = response.headers().clone();
+    let (parts, mut incoming) = response.into_parts();
+    let status = parts.status.as_u16();
+    let headers = parts.headers;
     let declared_body_bytes = declared_body_bytes(&headers);
+    let fetch_null_body = fetch_null_body_status(parts.status);
+    let declined_body = response_body_admission.is_some_and(|admit| !admit(parts.status, &headers));
 
     // retain HEAD's representation budget while null-body statuses have no response body
-    if (head_only || check_declared_length && !fetch_null_body)
+    if (head_only || check_declared_length && !fetch_null_body && !declined_body)
         && declared_body_bytes.is_some_and(|length| length > maximum_body_bytes)
     {
         return Err(NativeOutboundHttpError::BodyTooLarge {
@@ -591,8 +840,8 @@ async fn consume_response(
             status,
         });
     }
-    // retain headers without decoding bodies that Fetch defines as absent
-    if head_only || fetch_null_body {
+    // retain the head without waiting for an absent or caller-declined body
+    if head_only || fetch_null_body || declined_body {
         return Ok(NativeOutboundHttpResponse {
             body: Vec::new(),
             declared_body_bytes,
@@ -601,7 +850,6 @@ async fn consume_response(
             streamed_body_bytes: 0,
         });
     }
-    let mut incoming = response.into_body();
     let mut encoded = Vec::new();
     // retain only data frames while Hyper owns transfer decoding
     while let Some(frame) = incoming.frame().await {
@@ -729,6 +977,10 @@ fn read_decoded(
 
 /// Map core transport failures into the provider controller's typed attempt boundary.
 fn provider_attempt_error(error: NativeOutboundHttpError, attempts: u8) -> ProviderAttemptError {
+    // a canceled sibling cannot enter its own provider retry policy
+    if matches!(error, NativeOutboundHttpError::Cancelled) {
+        return ProviderAttemptError::Classified(pair_cancellation_failure(attempts));
+    }
     // retain response-budget failures as classified invalid payloads
     if let NativeOutboundHttpError::BodyTooLarge { role, status } = error {
         return ProviderAttemptError::Classified(ProviderFailure {
@@ -745,6 +997,67 @@ fn provider_attempt_error(error: NativeOutboundHttpError, attempts: u8) -> Provi
     }
     ProviderAttemptError::Transport {
         message: error.to_string(),
+    }
+}
+
+/// Represent a losing paired controller without replacing the actual first failure.
+fn pair_cancellation_failure(attempts: u8) -> ProviderFailure {
+    ProviderFailure {
+        attempts,
+        content_budget_role: None,
+        error: ProviderError {
+            classification: ProviderFailureClassification::Permanent,
+            code: "provider_pair_cancelled".to_owned(),
+            message: "provider request cancelled after pair failure".to_owned(),
+            retry_after_ms: None,
+        },
+        status: None,
+    }
+}
+
+#[cfg(test)]
+mod paired_cancellation {
+    use super::*;
+
+    /// Prevent a canceled queued command from opening an exchange later.
+    #[test]
+    fn queued_and_started_commands_have_distinct_cancellation_ownership() {
+        let queued = NativeOutboundAdmission::default();
+        assert!(queued.abandon_pending());
+        assert!(!queued.start());
+
+        let started = NativeOutboundAdmission::default();
+        assert!(started.start());
+        assert!(!started.abandon_pending());
+    }
+
+    /// Cancel an admitted retry delay without another provider attempt.
+    #[test]
+    fn pair_failure_interrupts_retry_backoff() {
+        let (cancel, signal) = watch::channel(false);
+        let (entered, ready) = mpsc::sync_channel(0);
+        let (completed, result) = mpsc::sync_channel(1);
+        let lane = thread::spawn(move || {
+            entered.send(()).unwrap();
+            let outcome = wait_for_paired_retry(
+                ProviderSleep {
+                    attempts: 2,
+                    deadline_remaining_ms: None,
+                    delay_ms: 3_000,
+                },
+                &signal,
+            );
+            completed.send(outcome).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        cancel.send_replace(true);
+        lane.thread().unpark();
+        let outcome = result.recv_timeout(Duration::from_secs(2));
+        lane.join().unwrap();
+        assert_eq!(
+            outcome.unwrap(),
+            Err(ProviderSleepError::Failure(pair_cancellation_failure(2)))
+        );
     }
 }
 

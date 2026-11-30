@@ -18,12 +18,14 @@ pub use weather_adjustment::{
 pub mod wind_maintenance_development {
     pub use weather_adjustment::{
         AdmittedWindDevelopmentDate, AdmittedWindForecastTrainingRow, AdmittedWindRowCalendar,
-        AdmittedWindStationTrainingRow, AdmittedWindTrainingRow, WindAuxiliaryModel,
+        AdmittedWindStationTrainingRow, AdmittedWindTrainingRow, RetainedDevelopmentQualification,
+        RetainedDevelopmentQualifiedPair, RetainedHoldoutPair, WindAuxiliaryModel,
         WindDevelopmentQualification, WindDevelopmentQualifiedPair, WindDevelopmentRunError,
-        WindMaintenanceTrainingPreparation, WindTrainingEventError,
-        forecast_adjustment_metric_policies, prepare_wind_maintenance_training,
-        qualify_wind_maintenance_development, validate_wind_development_fold,
-        wind_development_pair_passes,
+        WindMaintenanceTrainingPreparation, WindTrainingEventError, WindTrainingSet,
+        build_retained_training_events, forecast_adjustment_metric_policies,
+        prepare_wind_maintenance_training, qualify_retained_development,
+        qualify_wind_maintenance_development, retained_wind_sufficiency_failures,
+        score_retained_holdout, validate_wind_development_fold, wind_development_pair_passes,
     };
 }
 
@@ -387,6 +389,8 @@ pub enum SourceRunStatus {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceRunResult {
     pub attempts: u32,
+    /// the ordinary source completion sample before updating last success
+    pub completed_at_ms: Option<i64>,
     pub reason: Option<String>,
     pub record_count: usize,
     pub run_id: Option<String>,
@@ -420,6 +424,7 @@ pub struct WorkerHeartbeat {
 /// One completed worker iteration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkerIterationResult {
+    pub started_at_ms: i64,
     pub completed_at_ms: i64,
     pub last_success_at_ms: Option<i64>,
     pub sources: Vec<SourceRunResult>,
@@ -781,7 +786,7 @@ pub trait ScheduledRunRepository<Record, ResponseMetadata, Cursor = Option<Strin
         &mut self,
         session: &mut Self::Session,
         completion: ScheduledCompletion<Record, ResponseMetadata, Cursor>,
-    ) -> Result<(), TaskFailure>;
+    ) -> Result<(), ScheduledRunFailure>;
 
     /// Finalize one committed failed run.
     fn fail_ingestion_run(
@@ -789,15 +794,44 @@ pub trait ScheduledRunRepository<Record, ResponseMetadata, Cursor = Option<Strin
         session: &mut Self::Session,
         run_id: &str,
         failure: &TaskFailure,
+        provider_evidence: Option<&ScheduledProviderFailureEvidence>,
     ) -> Result<(), TaskFailure>;
 
     /// Release the source-scoped session.
     fn release_source_session(&mut self, session: Self::Session) -> Result<(), TaskFailure>;
 }
 
+/// Preserve classified evidence until the failed run is finalized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledProviderFailureEvidence {
+    pub classification: weather_contracts::IngestionErrorClassification,
+    pub message: String,
+    pub http_status: Option<u16>,
+}
+
+/// Carry ordinary task fields and optional classified failure evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledRunFailure {
+    pub task: TaskFailure,
+    pub evidence: Option<Box<ScheduledProviderFailureEvidence>>,
+}
+
+impl From<TaskFailure> for ScheduledRunFailure {
+    /// Keep local failures on the existing task-code path.
+    fn from(task: TaskFailure) -> Self {
+        Self {
+            task,
+            evidence: None,
+        }
+    }
+}
+
+/// A scheduled run failure originating at a provider adapter.
+pub type ScheduledProviderFailure = ScheduledRunFailure;
+
 /// One bounded scheduled provider operation result.
 pub type ScheduledProviderResult<Record, ResponseMetadata, Cursor> =
-    Result<ProviderBatch<Record, ResponseMetadata, Cursor>, TaskFailure>;
+    Result<ProviderBatch<Record, ResponseMetadata, Cursor>, ScheduledProviderFailure>;
 
 /// Provider operation required by one scheduled source run.
 pub trait ScheduledProvider {
@@ -827,12 +861,24 @@ pub trait WorkerIterationRepository: HeartbeatRepository {
 
 /// injected provider-family dispatch for one discovered source
 pub trait WorkerScheduledSourceDispatcher<Repository> {
-    /// run one source while retaining the shared captured success clock
+    /// run a standalone source through its last-success boundary
     fn run_source<C: FnMut() -> i64>(
         &mut self,
         repository: &mut Repository,
         source: &WorkerDueSource,
-        success_clock: &mut C,
+        clock: &mut C,
+    ) -> Result<SourceRunResult, TaskFailure> {
+        let mut result = self.run_source_before_success(repository, source, clock)?;
+        record_scheduled_source_success(&mut result, clock);
+        Ok(result)
+    }
+
+    /// return the ordinary completion sample without taking the last-success clock
+    fn run_source_before_success<C: FnMut() -> i64>(
+        &mut self,
+        repository: &mut Repository,
+        source: &WorkerDueSource,
+        clock: &mut C,
     ) -> Result<SourceRunResult, TaskFailure>;
 }
 
@@ -928,6 +974,7 @@ impl WorkerContinuation {
     /// Persist one iteration heartbeat after updating retained success.
     pub fn finish_iteration<H: HeartbeatRepository>(
         &mut self,
+        started_at_ms: i64,
         completed_at_ms: i64,
         sources: Vec<SourceRunResult>,
         heartbeats: &mut H,
@@ -954,6 +1001,7 @@ impl WorkerContinuation {
         })?;
 
         Ok(WorkerIterationResult {
+            started_at_ms,
             completed_at_ms,
             last_success_at_ms: self.last_success_at_ms,
             sources,
@@ -1167,39 +1215,71 @@ where
     R: WorkerIterationRepository,
     P: WorkerSidecarPhase<R>,
 {
+    run_worker_iteration_with_source_diagnostics(
+        continuation,
+        repository,
+        dispatcher,
+        sidecars,
+        clock,
+        None,
+    )
+}
+
+/// Observe one ordinary source outcome after its admitted task has finished.
+pub type WorkerSourceDiagnostic<'a> = dyn FnMut(&SourceRunResult, i64) + 'a;
+
+/// Keep source diagnostics before sidecar work and the final heartbeat.
+pub fn run_worker_iteration_with_source_diagnostics<R, D, P, C>(
+    continuation: &mut WorkerContinuation,
+    repository: &mut R,
+    dispatcher: &mut D,
+    sidecars: &mut P,
+    clock: &mut C,
+    mut diagnostics: Option<&mut WorkerSourceDiagnostic<'_>>,
+) -> Result<WorkerIterationResult, TaskFailure>
+where
+    C: FnMut() -> i64,
+    D: WorkerScheduledSourceDispatcher<R>,
+    R: WorkerIterationRepository,
+    P: WorkerSidecarPhase<R>,
+{
     // capture Node's iteration-duration origin before discovery time
-    let _iteration_started_at_ms = clock();
+    let iteration_started_at_ms = clock();
     let loop_at_ms = clock();
     let due_sources = repository.discover_due_sources(loop_at_ms)?;
     let mut results = Vec::with_capacity(due_sources.len());
 
     // isolate each ready source without changing repository order
     for source in &due_sources {
-        // preserve ordinary source failures while continuing the drain
-        let outcome = match source {
-            WorkerDueSource::Unconfigured(id) => {
-                // sample the source start and skip instants without opening a provider session
-                let _started_at_ms = clock();
-                let _skipped_at_ms = clock();
-                Ok(skipped_source_result(
-                    id,
-                    "source is not an active configured scheduled source",
-                ))
-            }
-            WorkerDueSource::InvalidConfiguration { failure, .. } => {
-                // retain the source start clock before the per-source failure boundary
-                let _started_at_ms = clock();
-                Err(failure.clone())
-            }
-            _ => dispatcher.run_source(repository, source, clock),
+        let mut source_started_at_ms = None;
+        // capture the existing source clock only when a diagnostic sink is present
+        let outcome = if diagnostics.is_some() {
+            run_due_source(repository, dispatcher, source, &mut || {
+                let sampled = clock();
+                source_started_at_ms.get_or_insert(sampled);
+                sampled
+            })
+        } else {
+            run_due_source(repository, dispatcher, source, clock)
         };
-        match outcome {
-            Ok(result) => results.push(result),
+        let result = match outcome {
+            Ok(mut result) => {
+                // emit the exact source duration before sampling last success
+                if let Some(observer) = diagnostics.as_deref_mut() {
+                    let duration = source_started_at_ms
+                        .zip(result.completed_at_ms)
+                        .map_or(0, |(started, completed)| completed.saturating_sub(started));
+                    observer(&result, duration);
+                }
+                record_scheduled_source_success(&mut result, clock);
+                result
+            }
             Err(failure) => {
                 // capture the same failure clock used by Node diagnostics
-                let _failed_at_ms = clock();
-                results.push(SourceRunResult {
+                let failed_at_ms = clock();
+                let result = SourceRunResult {
                     attempts: failure.attempts,
+                    completed_at_ms: None,
                     reason: Some("worker_source_failure".to_owned()),
                     record_count: 0,
                     run_id: None,
@@ -1207,14 +1287,58 @@ where
                     source_id: source.source_id().to_owned(),
                     status: SourceRunStatus::Failed,
                     successful_at_ms: None,
-                });
+                };
+                // exceptions use the iteration origin because no source result was returned
+                if let Some(observer) = diagnostics.as_deref_mut() {
+                    observer(
+                        &result,
+                        failed_at_ms.saturating_sub(iteration_started_at_ms),
+                    );
+                }
+                result
             }
-        }
+        };
+        results.push(result);
     }
 
     sidecars.run(repository, loop_at_ms, clock);
     let completed_at_ms = clock();
-    continuation.finish_iteration(completed_at_ms, results, repository)
+    continuation.finish_iteration(
+        iteration_started_at_ms,
+        completed_at_ms,
+        results,
+        repository,
+    )
+}
+
+/// Route one discovered source while preserving the ordinary configured and skipped clocks.
+fn run_due_source<R, D, C>(
+    repository: &mut R,
+    dispatcher: &mut D,
+    source: &WorkerDueSource,
+    clock: &mut C,
+) -> Result<SourceRunResult, TaskFailure>
+where
+    C: FnMut() -> i64,
+    D: WorkerScheduledSourceDispatcher<R>,
+{
+    match source {
+        WorkerDueSource::Unconfigured(id) => {
+            // sample the source start and skip instants without opening a provider session
+            let _started_at_ms = clock();
+            Ok(skipped_source_result(
+                id,
+                "source is not an active configured scheduled source",
+                Some(clock()),
+            ))
+        }
+        WorkerDueSource::InvalidConfiguration { failure, .. } => {
+            // retain the source start clock before the per-source failure boundary
+            let _started_at_ms = clock();
+            Err(failure.clone())
+        }
+        _ => dispatcher.run_source_before_success(repository, source, clock),
+    }
 }
 
 /// Drain one ordinary iteration with every optional sidecar absent.
@@ -1714,6 +1838,7 @@ where
 }
 
 /// Execute the same run, sampling its start and arming provider deadlines only once locked.
+/// The dispatcher records last success after reporting this completion.
 pub fn run_scheduled_source_after_lock<R, P, C, T>(
     source: &OpenMeteoScheduledSource,
     configuration: &OpenMeteoRuntimeConfiguration,
@@ -1783,13 +1908,10 @@ where
 
     // skip identities outside the loaded runtime contract
     if !open_meteo_source_matches_configuration(source, configuration) {
-        // take the separate completion sample for an ordinary process skip
-        if fixed_timing.is_none() {
-            let _source_completed_at_ms = clock();
-        }
         return Ok(skipped_source_result(
             &source.id,
             "source is not an active configured scheduled source",
+            fixed_timing.is_none().then(clock),
         ));
     }
     let adapter_version = open_meteo_adapter_version(source.source_kind);
@@ -1873,6 +1995,7 @@ where
 }
 
 /// Execute a scheduled Tempest source with deadlines derived after acquiring its lock.
+/// The dispatcher records last success after reporting this completion.
 pub fn run_scheduled_tempest_source_after_lock<R, P, C, T>(
     source: &TempestScheduledSource,
     configuration: &TempestRuntimeConfiguration,
@@ -1923,13 +2046,10 @@ where
 {
     // skip identities outside the loaded Tempest contract
     if !tempest_source_matches_configuration(source, configuration) {
-        // skipped live-source matches still have a completion time
-        if fixed_timing.is_none() {
-            let _source_completed_at_ms = clock();
-        }
         return Ok(skipped_source_result(
             &source.id,
             "source is not an active configured scheduled source",
+            fixed_timing.is_none().then(clock),
         ));
     }
 
@@ -2009,6 +2129,7 @@ where
 }
 
 /// Execute a scheduled Ecowitt source with deadlines derived after acquiring its lock.
+/// The dispatcher records last success after reporting this completion.
 pub fn run_scheduled_ecowitt_source_after_lock<R, P, C, T>(
     source: &EcowittScheduledSource,
     configuration: &EcowittRuntimeConfiguration,
@@ -2063,13 +2184,10 @@ where
 {
     // skip identities outside the loaded Ecowitt contract
     if !ecowitt_source_matches_configuration(source, configuration) {
-        // skipped live-source matches still have a completion time
-        if fixed_timing.is_none() {
-            let _source_completed_at_ms = clock();
-        }
         return Ok(skipped_source_result(
             &source.id,
             "source is not an active configured scheduled source",
+            fixed_timing.is_none().then(clock),
         ));
     }
 
@@ -2154,6 +2272,7 @@ where
 }
 
 /// Execute one scheduled Ambient Weather source with deadlines sampled after locking.
+/// The dispatcher records last success after reporting this completion.
 pub fn run_scheduled_ambient_weather_source_after_lock<R, P, C, T>(
     source: &AmbientWeatherScheduledSource,
     configuration: &AmbientWeatherRuntimeConfiguration,
@@ -2208,13 +2327,10 @@ where
 {
     // skip identities outside the loaded Ambient contract
     if !public_stations::ambient_weather_source_matches_configuration(source, configuration) {
-        // sample normal completion only for the process-owned live clock
-        if fixed_timing.is_none() {
-            let _source_completed_at_ms = clock();
-        }
         return Ok(skipped_source_result(
             &source.id,
             "source is not an active configured scheduled source",
+            fixed_timing.is_none().then(clock),
         ));
     }
 
@@ -2304,6 +2420,7 @@ where
 }
 
 /// Execute one scheduled NOAA tide source with deadlines sampled after locking.
+/// The dispatcher records last success after reporting this completion.
 pub fn run_scheduled_noaa_tide_source_after_lock<R, P, C, T>(
     source: &NoaaTideScheduledSource,
     configuration: &NoaaTideRuntimeConfiguration,
@@ -2358,13 +2475,10 @@ where
 {
     // skip identities outside the loaded NOAA tide contract
     if !noaa_tide_source_matches_configuration(source, configuration) {
-        // sample normal completion only for the process-owned live clock
-        if fixed_timing.is_none() {
-            let _source_completed_at_ms = clock();
-        }
         return Ok(skipped_source_result(
             &source.id,
             "source is not an active configured scheduled source",
+            fixed_timing.is_none().then(clock),
         ));
     }
     let adapter_version = noaa_tide_adapter_version(source.source_kind);
@@ -2470,19 +2584,17 @@ where
 {
     // acquire only after provider-specific identity validation
     let Some(mut session) = repository.acquire_source_session(prepared.source_id)? else {
-        // retain the completion sample without treating the skipped lock as a successful run
-        if completion_after_release {
-            let _source_completed_at_ms = success_clock();
-        }
         return Ok(skipped_source_result(
             prepared.source_id,
             "source lock is held",
+            completion_after_release.then(success_clock),
         ));
     };
     let mut run_id = None;
     let mut attempts = 0;
     let mut record_count = 0;
     let mut successful_at_ms = None;
+    let mut provider_evidence = None;
 
     // execute provider work inside the held session
     let execution = (|| {
@@ -2527,38 +2639,53 @@ where
         run_id = Some(started_id.clone());
         // a provider horizon may differ from the durable checkpoint window
         let provider_window = timing.provider_window.unwrap_or(window);
-        let batch = provider.fetch(request(checkpoint.as_ref(), provider_window))?;
+        let batch = provider
+            .fetch(request(checkpoint.as_ref(), provider_window))
+            .map_err(|failure| {
+                provider_evidence = failure.evidence;
+                failure.task
+            })?;
+        // Node assigns one attempt to the synthetic empty-result failure
+        let Some(final_record) = batch.records.last() else {
+            provider_evidence = Some(Box::new(ScheduledProviderFailureEvidence {
+                classification: weather_contracts::IngestionErrorClassification::InvalidPayload,
+                message: "provider returned no records".to_owned(),
+                http_status: None,
+            }));
+            return Err(TaskFailure {
+                attempts: 1,
+                code: "empty_payload".to_owned(),
+            });
+        };
         attempts = batch.attempts;
         record_count = batch.records.len();
-        let final_record_valid_at_ms = batch
-            .records
-            .last()
-            .map(ScheduledProviderRecord::valid_at_ms)
-            .ok_or_else(|| TaskFailure {
-                attempts: attempts.max(1),
-                code: "empty_payload".to_owned(),
-            })?;
+        let final_record_valid_at_ms = final_record.valid_at_ms();
 
         // select provider-specific durable checkpoint semantics
         let last_valid_at_ms = match prepared.last_valid_policy {
             ScheduledLastValidPolicy::FinalRecord => final_record_valid_at_ms,
             ScheduledLastValidPolicy::WindowEnd => window.end_exclusive_ms,
         };
-        repository.complete_scheduled_ingestion(
-            &mut session,
-            ScheduledCompletion {
-                attempts,
-                expected_checkpoint_version: checkpoint.as_ref().map(|value| value.version),
-                last_valid_at_ms,
-                provider_cursor: batch.provider_cursor,
-                record_count,
-                records: batch.records,
-                response_metadata: batch.response_metadata,
-                run_id: started_id,
-                upstream_response_checksum: batch.upstream_response_checksum,
-                window,
-            },
-        )?;
+        repository
+            .complete_scheduled_ingestion(
+                &mut session,
+                ScheduledCompletion {
+                    attempts,
+                    expected_checkpoint_version: checkpoint.as_ref().map(|value| value.version),
+                    last_valid_at_ms,
+                    provider_cursor: batch.provider_cursor,
+                    record_count,
+                    records: batch.records,
+                    response_metadata: batch.response_metadata,
+                    run_id: started_id,
+                    upstream_response_checksum: batch.upstream_response_checksum,
+                    window,
+                },
+            )
+            .map_err(|failure| {
+                provider_evidence = failure.evidence;
+                failure.task
+            })?;
 
         // keep the preexisting fixed-time behavior for legacy provider adapters
         if !completion_after_release {
@@ -2572,6 +2699,7 @@ where
     let mut result = match execution {
         Ok(()) => SourceRunResult {
             attempts,
+            completed_at_ms: None,
             reason: None,
             record_count,
             run_id: run_id.clone(),
@@ -2591,15 +2719,19 @@ where
             // finalize only committed running rows
             if let Some(started_id) = run_id.as_deref() {
                 // retain the primary failure
-                if let Err(finalization) =
-                    repository.fail_ingestion_run(&mut session, started_id, &primary_failure)
-                {
+                if let Err(finalization) = repository.fail_ingestion_run(
+                    &mut session,
+                    started_id,
+                    &primary_failure,
+                    provider_evidence.as_deref(),
+                ) {
                     secondary_error_codes.push(format!("finalization:{}", finalization.code));
                 }
             }
 
             SourceRunResult {
                 attempts,
+                completed_at_ms: None,
                 reason: Some(primary_failure.code),
                 record_count,
                 run_id: run_id.clone(),
@@ -2624,15 +2756,8 @@ where
         result.successful_at_ms = None;
     }
 
-    // report elapsed source work before updating the iteration's success clock
-    if completion_after_release {
-        let _source_completed_at_ms = success_clock();
-        // a release failure cannot advance the durable success time
-        if result.status == SourceRunStatus::Succeeded {
-            result.successful_at_ms = Some(success_clock());
-        }
-    }
-
+    // return the completion clock for reporting before success is recorded
+    result.completed_at_ms = completion_after_release.then(success_clock);
     Ok(result)
 }
 
@@ -2833,10 +2958,26 @@ const fn open_meteo_endpoint(source_kind: OpenMeteoSourceKind) -> &'static str {
     }
 }
 
+// record a newly completed ordinary success after its diagnostic
+fn record_scheduled_source_success(result: &mut SourceRunResult, clock: &mut impl FnMut() -> i64) {
+    // keep fixed-time results and unsuccessful runs from advancing this clock
+    if result.status == SourceRunStatus::Succeeded
+        && result.completed_at_ms.is_some()
+        && result.successful_at_ms.is_none()
+    {
+        result.successful_at_ms = Some(clock());
+    }
+}
+
 // build one pre-session skipped result
-fn skipped_source_result(source_id: &str, reason: &str) -> SourceRunResult {
+fn skipped_source_result(
+    source_id: &str,
+    reason: &str,
+    completed_at_ms: Option<i64>,
+) -> SourceRunResult {
     SourceRunResult {
         attempts: 0,
+        completed_at_ms,
         reason: Some(reason.to_owned()),
         record_count: 0,
         run_id: None,
@@ -2882,22 +3023,22 @@ mod tests {
         OpenMeteoScheduledSource, OpenMeteoSourceKind, OpenMeteoWeatherSample, ProviderBatch,
         ProviderRequest, RainAdjustmentRuntimeSelection, RainCaptureResult, ScheduleError,
         ScheduledCheckpoint, ScheduledCompletion, ScheduledProvider, ScheduledProviderResult,
-        ScheduledRecord, ScheduledRunExecution, ScheduledRunRepository, ScheduledRunStart,
-        ScheduledWindow, SourceRunResult, SourceRunStatus, TEMPEST_OBSERVATION_ADAPTER_VERSION,
-        TEMPEST_OBSERVATION_ENDPOINT, TEMPEST_SOURCE_CONTRACT_VERSION, TaskFailure,
-        TemperatureCanaryCollectionResult, TempestObservation, TempestObservationEnvelope,
-        TempestObservationRequest, TempestProviderCursor, TempestResponseMetadata,
-        TempestResponseType, TempestRuntimeConfiguration, TempestScheduledExecution,
-        TempestScheduledSource, TempestSourceKind, VerifiedTemperatureCanaryCollection,
-        WorkerActivity, WorkerContinuation, WorkerDueSource, WorkerHeartbeat,
-        WorkerIterationRepository, WorkerIterationRun, WorkerScheduledSourceDispatcher,
-        WorkerSidecarDiagnostic, WorkerSidecarDiagnosticSink, WorkerSidecarExecution,
-        WorkerSidecarPlan, WorkerSidecarTasks, adjustment_maintenance_capture_due_at,
-        latest_available_ecmwf_initialization, normalize_open_meteo_current,
-        normalize_open_meteo_forecast, normalize_tempest_observations,
-        rain_adjustment_inference_is_active, run_scheduled_source, run_scheduled_tempest_source,
-        run_worker_iteration, run_worker_iteration_once, run_worker_iteration_with_sidecars,
-        scheduled_window, worker_health,
+        ScheduledRecord, ScheduledRunExecution, ScheduledRunFailure, ScheduledRunRepository,
+        ScheduledRunStart, ScheduledWindow, SourceRunResult, SourceRunStatus,
+        TEMPEST_OBSERVATION_ADAPTER_VERSION, TEMPEST_OBSERVATION_ENDPOINT,
+        TEMPEST_SOURCE_CONTRACT_VERSION, TaskFailure, TemperatureCanaryCollectionResult,
+        TempestObservation, TempestObservationEnvelope, TempestObservationRequest,
+        TempestProviderCursor, TempestResponseMetadata, TempestResponseType,
+        TempestRuntimeConfiguration, TempestScheduledExecution, TempestScheduledSource,
+        TempestSourceKind, VerifiedTemperatureCanaryCollection, WorkerActivity, WorkerContinuation,
+        WorkerDueSource, WorkerHeartbeat, WorkerIterationRepository, WorkerIterationRun,
+        WorkerScheduledSourceDispatcher, WorkerSidecarDiagnostic, WorkerSidecarDiagnosticSink,
+        WorkerSidecarExecution, WorkerSidecarPlan, WorkerSidecarTasks,
+        adjustment_maintenance_capture_due_at, latest_available_ecmwf_initialization,
+        normalize_open_meteo_current, normalize_open_meteo_forecast,
+        normalize_tempest_observations, rain_adjustment_inference_is_active, run_scheduled_source,
+        run_scheduled_tempest_source, run_worker_iteration, run_worker_iteration_once,
+        run_worker_iteration_with_sidecars, scheduled_window, worker_health,
     };
     use crate::{
         AMBIENT_WEATHER_ADAPTER_VERSION, AMBIENT_WEATHER_DEVICE_DATA_ENDPOINT,
@@ -2944,7 +3085,7 @@ mod tests {
     #[derive(Debug)]
     struct FakeRepository {
         checkpoint: Option<ScheduledCheckpoint<Option<OpenMeteoCursor>>>,
-        complete_failure: Option<TaskFailure>,
+        complete_failure: Option<ScheduledRunFailure>,
         completion: Option<
             ScheduledCompletion<ScheduledRecord, BTreeMap<String, String>, Option<OpenMeteoCursor>>,
         >,
@@ -2952,6 +3093,7 @@ mod tests {
         fail_finalization: bool,
         fail_release: bool,
         failure: Option<TaskFailure>,
+        failure_evidence: Option<crate::ScheduledProviderFailureEvidence>,
         lock_available: bool,
         start: Option<ScheduledRunStart>,
     }
@@ -2966,6 +3108,7 @@ mod tests {
             fail_finalization: false,
             fail_release: false,
             failure: None,
+            failure_evidence: None,
             lock_available: true,
             start: None,
         }
@@ -3024,7 +3167,7 @@ mod tests {
                 BTreeMap<String, String>,
                 Option<OpenMeteoCursor>,
             >,
-        ) -> Result<(), TaskFailure> {
+        ) -> Result<(), ScheduledRunFailure> {
             self.events.borrow_mut().push("complete".to_owned());
 
             // inject a post-fetch atomic completion failure
@@ -3041,9 +3184,11 @@ mod tests {
             _session: &mut Self::Session,
             _run_id: &str,
             primary_failure: &TaskFailure,
+            provider_evidence: Option<&crate::ScheduledProviderFailureEvidence>,
         ) -> Result<(), TaskFailure> {
             self.events.borrow_mut().push("fail".to_owned());
             self.failure = Some(primary_failure.clone());
+            self.failure_evidence = provider_evidence.cloned();
 
             // inject finalization failure
             if self.fail_finalization {
@@ -3084,7 +3229,7 @@ mod tests {
         ) -> ScheduledProviderResult<Self::Record, Self::ResponseMetadata, Self::Cursor> {
             self.events.borrow_mut().push("fetch".to_owned());
             self.request = Some(request);
-            self.outcome.clone()
+            self.outcome.clone().map_err(Into::into)
         }
     }
 
@@ -3151,7 +3296,7 @@ mod tests {
                 BTreeMap<String, String>,
                 Option<OpenMeteoCursor>,
             >,
-        ) -> Result<(), TaskFailure> {
+        ) -> Result<(), ScheduledRunFailure> {
             self.completion = Some(completion);
             Ok(())
         }
@@ -3162,6 +3307,7 @@ mod tests {
             _session: &mut Self::Session,
             _run_id: &str,
             _failure: &TaskFailure,
+            _provider_evidence: Option<&crate::ScheduledProviderFailureEvidence>,
         ) -> Result<(), TaskFailure> {
             Ok(())
         }
@@ -3268,7 +3414,7 @@ mod tests {
                 TempestResponseMetadata,
                 Option<TempestProviderCursor>,
             >,
-        ) -> Result<(), TaskFailure> {
+        ) -> Result<(), ScheduledRunFailure> {
             self.events.borrow_mut().push("complete".to_owned());
             self.completion = Some(completion);
             Ok(())
@@ -3280,6 +3426,7 @@ mod tests {
             _session: &mut Self::Session,
             _run_id: &str,
             _failure: &TaskFailure,
+            _provider_evidence: Option<&crate::ScheduledProviderFailureEvidence>,
         ) -> Result<(), TaskFailure> {
             self.events.borrow_mut().push("fail".to_owned());
             Ok(())
@@ -3391,7 +3538,7 @@ mod tests {
                 EcowittResponseMetadata,
                 EcowittProviderCursor,
             >,
-        ) -> Result<(), TaskFailure> {
+        ) -> Result<(), ScheduledRunFailure> {
             self.events.borrow_mut().push("complete".to_owned());
             self.completion = Some(completion);
             Ok(())
@@ -3403,6 +3550,7 @@ mod tests {
             _session: &mut Self::Session,
             _run_id: &str,
             _failure: &TaskFailure,
+            _provider_evidence: Option<&crate::ScheduledProviderFailureEvidence>,
         ) -> Result<(), TaskFailure> {
             self.events.borrow_mut().push("fail".to_owned());
             Ok(())
@@ -3588,7 +3736,7 @@ mod tests {
                 AmbientWeatherResponseMetadata,
                 Option<AmbientWeatherProviderCursor>,
             >,
-        ) -> Result<(), TaskFailure> {
+        ) -> Result<(), ScheduledRunFailure> {
             self.events.borrow_mut().push("complete".to_owned());
             self.completion = Some(completion);
             Ok(())
@@ -3600,6 +3748,7 @@ mod tests {
             _session: &mut Self::Session,
             _run_id: &str,
             _failure: &TaskFailure,
+            _provider_evidence: Option<&crate::ScheduledProviderFailureEvidence>,
         ) -> Result<(), TaskFailure> {
             self.events.borrow_mut().push("fail".to_owned());
             Ok(())
@@ -3720,7 +3869,7 @@ mod tests {
                 NoaaTideResponseMetadata,
                 Option<NoaaTideProviderCursor>,
             >,
-        ) -> Result<(), TaskFailure> {
+        ) -> Result<(), ScheduledRunFailure> {
             self.events.borrow_mut().push("complete".to_owned());
             self.completion = Some(completion);
             Ok(())
@@ -3732,6 +3881,7 @@ mod tests {
             _session: &mut Self::Session,
             _run_id: &str,
             _failure: &TaskFailure,
+            _provider_evidence: Option<&crate::ScheduledProviderFailureEvidence>,
         ) -> Result<(), TaskFailure> {
             self.events.borrow_mut().push("fail".to_owned());
             Ok(())
@@ -3840,13 +3990,14 @@ mod tests {
 
     #[derive(Default)]
     struct FakeIterationDispatcher {
+        defer_success: bool,
         fail_source_id: Option<String>,
         visited: Vec<String>,
     }
 
     impl<Repository> WorkerScheduledSourceDispatcher<Repository> for FakeIterationDispatcher {
         // dispatch one source and capture success only for completed work
-        fn run_source<C: FnMut() -> i64>(
+        fn run_source_before_success<C: FnMut() -> i64>(
             &mut self,
             _repository: &mut Repository,
             source: &WorkerDueSource,
@@ -3858,16 +4009,23 @@ mod tests {
             if self.fail_source_id.as_deref() == Some(source.source_id()) {
                 return Err(failure("dispatcher_failed", 2));
             }
-            let successful_at_ms = success_clock();
+            // emulate ordinary timing only in the diagnostic fixture
+            let (completed_at_ms, successful_at_ms) = if self.defer_success {
+                let _started_at_ms = success_clock();
+                (Some(success_clock()), None)
+            } else {
+                (None, Some(success_clock()))
+            };
             Ok(SourceRunResult {
                 attempts: 1,
+                completed_at_ms,
                 reason: None,
                 record_count: 1,
                 run_id: Some(format!("run-{}", source.source_id())),
                 secondary_error_codes: Vec::new(),
                 source_id: source.source_id().to_owned(),
                 status: SourceRunStatus::Succeeded,
-                successful_at_ms: Some(successful_at_ms),
+                successful_at_ms,
             })
         }
     }
@@ -3974,6 +4132,7 @@ mod tests {
     fn source_result(status: SourceRunStatus) -> SourceRunResult {
         SourceRunResult {
             attempts: 1,
+            completed_at_ms: None,
             reason: (status == SourceRunStatus::Failed).then(|| "provider_failed".to_owned()),
             record_count: usize::from(status == SourceRunStatus::Succeeded),
             run_id: Some("run-1".to_owned()),
@@ -5744,12 +5903,20 @@ mod tests {
         );
     }
 
-    // retain fetched attempts when atomic completion fails afterward
+    // retain fetched attempts and classified evidence when completion fails afterward
     #[test]
     fn scheduled_run_finalizes_completion_failure_with_retained_batch_attempts() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let mut repository = fake_repository(Rc::clone(&events));
-        repository.complete_failure = Some(failure("completion_failed", 0));
+        let evidence = crate::ScheduledProviderFailureEvidence {
+            classification: weather_contracts::IngestionErrorClassification::Retryable,
+            message: "canceling statement due to statement timeout".to_owned(),
+            http_status: None,
+        };
+        repository.complete_failure = Some(ScheduledRunFailure {
+            task: failure("provider_unavailable", 0),
+            evidence: Some(Box::new(evidence.clone())),
+        });
         let mut batch = successful_batch();
         batch.attempts = 4;
         let mut provider = FakeProvider {
@@ -5769,16 +5936,17 @@ mod tests {
         .expect("completion failure should be durably finalized");
 
         assert_eq!(result.status, SourceRunStatus::Failed);
-        assert_eq!(result.reason.as_deref(), Some("completion_failed"));
+        assert_eq!(result.reason.as_deref(), Some("provider_unavailable"));
         assert_eq!(result.attempts, 4);
         assert_eq!(result.record_count, 2);
         assert_eq!(
             repository.failure,
             Some(TaskFailure {
                 attempts: 4,
-                code: "completion_failed".to_owned(),
+                code: "provider_unavailable".to_owned(),
             }),
         );
+        assert_eq!(repository.failure_evidence, Some(evidence));
         assert_eq!(
             events.borrow().as_slice(),
             [
@@ -5825,7 +5993,7 @@ mod tests {
         assert_eq!(result.status, SourceRunStatus::Failed);
     }
 
-    // reject a successful empty provider batch
+    // retain the synthetic failure even after a compound provider batch
     #[test]
     fn scheduled_run_rejects_empty_payload() {
         let events = Rc::new(RefCell::new(Vec::new()));
@@ -5833,7 +6001,7 @@ mod tests {
         let mut provider = FakeProvider {
             events,
             outcome: Ok(ProviderBatch {
-                attempts: 1,
+                attempts: 5,
                 provider_cursor: None,
                 records: Vec::new(),
                 response_metadata: BTreeMap::new(),
@@ -5854,6 +6022,17 @@ mod tests {
 
         assert_eq!(result.reason.as_deref(), Some("empty_payload"));
         assert_eq!(result.status, SourceRunStatus::Failed);
+        assert_eq!(result.attempts, 1);
+        assert_eq!(repository.failure, Some(failure("empty_payload", 1)));
+        assert_eq!(
+            repository.failure_evidence,
+            Some(crate::ScheduledProviderFailureEvidence {
+                classification: weather_contracts::IngestionErrorClassification::InvalidPayload,
+                message: "provider returned no records".to_owned(),
+                http_status: None,
+            }),
+        );
+        assert!(repository.completion.is_none());
     }
 
     // skip a source locked elsewhere
@@ -5988,6 +6167,7 @@ mod tests {
             ..FakeIterationRepository::default()
         };
         let mut dispatcher = FakeIterationDispatcher {
+            defer_success: false,
             fail_source_id: Some("source-failure".to_owned()),
             visited: Vec::new(),
         };
@@ -6034,6 +6214,50 @@ mod tests {
                 last_success_at_ms: Some(140),
             }]
         );
+    }
+
+    // keep regular source diagnostics in result order using the existing clocks
+    #[test]
+    fn worker_iteration_source_diagnostics_track_completed_failed_and_skipped_work() {
+        let mut repository = FakeIterationRepository {
+            due_sources: vec![
+                iteration_source("source-first"),
+                iteration_source("source-failure"),
+                WorkerDueSource::Unconfigured("source-skipped".to_owned()),
+            ],
+            ..FakeIterationRepository::default()
+        };
+        let mut dispatcher = FakeIterationDispatcher {
+            defer_success: true,
+            fail_source_id: Some("source-failure".to_owned()),
+            ..FakeIterationDispatcher::default()
+        };
+        let mut clocks = VecDeque::from([100, 110, 120, 130, 140, 150, 160, 170, 180]);
+        let mut events = Vec::new();
+        let result = super::run_worker_iteration_with_source_diagnostics(
+            &mut WorkerContinuation::new(None),
+            &mut repository,
+            &mut dispatcher,
+            &mut super::NoWorkerSidecars,
+            &mut || clocks.pop_front().expect("admitted worker clock"),
+            Some(&mut |result, elapsed| {
+                assert_eq!(result.successful_at_ms, None);
+                events.push((result.source_id.clone(), result.status, elapsed));
+            }),
+        )
+        .expect("finish the observed iteration");
+        assert_eq!(
+            events,
+            [
+                ("source-first".to_owned(), SourceRunStatus::Succeeded, 10),
+                ("source-failure".to_owned(), SourceRunStatus::Failed, 50),
+                ("source-skipped".to_owned(), SourceRunStatus::Skipped, 10),
+            ],
+        );
+        assert_eq!(result.started_at_ms, 100);
+        assert_eq!(result.completed_at_ms, 180);
+        assert_eq!(result.sources[0].successful_at_ms, Some(140));
+        assert!(clocks.is_empty());
     }
 
     // contain every optional task failure while preserving Node sidecar order and heartbeat health
@@ -6354,6 +6578,7 @@ mod tests {
 
         let failure = continuation
             .finish_iteration(
+                1_787_378_300_000,
                 1_787_378_400_000,
                 vec![
                     source_result(SourceRunStatus::Succeeded),
@@ -6366,7 +6591,12 @@ mod tests {
         assert_eq!(continuation.last_success_at_ms(), Some(1_787_378_350_000));
 
         let next = continuation
-            .finish_iteration(1_787_378_460_000, Vec::new(), &mut heartbeats)
+            .finish_iteration(
+                1_787_378_450_000,
+                1_787_378_460_000,
+                Vec::new(),
+                &mut heartbeats,
+            )
             .expect("idle heartbeat should retry retained success");
         assert_eq!(next.last_success_at_ms, Some(1_787_378_350_000));
         assert_eq!(
@@ -6383,6 +6613,7 @@ mod tests {
 
         let result = continuation
             .finish_iteration(
+                1_787_378_300_000,
                 1_787_378_400_000,
                 vec![source_result(SourceRunStatus::Failed)],
                 &mut heartbeats,

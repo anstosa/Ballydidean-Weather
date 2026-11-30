@@ -35,7 +35,8 @@ try {
   assert.equal(sites.headers["cache-control"], "no-store");
   assert.equal(sites.headers["content-type"], "application/json; charset=utf-8");
   assert.equal(JSON.parse(sites.body).data[0].slug, "ballydidean");
-  const head = await request("HEAD", "/api/v1/sites");
+  // percent-encoded unreserved letters still select the ordinary discovery route
+  const head = await request("HEAD", "/api/v1/%73ites");
   assert.equal(head.status, 200);
   assert.equal(head.body.length, 0);
   const badQuery = await request("GET", "/api/v1/sites?first+name=&second=ignored");

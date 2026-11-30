@@ -1,5 +1,47 @@
 include!("support/edge_dispatch_fixture.rs");
 
+/// Read live scheduler status only after the successful upstream forecast returns.
+#[test]
+fn samples_live_capture_activation_after_forecast_dispatch() {
+    struct Retired<'a>(&'a Cell<bool>, &'a Cell<usize>);
+
+    impl weather_edge::EdgeForecastCaptureActivation for Retired<'_> {
+        /// Observe the completed upstream read before returning the retired status.
+        fn channel_bound_active(&self) -> bool {
+            assert!(self.0.get());
+            self.1.set(self.1.get() + 1);
+            false
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    let mut admin = FixtureAdminSession;
+    let mut store = CapturedForecastRequests::default();
+    let mut json = FixtureWireJson::default();
+    let projection_ready = Cell::new(false);
+    let sampled = Cell::new(0);
+    let reply = handle_edge_wire_request(
+        request("GET", "/api/v1/sites/ballydidean/forecast", "?days=1"),
+        fixture.ports(&mut admin),
+        EdgeForecastCaptureAdmission {
+            channel_bound_capture_active: Retired(&projection_ready, &sampled),
+            scheduled_capture: None,
+        },
+        // only a completed forecast can reach evidence window selection
+        |_| {
+            projection_ready.set(true);
+            Some(ForecastEvidenceWindow::OneDay)
+        },
+        &mut store,
+        &mut json,
+    )
+    .expect("serve an ordinary forecast under retired capture");
+    assert_eq!(reply.response().status_code, 200);
+    assert_eq!(fixture.api.calls.get(), 1);
+    assert_eq!(sampled.get(), 1);
+    assert_eq!(store.prepared.len(), 1);
+}
+
 /// Use the real public API dispatcher to arm evidence only on an ordinary forecast GET.
 #[test]
 fn captures_only_the_dispatched_successful_forecast_reply() {

@@ -68,6 +68,51 @@ mod linux {
         Some((effective("Uid:")?, effective("Gid:")?))
     }
 
+    /// Resolve the predecessor's retained model evidence namespaces, not maintenance custody.
+    fn retained_forecast_evidence_roots() -> Option<(PathBuf, PathBuf)> {
+        let home = env::var_os("HOME").map(PathBuf::from)?;
+        let evidence = home.join(".weather/model-evidence");
+        let redundancy = env::var_os("WEATHER_MODEL_EVIDENCE_REDUNDANCY_ROOT").map_or_else(
+            || home.join(".weather/model-evidence-redundancy"),
+            PathBuf::from,
+        );
+        Some((evidence, redundancy))
+    }
+
+    /// Parse the exact original hash flags in either order without defaulting an identity.
+    fn retained_selection<'a>(
+        args: &[&'a str],
+    ) -> Option<weather_runtime::NativeRetainedEvidenceSelection<'a>> {
+        let [a, ax, b, bx, c, cx] = args else {
+            return None;
+        };
+        let mut candidate = None;
+        let mut report = None;
+        let mut receipt = None;
+        // reject a repeated, unknown, or malformed explicit identity
+        for (flag, value) in [(*a, *ax), (*b, *bx), (*c, *cx)] {
+            let target = match flag {
+                "--candidate-sha256" => &mut candidate,
+                "--evaluation-sha256" => &mut report,
+                "--qualification-sha256" => &mut receipt,
+                _ => return None,
+            };
+            if target.replace(value).is_some()
+                || value.len() != 64
+                || !value
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return None;
+            }
+        }
+        Some(weather_runtime::NativeRetainedEvidenceSelection {
+            candidate_sha: candidate?,
+            report_sha: report?,
+            receipt_sha: receipt?,
+        })
+    }
+
     /// Bind the real configured root and native wire owners to one retained archive command.
     fn run() -> Result<(), String> {
         let arguments = env::args_os()
@@ -88,6 +133,109 @@ mod linux {
         let mut output = io::stdout().lock();
         // dispatch only landed verbs and keep all storage selection within their owners
         match action.as_str() {
+            #[cfg(feature = "node-zlib-candidate")]
+            "performance" => {
+                let code = weather_runtime::run_native_offline_performance_command(
+                    &operands,
+                    &mut output,
+                )?;
+                output.flush().map_err(|error| error.to_string())?;
+                // forward the original offline operator's nonzero completed status
+                if code != 0 {
+                    std::process::exit(i32::from(code));
+                }
+                Ok(())
+            }
+            "evaluate-local" => {
+                let error = "forecast-adjustment evaluation failed";
+                let root = env::current_dir().map_err(|_| error.to_owned())?;
+                let report =
+                    weather_runtime::evaluate_native_local_snapshot_command(&root, &operands)
+                        .map_err(|_| error.to_owned())?;
+                output
+                    .write_all(&report)
+                    .and_then(|()| output.flush())
+                    .map_err(|_| error.to_owned())?;
+                // the ignored-local evaluator never trains a sufficient snapshot
+                std::process::exit(2);
+            }
+            #[cfg(feature = "node-zlib-candidate")]
+            "evaluate-retained" => {
+                // preserve the original retained evaluator's single content-addressed operand
+                let ["--snapshot-sha256", snapshot] = operands.as_slice() else {
+                    return Err("forecast-adjustment retained evaluation failed".to_owned());
+                };
+                let (evidence, redundancy) = retained_forecast_evidence_roots()
+                    .ok_or_else(|| "forecast-adjustment retained evaluation failed".to_owned())?;
+                let mut clock = NativeProcessClock;
+                let (code, bytes) = weather_runtime::evaluate_and_promote_native_retained_snapshot(
+                    &evidence,
+                    &redundancy,
+                    snapshot,
+                    || clock.canonical_now(),
+                )
+                .map_err(|_| "forecast-adjustment retained evaluation failed".to_owned())?;
+                output
+                    .write_all(&bytes)
+                    .and_then(|()| output.flush())
+                    .map_err(|_| "forecast-adjustment retained evaluation failed".to_owned())?;
+                // exit two is a complete non-error insufficiency report
+                if code == 2 {
+                    std::process::exit(2);
+                }
+                Ok(())
+            }
+            "promote-retained" | "stage-retained-bundle" => {
+                // keep the same fixed roots and three caller-selected immutable identities
+                let error = if action == "promote-retained" {
+                    "forecast-adjustment evidence operation failed"
+                } else {
+                    "forecast-adjustment bundle staging failed"
+                };
+                let selection = retained_selection(&operands).ok_or_else(|| error.to_owned())?;
+                let (evidence, redundancy) =
+                    retained_forecast_evidence_roots().ok_or_else(|| error.to_owned())?;
+                let bytes = if action == "promote-retained" {
+                    weather_runtime::promote_native_retained_evidence(
+                        &evidence,
+                        &redundancy,
+                        &selection,
+                    )
+                } else {
+                    let cwd = env::current_dir().map_err(|_| error.to_owned())?;
+                    weather_runtime::stage_native_retained_bundle(
+                        &evidence,
+                        &redundancy,
+                        &cwd,
+                        &selection,
+                    )
+                }
+                .map_err(|_| error.to_owned())?;
+                output.write_all(&bytes).map_err(|error| error.to_string())
+            }
+            "verify-retained" | "build-retained-bundle" => {
+                // both read-only verbs require the exact immutable qualification receipt address
+                let ["--qualification-sha256", qualification] = operands.as_slice() else {
+                    return Err("forecast-adjustment evidence operation failed".to_owned());
+                };
+                let (evidence, redundancy) = retained_forecast_evidence_roots()
+                    .ok_or_else(|| "forecast-adjustment evidence operation failed".to_owned())?;
+                let bytes = if action == "verify-retained" {
+                    weather_runtime::verify_native_retained_evidence(
+                        &evidence,
+                        &redundancy,
+                        qualification,
+                    )
+                } else {
+                    weather_runtime::build_native_retained_bundle(
+                        &evidence,
+                        &redundancy,
+                        qualification,
+                    )
+                }
+                .map_err(|_| "forecast-adjustment evidence operation failed".to_owned())?;
+                output.write_all(&bytes).map_err(|error| error.to_string())
+            }
             #[cfg(feature = "node-zlib-candidate")]
             "stream-forecast-training-export" => {
                 // retain the original read-only transaction input and fixed admitted scratch owner
@@ -1083,7 +1231,24 @@ mod linux {
         match run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("weather-evidence: {error}");
+                // retain the predecessor diagnostics for the npm-compatible commands
+                match env::args_os()
+                    .nth(1)
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                {
+                    Some(
+                        "evaluate-local"
+                        | "evaluate-retained"
+                        | "promote-retained"
+                        | "verify-retained"
+                        | "stage-retained-bundle"
+                        | "performance",
+                    ) => {
+                        eprintln!("{error}");
+                    }
+                    _ => eprintln!("weather-evidence: {error}"),
+                }
                 ExitCode::FAILURE
             }
         }

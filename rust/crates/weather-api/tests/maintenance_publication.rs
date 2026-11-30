@@ -734,14 +734,14 @@ impl AdjustmentMaintenancePublicationRelay for PublicationRelay {
         Ok(())
     }
 
-    /// Retain one fixed-gauge target gap and return its durable receipt.
+    /// Report a new fixed-gauge gap with its durable receipt.
     fn record_rain_fixed_gauge_target_gap(
         &mut self,
         input: &AdmittedRainFixedGaugeTargetGap,
-    ) -> Result<RainFixedGaugeTargetGapReceipt, AdjustmentMaintenanceOperationError> {
+    ) -> Result<(RainFixedGaugeTargetGapReceipt, bool), AdjustmentMaintenanceOperationError> {
         assert_eq!(input.request.logicalKeySha256, "4".repeat(64));
         self.trace.borrow_mut().push("rain-fixed-gauge-target-gap");
-        Ok(rain_fixed_gauge_target_gap_receipt())
+        Ok((rain_fixed_gauge_target_gap_receipt(), true))
     }
 
     /// Return the permanent fixed-gauge disposition for one exact key.
@@ -1201,9 +1201,10 @@ fn records_revision_and_rain_maintenance_outcomes_without_database_admission() {
     assert_eq!(fixed_gap_response.status, 200);
     assert_eq!(
         fixed_gap_response.body,
-        AdjustmentMaintenanceResponseBody::RainFixedGaugeTargetGap(
-            rain_fixed_gauge_target_gap_receipt()
-        )
+        AdjustmentMaintenanceResponseBody::RainFixedGaugeTargetGap {
+            receipt: rain_fixed_gauge_target_gap_receipt(),
+            fresh: true,
+        }
     );
     assert_eq!(
         *trace.borrow(),

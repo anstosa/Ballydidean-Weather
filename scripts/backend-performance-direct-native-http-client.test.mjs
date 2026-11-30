@@ -3,12 +3,17 @@ import { createServer } from "node:http";
 import test from "node:test";
 
 import {
+  BACKEND_PERFORMANCE_DIRECT_APPLICATION_CACHE_COLD_PREPARATION,
+  BACKEND_PERFORMANCE_DIRECT_EXCLUSIVE_PRESTART_PROOF_VERSION,
   BACKEND_PERFORMANCE_DIRECT_FIXTURE_AUTHORITY_VERSION,
   BACKEND_PERFORMANCE_DIRECT_FIXTURE_LIFECYCLE_VERSION,
   BACKEND_PERFORMANCE_DIRECT_PHYSICAL_PROOF_VERSION,
   buildBackendPerformanceDirectNativeHttpPlan,
   runBackendPerformanceDirectNativeHttpClient,
 } from "./backend-performance-direct-native-http-client.mjs";
+import {
+  BACKEND_PERFORMANCE_DIRECT_PROCESS_COLD_PREPARATION,
+} from "./backend-performance-direct-evaluator.mjs";
 import { buildBackendPerformanceFunctionalSchedule } from
   "./backend-performance-functional-schedule.mjs";
 import { receiptSha256 } from "./backend-performance-receipts.mjs";
@@ -70,15 +75,39 @@ function authority(origin) {
   };
 }
 
+// create one exact exclusive prestart proof
+function prestartProof(attempt, fixtureAuthority, overrides = {}) {
+  return {
+    attemptId: attempt.attemptId,
+    cleanupIdentitySha256: "b".repeat(64),
+    completedAt: "2026-11-27T00:00:00.000Z",
+    contractVersion: BACKEND_PERFORMANCE_DIRECT_EXCLUSIVE_PRESTART_PROOF_VERSION,
+    fixtureId: fixtureAuthority.fixtureId,
+    openingPacketSha256: "d".repeat(64),
+    processIdentitySha256: "c".repeat(64),
+    profile: "api-web",
+    rawStartSha256: "e".repeat(64),
+    readyPacketSha256: "f".repeat(64),
+    sliceRecordSha256: "1".repeat(64),
+    sourceBindingSha256: "2".repeat(64),
+    sourceReceiptSha256: fixtureAuthority.sourceReceiptSha256,
+    stratum: attempt.stratum,
+    webOrdinaryPagePrefetched: false,
+    webProductionMountsUsed: false,
+    webReadinessPaths: ["/api/v1/health"],
+    ...overrides,
+  };
+}
+
 // create one exact preparation proof
 function preparation(attempt, fixtureAuthority, overrides = {}) {
-  const sourceProof = overrides.sourceProof ?? {
-    contractVersion: "weather-test-application-cache-cold-proof/v1",
-    observedEmpty: true,
-  };
+  const sourceProof = overrides.sourceProof ?? prestartProof(attempt, fixtureAuthority);
+  const classification = overrides.classification ?? (attempt.stratum === "process-pool-cold"
+    ? BACKEND_PERFORMANCE_DIRECT_PROCESS_COLD_PREPARATION
+    : BACKEND_PERFORMANCE_DIRECT_APPLICATION_CACHE_COLD_PREPARATION);
   return {
     baseUrl: fixtureAuthority.origin,
-    classification: "fresh-disposable-application-cache",
+    classification,
     lifecycle: {
       attemptId: attempt.attemptId,
       cleanupIdentitySha256: "b".repeat(64),
@@ -256,6 +285,91 @@ test("rejects arbitrary fixture origins and reordered source identities", () => 
     )),
     { code: "native-http-client.source-order" },
   );
+});
+
+test("runs both exclusive non-database cold adapter paths with exact prestart proof", async () => {
+  const cases = [
+    ["application-cache-cold", "application/json", '{"ok":true}'],
+    ["process-pool-cold", "text/html", "<!doctype html><html></html>"],
+  ];
+  // exercise one source-bound attempt from each reviewed non-database stratum
+  for (const [stratum, contentType, body] of cases) {
+    const selected = attemptsFor(stratum).slice(0, 1);
+    const fixtureAuthority = authority("http://127.0.0.1:13001/");
+    let cleanups = 0;
+    let fetches = 0;
+    const result = await runBackendPerformanceDirectNativeHttpClient(
+      fixtureRequest(selected.map((attempt) => attempt.attemptId), fixtureAuthority),
+      {
+        async cleanupAttempt() {
+          cleanups += 1;
+        },
+        async fetch(url) {
+          fetches += 1;
+          assert.equal(String(url).startsWith(fixtureAuthority.origin), true);
+          return new Response(body, {
+            headers: { "content-type": contentType },
+            status: 200,
+          });
+        },
+        async prepareAttempt({ attempt }) {
+          return preparation(attempt, fixtureAuthority);
+        },
+      },
+    );
+
+    assert.equal(result.status, "complete");
+    assert.equal(result.attempts[0].stratum, stratum);
+    assert.equal(result.attempts[0].terminalCategory, "completed");
+    assert.equal(fetches, 1);
+    assert.equal(cleanups, 1);
+    assert.equal(
+      result.preparationEvidence[0].sourceProofSha256,
+      receiptSha256(prestartProof(selected[0], fixtureAuthority)),
+    );
+  }
+});
+
+test("rejects malformed non-database prestart proof and classification before fetch", async () => {
+  const cases = [
+    ["application-cache-cold", true],
+    ["process-pool-cold", false],
+  ];
+  // fail each reviewed non-database stratum closed while retaining cleanup
+  for (const [stratum, malformedProof] of cases) {
+    const selected = attemptsFor(stratum).slice(0, 1);
+    const fixtureAuthority = authority("http://127.0.0.1:13001/");
+    let cleanups = 0;
+    let fetches = 0;
+    const malformed = prestartProof(selected[0], fixtureAuthority, {
+      webOrdinaryPagePrefetched: malformedProof,
+    });
+    const result = await runBackendPerformanceDirectNativeHttpClient(
+      fixtureRequest(selected.map((attempt) => attempt.attemptId), fixtureAuthority),
+      {
+        async cleanupAttempt() {
+          cleanups += 1;
+        },
+        async fetch() {
+          fetches += 1;
+          return new Response("unused");
+        },
+        async prepareAttempt({ attempt }) {
+          return preparation(attempt, fixtureAuthority, {
+            classification: !malformedProof
+              ? "not-a-fresh-process"
+              : BACKEND_PERFORMANCE_DIRECT_APPLICATION_CACHE_COLD_PREPARATION,
+            sourceProof: malformed,
+          });
+        },
+      },
+    );
+
+    assert.equal(result.status, "stopped");
+    assert.equal(result.attempts[0].errorCategory, "process");
+    assert.equal(fetches, 0);
+    assert.equal(cleanups, 1);
+  }
 });
 
 test("retains ordinary HTTP errors and serial 500ms pacing without retry", async () => {

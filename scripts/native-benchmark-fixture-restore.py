@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import hmac
 import io
@@ -15,8 +16,22 @@ import stat
 import subprocess
 import sys
 import time
+import types
 from datetime import datetime, timezone
 from pathlib import Path
+
+
+# execute the exact adjacent retention helper bytes without bytecode artifacts
+def load_retention_extension():
+    path = Path(__file__).resolve().with_name('native-benchmark-retention-extension.py')
+    raw = path.read_bytes()
+    module = types.ModuleType('native_benchmark_restore_retention_extension')
+    module.__file__ = str(path)
+    exec(compile(raw, str(path), 'exec'), module.__dict__)  # noqa: S102 - fixed adjacent source
+    return module, hashlib.sha256(raw).hexdigest()
+
+
+retention_extension, RETENTION_HELPER_SHA256 = load_retention_extension()
 
 FIXTURE_BASE = Path('/var/lib/weather-native-benchmark')
 MARKER_NAME = '.fixture-marker.json'
@@ -24,6 +39,17 @@ APPROVAL_NAME = '.approved-cap.json'
 ADMISSION_NAME = '.storage-admission.json'
 HANDOFF_NAME = '.restore-handoff.json'
 FAILURE_NAME = '.restore-failure.json'
+WORKER_GUARD_NAME = '.worker-current-restore-required.json'
+RESET_ADMISSION_NAME = '.worker-current-reset-admission.json'
+# reserve eleven 64KiB receipts plus atomic staging, credentials and ext4 metadata
+CONSUMED_METADATA_RESERVE_BYTES = 2 * 1024 * 1024
+CONSUMED_RESTORE_SOURCE_FILES = (
+    'native-benchmark-fixture-restore.py',
+    'native-benchmark-consumed-worker-reset.py',
+    'native-benchmark-consumed-worker-history.py',
+    'native-benchmark-storage-admission.py',
+    'native-benchmark-retention-extension.py',
+)
 FAILURE_KIND = 'weather-native-rust-rewrite-restore-failure'
 MARKER_KIND = 'weather-native-rust-rewrite-fixture'
 APPROVAL_KIND = 'weather-native-rust-rewrite-storage-approval'
@@ -84,6 +110,10 @@ class RestoreError(RuntimeError):
     """Report one bounded fixture restore failure."""
 
 
+class ConsumedRestoreFailure(RestoreError):
+    """Report a fixed, already redacted consumed-lifecycle failure."""
+
+
 CLEANUP_EXCEPTIONS = (
     OSError,
     RestoreError,
@@ -109,6 +139,23 @@ def parse_timestamp(value, description):
     except ValueError as error:
         raise RestoreError(f'{description} must use YYYY-MM-DDTHH:MM:SSZ') from error
     return parsed
+
+
+# resolve the optional retention authority while preserving restore error semantics
+def effective_approval_expiry(fixture_id, fixture_root, marker_sha256, approval_sha256,
+                              approved_at, original_expiry, authority_owner=(0, 0)):
+    try:
+        return retention_extension.effective_retention_expiry(
+            fixture_id,
+            fixture_root,
+            marker_sha256,
+            approval_sha256,
+            approved_at,
+            original_expiry,
+            authority_owner=authority_owner,
+        )
+    except retention_extension.RetentionExtensionError as error:
+        raise RestoreError('retention extension authority is invalid') from error
 
 
 # hash one regular file
@@ -322,16 +369,44 @@ def validate_backing_allocation(metadata, logical_bytes, admitted_allocated_byte
     return current_allocated_bytes
 
 
+# re-account the actual bounded outer footprint after new history artifacts are durable
+def validate_live_outer_footprint(fixture_root, backing_allocated_bytes, other_peak_bytes,
+                                  max_additional_bytes, command, metadata_reserve_bytes=0):
+    result = command([
+        '/usr/bin/du', '--summarize', '--block-size=1', '-x', str(fixture_root),
+    ], timeout=30)
+    output = result.stdout.decode('utf-8', errors='strict').strip()
+    fields = output.split('\t')
+    # require one exact current allocated-byte observation of the admitted root
+    if (len(fields) != 2 or not re.fullmatch(r'[0-9]+', fields[0]) or
+            fields[1] != str(fixture_root)):
+        raise RestoreError('current fixture outer allocation observation differs')
+    total = int(fields[0])
+    # reserve worst-case retained and atomic staging bytes without guard deletion credit
+    if (total < backing_allocated_bytes or
+            total - backing_allocated_bytes + metadata_reserve_bytes > other_peak_bytes or
+            total + metadata_reserve_bytes > max_additional_bytes):
+        raise RestoreError('current fixture outer allocation exceeds approved cap')
+    return total
+
+
 # validate current storage admission and approval
 def validate_admission(marker, marker_sha256, fixture_root, max_age_seconds,
                        now=None, command=None, authority_owner=(0, 0),
-                       restored_fixture=False):
+                       restored_fixture=False, reset_preflight=None, verify_current_outer=False):
     # select the real probe runner
     if command is None:
         command = run_command
     captured_now = now or utc_now()
     approval_path = fixture_root / APPROVAL_NAME
-    receipt_path = fixture_root / ADMISSION_NAME
+    # require a distinct occupied-fixture reset preflight with no copy authority
+    if reset_preflight is not None and (
+            restored_fixture or not isinstance(reset_preflight, dict) or
+            set(reset_preflight) != {'workerRestoreGuardSha256', 'priorRestoreHandoffSha256'} or
+            any(not isinstance(value, str) or not SHA256_RE.fullmatch(value)
+                for value in reset_preflight.values())):
+        raise RestoreError('consumed-worker reset preflight identity differs')
+    receipt_path = fixture_root / (RESET_ADMISSION_NAME if reset_preflight is not None else ADMISSION_NAME)
     approval, approval_sha256 = read_private_json(
         approval_path, 'approved storage cap', authority_owner,
     )
@@ -339,7 +414,10 @@ def validate_admission(marker, marker_sha256, fixture_root, max_age_seconds,
         receipt_path, 'storage admission receipt', authority_owner,
     )
     require_exact_keys(approval, APPROVAL_KEYS, 'approved storage cap')
-    require_exact_keys(receipt, ADMISSION_KEYS, 'storage admission receipt')
+    receipt_keys = ADMISSION_KEYS if reset_preflight is None else ADMISSION_KEYS | {
+        'workerRestoreGuardSha256', 'priorRestoreHandoffSha256', 'resetPreflightOnly',
+    }
+    require_exact_keys(receipt, receipt_keys, 'storage admission receipt')
     # require the exact approval identity
     if (approval.get('schemaVersion') != 1 or approval.get('kind') != APPROVAL_KIND or
             approval.get('approvalAuthority') != 'ansel' or
@@ -359,9 +437,15 @@ def validate_admission(marker, marker_sha256, fixture_root, max_age_seconds,
         raise RestoreError('approved root filesystem identity is invalid')
     approved_at = parse_timestamp(approval.get('approvedAt'), 'approvedAt')
     expires_at = parse_timestamp(approval.get('expiresAt'), 'expiresAt')
-    # enforce exact approval lifetime and current validity
-    if ((expires_at - approved_at).total_seconds() != 86400 or
-            captured_now < approved_at or captured_now >= expires_at):
+    # preserve the original exact approval lifetime
+    if (expires_at - approved_at).total_seconds() != 86400:
+        raise RestoreError('approved storage cap is not currently valid')
+    effective_expires_at = effective_approval_expiry(
+        marker['fixtureId'], fixture_root, marker_sha256, approval_sha256,
+        approved_at, expires_at, authority_owner,
+    )
+    # enforce the current effective retention window
+    if captured_now < approved_at or captured_now >= effective_expires_at:
         raise RestoreError('approved storage cap is not currently valid')
     expected_receipt_values = {
         'receiptVersion': 'weather-native-benchmark-storage/v1',
@@ -384,6 +468,14 @@ def validate_admission(marker, marker_sha256, fixture_root, max_age_seconds,
         'fixtureUseAuthorized': True,
         'admitted': True,
     }
+    # a reset preflight never admits an allocation or a new restore copy
+    if reset_preflight is not None:
+        expected_receipt_values.update({
+            'phase': 'consumed-worker-reset-preflight',
+            'fixtureUseAuthorized': False,
+            'resetPreflightOnly': True,
+            **reset_preflight,
+        })
     # bind every fixed receipt value
     for name, value in expected_receipt_values.items():
         # reject any mismatch
@@ -397,7 +489,7 @@ def validate_admission(marker, marker_sha256, fixture_root, max_age_seconds,
             raise RestoreError(f'storage admission receipt does not bind approved {name}')
     captured_at = parse_timestamp(receipt.get('capturedAt'), 'capturedAt')
     # require a fresh nonfuture admission
-    if (captured_at < approved_at or captured_at >= expires_at or
+    if (captured_at < approved_at or captured_at >= effective_expires_at or
             captured_at > captured_now or
             (not restored_fixture and
              (captured_now - captured_at).total_seconds() > max_age_seconds)):
@@ -454,7 +546,7 @@ def validate_admission(marker, marker_sha256, fixture_root, max_age_seconds,
             root_admission_required != other_remaining + root_reserve or
             root_available < root_admission_required or
             inner_available > inner_total or inner_total > backing_logical or
-            inner_available < copy_bytes + inner_reserve or
+            inner_available < (inner_reserve if reset_preflight is not None else copy_bytes + inner_reserve) or
             not isinstance(outer_entries_sha256, str) or
             not SHA256_RE.fullmatch(outer_entries_sha256) or
             receipt.get('sourceArchivePresent') is not True or
@@ -467,7 +559,7 @@ def validate_admission(marker, marker_sha256, fixture_root, max_age_seconds,
         backing_file, 'fixture backing file', 'file', owner=authority_owner, mode=0o600,
     )
     require_canonical(backing_file, 'fixture backing file')
-    validate_backing_allocation(
+    actual_backing_allocated = validate_backing_allocation(
         backing_metadata,
         backing_bytes,
         backing_allocated,
@@ -475,6 +567,12 @@ def validate_admission(marker, marker_sha256, fixture_root, max_age_seconds,
         max_additional,
         restored_fixture,
     )
+    # consumed history can grow after the prior admission receipt was captured
+    if reset_preflight is not None or verify_current_outer:
+        validate_live_outer_footprint(
+            fixture_root, actual_backing_allocated, other_peak_bytes, max_additional, command,
+            metadata_reserve_bytes=CONSUMED_METADATA_RESERVE_BYTES,
+        )
     # retain exact backing filesystem identity
     if (backing_metadata.st_dev != os.stat('/').st_dev or
             os.stat(fixture_root).st_dev != os.stat('/').st_dev):
@@ -543,6 +641,13 @@ def validate_admission(marker, marker_sha256, fixture_root, max_age_seconds,
         inner_reserve,
         restored_fixture,
     )
+    # require actual occupied-fixture reserves without credit for future deletion
+    if reset_preflight is not None:
+        required_root_available = root_admission_required
+        required_inner_available = inner_reserve
+    # preserve actual root reserve even while retained and staging metadata is allocated
+    if reset_preflight is not None or verify_current_outer:
+        required_root_available += CONSUMED_METADATA_RESERVE_BYTES
     # reject current storage below the applicable lifecycle reserves
     if (current_root_available < required_root_available or
             current_inner_available < required_inner_available):
@@ -1517,12 +1622,20 @@ def require_unchanged_authority(fixture_root, expectation_path, marker_sha256,
     _, current_expectation_sha256 = read_private_json(
         expectation_path, 'restore expectation',
     )
-    # reject mutable authority or an expired fixture
+    # reject mutable authority before consulting extension state
     if (current_marker_sha256 != marker_sha256 or
             current_approval_sha256 != approval_sha256 or
             current_admission_sha256 != admission_sha256 or
-            current_expectation_sha256 != expectation_sha256 or
-            utc_now() >= parse_timestamp(approval['expiresAt'], 'expiresAt')):
+            current_expectation_sha256 != expectation_sha256):
+        raise RestoreError('fixture authority changed or expired during restore')
+    approved_at = parse_timestamp(approval['approvedAt'], 'approvedAt')
+    expires_at = parse_timestamp(approval['expiresAt'], 'expiresAt')
+    effective_expires_at = effective_approval_expiry(
+        approval['fixtureId'], fixture_root, marker_sha256, approval_sha256,
+        approved_at, expires_at,
+    )
+    # reject expiry under the same immutable authority
+    if utc_now() >= effective_expires_at:
         raise RestoreError('fixture authority changed or expired during restore')
 
 
@@ -1598,6 +1711,89 @@ def write_private_json(path, payload, replace=False, authority_owner=(0, 0)):
         raise
 
 
+# read exact root-private staged source bytes without using Python bytecode caches
+def read_consumed_restore_source(filename):
+    # restrict the helper set to the closed consumed-restore producer bundle
+    if filename not in CONSUMED_RESTORE_SOURCE_FILES:
+        raise RestoreError('consumed restore source member differs')
+    directory = Path(__file__).resolve().parent
+    require_path(directory, 'consumed restore source directory', 'directory',
+                 owner=(0, 0), mode=0o700)
+    require_canonical(directory, 'consumed restore source directory')
+    cache = directory / '__pycache__'
+    # reject staged bytecode and external bytecode lookup directories
+    if sys.pycache_prefix is not None or cache.exists() or cache.is_symlink():
+        raise RestoreError('consumed restore source must be staged without bytecode')
+    path = directory / filename
+    metadata = require_path(path, 'consumed restore source', 'file', owner=(0, 0))
+    require_canonical(path, 'consumed restore source')
+    # retain one bounded private regular inode
+    if metadata.st_nlink != 1 or metadata.st_mode & 0o077 or not 0 < metadata.st_size <= 2 * 1024 * 1024:
+        raise RestoreError('consumed restore source permissions or size differ')
+    descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        opened = os.fstat(descriptor)
+        raw = os.read(descriptor, 2 * 1024 * 1024 + 1)
+        closed = os.fstat(descriptor)
+        # bind the exact opened and retained inode and bytes
+        def identity(value):
+            return (value.st_dev, value.st_ino, value.st_size, value.st_mode,
+                    value.st_uid, value.st_gid, value.st_nlink,
+                    value.st_mtime_ns, value.st_ctime_ns)
+        if identity(metadata) != identity(opened) or identity(opened) != identity(closed) or len(raw) != metadata.st_size:
+            raise RestoreError('consumed restore source changed during validation')
+        return raw
+    finally:
+        os.close(descriptor)
+
+
+# bind the exact staged producer bundle for both reset and restore phases
+def consumed_restore_source_bundle():
+    bundle = {
+        filename: hashlib.sha256(read_consumed_restore_source(filename)).hexdigest()
+        for filename in CONSUMED_RESTORE_SOURCE_FILES
+    }
+    # require admission to bind the exact helper bytes executed during import
+    if bundle['native-benchmark-retention-extension.py'] != RETENTION_HELPER_SHA256:
+        raise RestoreError('retention helper source differs from executed bytes')
+    return bundle
+
+
+# execute only the exact verified adjacent helper source
+def load_consumed_restore_helper(filename, name, producer_sources):
+    raw = read_consumed_restore_source(filename)
+    # require the helper bytes frozen at source admission
+    if hashlib.sha256(raw).hexdigest() != producer_sources.get(filename):
+        raise RestoreError(f'consumed restore helper {filename} changed')
+    path = Path(__file__).resolve().with_name(filename)
+    module = types.ModuleType(name)
+    module.__file__ = str(path)
+    # register the fixed module for dataclass type resolution
+    sys.modules[name] = module
+    sys.dont_write_bytecode = True
+    exec(compile(raw, str(path), 'exec'), module.__dict__)  # noqa: S102 - fixed private digest-bound source
+    return module
+
+
+# serialize every fixture lifecycle action against the same root inode
+def lock_consumed_fixture(fixture_root):
+    before = require_path(fixture_root, 'consumed fixture root', 'directory', owner=(0, 0), mode=0o700)
+    require_canonical(fixture_root, 'consumed fixture root')
+    descriptor = os.open(fixture_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        opened = os.fstat(descriptor)
+        current = fixture_root.lstat()
+        # reject replacement of the locked fixture namespace
+        if ((opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino) or
+                (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)):
+            raise RestoreError('consumed fixture root changed during lock')
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
 # prove ownership before stopping and removing
 def cleanup_container(container_id, container_name, fixture_id, image_id, command=run_command):
     inspect_owned_container(container_id, container_name, fixture_id, image_id, command)
@@ -1620,6 +1816,10 @@ def container_log_tail(container_id, container_name, fixture_id, image_id, comma
 def resume_verification(args):
     fixture_root = Path(args.fixture_root)
     marker, _, marker_sha256 = validate_marker(fixture_root)
+    pending_guard = fixture_root / WORKER_GUARD_NAME
+    # the original verification recovery path must never bypass consumed state
+    if pending_guard.exists() or pending_guard.is_symlink():
+        raise RestoreError('fixture worker state requires explicit guarded full restore')
     admission, _, admission_sha256, approval = validate_admission(
         marker,
         marker_sha256,
@@ -1807,7 +2007,339 @@ def parse_args(argv=None):
     parser.add_argument('--ready-timeout-seconds', type=int, default=120)
     parser.add_argument('--max-admission-age-seconds', type=int, default=300)
     parser.add_argument('--resume-verification-failure-sha256')
+    parser.add_argument('--consumed-worker-guard-sha256')
+    parser.add_argument('--prior-restore-handoff-sha256')
+    parser.add_argument('--reset-consumed-worker', action='store_true')
+    parser.add_argument('--reset-admission-sha256')
+    parser.add_argument('--finalize-consumed-worker-restore', action='store_true')
     return parser.parse_args(argv)
+
+
+# admit only an explicit closed consumed-worker lifecycle action
+def consumed_restore_mode(args):
+    requested = (
+        args.consumed_worker_guard_sha256 is not None or
+        args.prior_restore_handoff_sha256 is not None or
+        args.reset_consumed_worker or args.reset_admission_sha256 is not None or
+        args.finalize_consumed_worker_restore
+    )
+    # preserve the original initial and verification recovery paths
+    if not requested:
+        return None
+    # require exact digests and reject mixed destructive or recovery modes
+    if (not isinstance(args.consumed_worker_guard_sha256, str) or
+            not SHA256_RE.fullmatch(args.consumed_worker_guard_sha256) or
+            not isinstance(args.prior_restore_handoff_sha256, str) or
+            not SHA256_RE.fullmatch(args.prior_restore_handoff_sha256) or
+            args.resume_verification_failure_sha256 is not None or
+            (args.reset_consumed_worker and args.finalize_consumed_worker_restore)):
+        raise RestoreError('consumed worker restore mode requires exact guard and prior handoff digests')
+    # bind the separate occupied-fixture reset preflight only to the reset action
+    if args.reset_consumed_worker:
+        if (not isinstance(args.reset_admission_sha256, str) or
+                not SHA256_RE.fullmatch(args.reset_admission_sha256)):
+            raise RestoreError('consumed worker reset requires exact reset preflight digest')
+        return 'reset'
+    if args.reset_admission_sha256 is not None:
+        raise RestoreError('reset preflight digest is only accepted by the reset action')
+    return 'finalize' if args.finalize_consumed_worker_restore else 'restore'
+
+
+# bind one exact restore expectation and mounted configuration before mutation
+def prepare_restore_inputs(args):
+    expectation, expected_migrations, expectation_sha256 = validate_expectation(
+        Path(args.expectation), args.expectation_sha256,
+    )
+    expected_ledger = ''.join(f'{name}|{checksum}\n' for name, checksum in expected_migrations)
+    expected_ledger_sha256 = hashlib.sha256(expected_ledger.encode('utf-8')).hexdigest()
+    args.database_name = expectation['databaseName']
+    entrypoint = Path(args.entrypoint)
+    roles_init = Path(args.roles_init)
+    runtime_acl = Path(args.runtime_acl)
+    args.entrypoint = str(entrypoint)
+    args.roles_init = str(roles_init)
+    args.runtime_acl = str(runtime_acl)
+    config_hashes = {
+        'entrypointSha256': config_file(entrypoint, 'PostgreSQL entrypoint', executable=True),
+        'rolesInitSha256': config_file(roles_init, 'PostgreSQL roles initializer', executable=True),
+        'runtimeAclSha256': config_file(runtime_acl, 'PostgreSQL runtime ACL'),
+    }
+    inspect_image(args.image, args.expected_image_id)
+    return {
+        'expectation': expectation, 'expectedMigrations': expected_migrations,
+        'expectationSha256': expectation_sha256, 'expectedLedgerSha256': expected_ledger_sha256,
+        'configHashes': config_hashes, 'entrypoint': entrypoint, 'rolesInit': roles_init,
+        'runtimeAcl': runtime_acl,
+    }
+
+
+# require the same immutable restore source for an explicitly consumed volume
+def validate_consumed_handoff_binding(handoff, args, marker, marker_sha256,
+                                      volume_device, inputs, admission, approval):
+    expectation = inputs['expectation']
+    expected = {
+        'schemaVersion': 1, 'kind': HANDOFF_KIND,
+        'fixtureId': marker['fixtureId'], 'fixtureRoot': marker['fixtureRoot'],
+        'volumeName': args.target_volume, 'volumeDevice': str(volume_device),
+        'databaseName': expectation['databaseName'],
+        'imageId': args.expected_image_id, 'imageRepoDigest': args.image,
+        'archiveSha256': expectation['archiveSha256'],
+        'sourceArchiveCiphertextSha256': admission['sourceArchiveSha256'],
+        'markerSha256': marker_sha256,
+        'approvedCapSha256': admission['approvedCapSha256'],
+        'approvedCapExpiresAt': approval['expiresAt'],
+        'expectationSha256': inputs['expectationSha256'],
+        'expectedLedgerSha256': inputs['expectedLedgerSha256'],
+        'actualLedgerSha256': inputs['expectedLedgerSha256'],
+        'counts': expectation['counts'], 'sampleHash': expectation['sampleHash'],
+        'configSha256': inputs['configHashes'],
+    }
+    # never restore a different logical archive, ledger, configuration or volume
+    if any(handoff.get(key) != value for key, value in expected.items()):
+        raise RestoreError('consumed worker restore predecessor source differs')
+
+
+# verify a fresh generated credential manifest without emitting any credentials
+def validate_consumed_credential_manifest(fixture_root, handoff):
+    directory = Path(handoff['credentialDirectory'])
+    require_path(directory, 'consumed restore credential directory', 'directory',
+                 owner=(0, 0), mode=0o700)
+    require_canonical(directory, 'consumed restore credential directory')
+    # bind only the exact fixture-local generated credential set
+    if (directory.parent != fixture_root or
+            not re.fullmatch(r'\.restore-secrets-[0-9a-f]{16}', directory.name) or
+            {path.name for path in directory.iterdir()} != set(SECRET_NAMES)):
+        raise RestoreError('consumed restore credential directory differs')
+    digests = {}
+    # derive each value-free credential digest from its exact newline-terminated bytes
+    for name in SECRET_NAMES:
+        value = read_credential(directory / name, 'consumed restore fixture')
+        digests[name] = hashlib.sha256((value + '\n').encode('ascii')).hexdigest()
+    manifest = ''.join(f'{name}|{digests[name]}\n' for name in sorted(digests))
+    # require fresh internally distinct credential bytes and exact manifest identity
+    if (len(set(digests.values())) != len(SECRET_NAMES) or
+            hashlib.sha256(manifest.encode('ascii')).hexdigest() != handoff['credentialManifestSha256']):
+        raise RestoreError('consumed restore credential manifest differs')
+    return directory
+
+
+# load the exact consumed-fixture source and durable guard context
+def consumed_worker_context(args):
+    fixture_root = Path(args.fixture_root)
+    marker, _, marker_sha256 = validate_marker(fixture_root)
+    producer_sources = consumed_restore_source_bundle()
+    history = load_consumed_restore_helper(
+        'native-benchmark-consumed-worker-history.py',
+        'native_benchmark_consumed_worker_history', producer_sources,
+    )
+    reset_kernel = load_consumed_restore_helper(
+        'native-benchmark-consumed-worker-reset.py',
+        'native_benchmark_consumed_worker_reset', producer_sources,
+    )
+    context = history.admit_consumed_worker(
+        fixture_root, marker, marker_sha256, args.target_volume,
+        args.consumed_worker_guard_sha256, args.prior_restore_handoff_sha256,
+    )
+    return fixture_root, marker, marker_sha256, producer_sources, history, reset_kernel, context
+
+
+# execute only the explicitly requested consumed-volume reset boundary
+def reset_consumed_worker(args):
+    fixture_root, marker, marker_sha256, producer_sources, history, reset_kernel, context = consumed_worker_context(args)
+    # never replay a destructive reset from an existing or incomplete intent
+    if context['historyState'] != 'guarded' or context['rootHandoffState'] != 'prior':
+        raise RestoreError('consumed worker reset already entered or is not admissible')
+    expected_reset = {
+        'workerRestoreGuardSha256': args.consumed_worker_guard_sha256,
+        'priorRestoreHandoffSha256': args.prior_restore_handoff_sha256,
+    }
+    admission, _, admission_sha256, approval = validate_admission(
+        marker, marker_sha256, fixture_root, args.max_admission_age_seconds,
+        reset_preflight=expected_reset,
+    )
+    # require the exact operator-selected occupied-fixture preflight
+    if admission_sha256 != args.reset_admission_sha256:
+        raise RestoreError('consumed worker reset preflight SHA-256 differs')
+    inputs = prepare_restore_inputs(args)
+    volume_device = inspect_volume_set(marker, args.target_volume, allow_target_data=True)
+    validate_consumed_handoff_binding(
+        context['priorHandoff'], args, marker, marker_sha256, volume_device,
+        inputs, admission, approval,
+    )
+    validate_consumed_credential_manifest(fixture_root, context['priorHandoff'])
+    cleanup_proof = reset_kernel.observe_consumed_runtime_cleanup(marker, context['guard'], run_command)
+    plan = reset_kernel.inspect_consumed_pgdata(volume_device, marker)
+    inventory_proof = reset_kernel.describe_consumed_pgdata(plan)
+    # retain immutable guard, prior handoff and both raw admissions before any reset
+    history.archive_consumed_worker(context)
+    intent_sha256 = history.record_reset_intent(
+        context, admission_sha256, cleanup_proof, inventory_proof, producer_sources,
+    )
+
+    # repeat the exact occupied-fixture admission at the deletion boundary
+    def revalidate(selected_plan):
+        current_marker, _, current_marker_sha256 = validate_marker(fixture_root)
+        current = history.admit_consumed_worker(
+            fixture_root, current_marker, current_marker_sha256, args.target_volume,
+            args.consumed_worker_guard_sha256, args.prior_restore_handoff_sha256,
+        )
+        intent, _, current_intent_sha256 = history.read_private_json_raw(
+            current['historyPaths']['resetIntent'], 'consumed reset intent',
+        )
+        current_admission, _, current_admission_sha256, current_approval = validate_admission(
+            current_marker, current_marker_sha256, fixture_root, args.max_admission_age_seconds,
+            reset_preflight=expected_reset,
+        )
+        current_inputs = prepare_restore_inputs(args)
+        current_volume = inspect_volume_set(current_marker, args.target_volume, allow_target_data=True)
+        validate_consumed_handoff_binding(
+            current['priorHandoff'], args, current_marker, current_marker_sha256,
+            current_volume, current_inputs, current_admission, current_approval,
+        )
+        current_cleanup = reset_kernel.observe_consumed_runtime_cleanup(current_marker, current['guard'], run_command)
+        # reprove all authority, source and storage identities without relying on cleanup credit
+        if (
+            current_marker_sha256 != marker_sha256 or current_marker != marker or
+            current['historyState'] != 'reset-intent-recorded' or
+            current_intent_sha256 != intent_sha256 or
+            intent['producerSourceSha256s'] != producer_sources or
+            intent['inventoryProof'] != inventory_proof or
+            current_admission_sha256 != admission_sha256 or
+            consumed_restore_source_bundle() != producer_sources or
+            current_volume != volume_device or
+            current_cleanup['bootId'] != cleanup_proof['bootId'] or
+            current_cleanup['fixtureMount'] != cleanup_proof['fixtureMount'] or
+            current_cleanup['cgroupMount'] != cleanup_proof['cgroupMount'] or
+            selected_plan.plan_sha256 != plan.plan_sha256
+        ):
+            raise RestoreError('consumed worker reset authority changed before mutation')
+        return {'resetIntentStored': True, 'planSha256': selected_plan.plan_sha256}
+
+    try:
+        # perform only the exact descriptor-admitted target reset with its durable intent
+        result = reset_kernel.reset_consumed_pgdata(plan, marker, revalidate)
+        # require an actual empty preserved target before writing reset completion
+        if (result.get('rootEmpty') is not True or result.get('rootPreserved') is not True or
+                result.get('planSha256') != plan.plan_sha256 or
+                result.get('prospectiveCleanupCreditBytes') != 0 or
+                inspect_volume_set(marker, args.target_volume) != volume_device):
+            raise RestoreError('consumed worker reset did not prove an empty exact target')
+        complete_sha256 = history.record_reset_complete(context, intent_sha256, result)
+    except BaseException as error:
+        # retain an incomplete reset without replaying or clearing the guard
+        try:
+            history.record_consumed_failure(context, {
+                'stage': 'consumed-reset', **consumed_error_diagnostic(error),
+            })
+        except (RuntimeError, OSError) as evidence_error:
+            raise ConsumedRestoreFailure('consumed worker reset incomplete; guard retained; '
+                               'failure evidence persistence failed') from evidence_error
+        raise ConsumedRestoreFailure('consumed worker reset incomplete; guard retained') from error
+    # reporting failure must not invalidate the already durable reset completion
+    try:
+        print(json.dumps({
+            'fixtureId': marker['fixtureId'], 'guardSha256': context['guardSha256'],
+            'resetCompleteSha256': complete_sha256, 'resetIntentSha256': intent_sha256,
+            'resetResult': result, 'freshRestoreAdmissionRequired': True,
+            'nativeEligible': False, 'officialTarget': None,
+        }, indent=2, sort_keys=True), flush=True)
+    except OSError:
+        return 0
+    return 0
+
+
+# bind the retained reset intent to the current exact volume and cleanup boundary
+def validate_consumed_reset_boundary(context, marker, volume_device, history, reset_kernel):
+    intent, _, _ = history.read_private_json_raw(
+        context['historyPaths']['resetIntent'], 'consumed reset intent',
+    )
+    inventory = intent['inventoryProof']
+    root_metadata = volume_device.lstat()
+    expected_root = inventory['rootIdentity']
+    # preserve the original volume inode and physical filesystem across restore
+    if (
+        inventory['volumeDevice'] != str(volume_device) or
+        str(root_metadata.st_dev) != expected_root['device'] or
+        str(root_metadata.st_ino) != expected_root['inode'] or
+        root_metadata.st_uid != expected_root['uid'] or
+        root_metadata.st_gid != expected_root['gid'] or
+        stat.S_IMODE(root_metadata.st_mode) != expected_root['mode'] or
+        stat.S_IFMT(root_metadata.st_mode) != expected_root['type']
+    ):
+        raise RestoreError('consumed worker reset volume identity changed')
+    cleanup = reset_kernel.observe_consumed_runtime_cleanup(marker, context['guard'], run_command)
+    original = intent['cleanupProof']
+    # do not reuse an old cleanup receipt after a reboot or storage remount
+    if any(cleanup[key] != original[key] for key in ('bootId', 'fixtureMount', 'cgroupMount')):
+        raise RestoreError('consumed worker reset cleanup boundary changed')
+    return cleanup
+
+
+# complete only a durably archived, already verified restore without another data mutation
+def finalize_consumed_worker_restore(args):
+    fixture_root, marker, marker_sha256, producer_sources, history, reset_kernel, context = consumed_worker_context(args)
+    # read the sealed verified handoff even if archival was interrupted
+    if context.get('verifiedStorageSha256') is None:
+        raise RestoreError('consumed worker restore has no verified storage seal')
+    restored, _, restored_sha256 = history.read_verified_handoff(context, producer_sources)
+    admission, _, admission_sha256, approval = validate_admission(
+        marker, marker_sha256, fixture_root, args.max_admission_age_seconds,
+        restored_fixture=True, verify_current_outer=True,
+    )
+    inputs = prepare_restore_inputs(args)
+    volume_device = inspect_volume_set(marker, args.target_volume, allow_target_data=True)
+    validate_consumed_handoff_binding(
+        restored, args, marker, marker_sha256, volume_device, inputs, admission, approval,
+    )
+    # bind the exact fresh restored handoff and newly generated credential manifest
+    if (
+        context.get('restoredHandoffSha256') not in (None, restored_sha256) or
+        restored['admissionReceiptSha256'] != admission_sha256 or
+        restored['credentialDirectory'] == context['priorHandoff']['credentialDirectory'] or
+        restored['credentialManifestSha256'] == context['priorHandoff']['credentialManifestSha256'] or
+        (volume_device / 'postmaster.pid').exists() or (volume_device / 'postmaster.pid').is_symlink() or
+        not any(volume_device.iterdir()) or
+        consumed_restore_source_bundle() != producer_sources
+    ):
+        raise RestoreError('consumed worker verified handoff or detached storage differs')
+    validate_consumed_credential_manifest(fixture_root, restored)
+    validate_consumed_reset_boundary(context, marker, volume_device, history, reset_kernel)
+    # re-inspect the exact detached volume before any recovery metadata is changed
+    detached_proof = reset_kernel.describe_consumed_pgdata(
+        reset_kernel.inspect_consumed_pgdata(volume_device, marker),
+    )
+    # install only the verified archived handoff and clear the exact guard last
+    history.finalize_verified_restore(context, detached_proof, producer_sources)
+    try:
+        print(json.dumps(restored, indent=2, sort_keys=True), flush=True)
+    except OSError:
+        # the verified handoff and completion are already durable
+        return 0
+    return 0
+
+
+# retain a source-bound diagnostic without command arguments or untrusted output
+def consumed_error_diagnostic(error):
+    locations = []
+    frame = error.__traceback__
+    # retain only fixed producer filenames and line numbers from the exception
+    while frame is not None:
+        name = Path(frame.tb_frame.f_code.co_filename).name
+        # exclude arbitrary dependency or host paths
+        if name in CONSUMED_RESTORE_SOURCE_FILES:
+            locations.append({'source': name, 'line': frame.tb_lineno})
+        frame = frame.tb_next
+    diagnostic = {
+        'errorClass': type(error).__name__,
+        'errorSha256': hashlib.sha256(str(error).encode('utf-8', errors='replace')).hexdigest(),
+        'sourceLocations': locations[-8:],
+    }
+    # preserve system error numbers and child status without raw details
+    if isinstance(error, OSError) and isinstance(error.errno, int):
+        diagnostic['errno'] = error.errno
+    if isinstance(error, subprocess.CalledProcessError):
+        diagnostic['returnCode'] = error.returncode
+    return diagnostic
 
 
 # run the isolated restore workflow
@@ -1821,49 +2353,101 @@ def main(argv=None):
             not 10 <= args.ready_timeout_seconds <= 600 or
             not 60 <= args.max_admission_age_seconds <= 900):
         raise RestoreError('restore or readiness timeout is outside the supported bounds')
-    # route explicit recovery without consuming archive stdin
-    if args.resume_verification_failure_sha256 is not None:
-        return resume_verification(args)
+    mode = consumed_restore_mode(args)
     fixture_root = Path(args.fixture_root)
-    marker, _, marker_sha256 = validate_marker(fixture_root)
+    descriptor = lock_consumed_fixture(fixture_root)
+    try:
+        # serialize the separately selected consumed-worker modes on the exact fixture root
+        if mode is not None:
+            try:
+                if mode == 'reset':
+                    return reset_consumed_worker(args)
+                if mode == 'finalize':
+                    return finalize_consumed_worker_restore(args)
+                return restore_fixture(args, consumed=True)
+            except ConsumedRestoreFailure:
+                # propagate only the intentionally redacted lifecycle diagnostic
+                raise
+            except (RuntimeError, *CLEANUP_EXCEPTIONS) as error:
+                diagnostic = json.dumps(consumed_error_diagnostic(error), sort_keys=True)
+                raise ConsumedRestoreFailure(f'consumed worker {mode} failed: {diagnostic}') from error
+        # no legacy path may bypass or clear a consumed worker guard
+        pending_guard = fixture_root / WORKER_GUARD_NAME
+        if pending_guard.exists() or pending_guard.is_symlink():
+            raise RestoreError('fixture worker state requires explicit guarded full restore')
+        # route explicit recovery without consuming archive stdin
+        if args.resume_verification_failure_sha256 is not None:
+            return resume_verification(args)
+        return restore_fixture(args)
+    finally:
+        os.close(descriptor)
+
+
+# restore one freshly admitted target, with a separate guarded consumed-worker lane
+def restore_fixture(args, consumed=False):
+    fixture_root = Path(args.fixture_root)
+    context = None
+    producer_sources = None
+    history = None
+    reset_kernel = None
+    reset_complete = None
+    if consumed:
+        fixture_root, marker, marker_sha256, producer_sources, history, reset_kernel, context = consumed_worker_context(args)
+        # only one complete reset with no subsequent restore intent may start a fresh copy
+        if context['historyState'] != 'reset-complete' or context.get('rootHandoffState') != 'prior':
+            raise RestoreError('consumed worker full restore already entered or lacks completed reset')
+        reset_complete, _ = history.require_reset_complete(context, producer_sources)
+    else:
+        marker, _, marker_sha256 = validate_marker(fixture_root)
+        pending_guard = fixture_root / WORKER_GUARD_NAME
+        if pending_guard.exists() or pending_guard.is_symlink():
+            raise RestoreError('fixture worker state requires explicit guarded full restore')
     admission, _, admission_sha256, approval = validate_admission(
         marker,
         marker_sha256,
         fixture_root,
         args.max_admission_age_seconds,
+        verify_current_outer=consumed,
     )
     handoff_path = fixture_root / HANDOFF_NAME
     failure_path = fixture_root / FAILURE_NAME
     # refuse to overwrite evidence
-    if (handoff_path.exists() or handoff_path.is_symlink() or
-            failure_path.exists() or failure_path.is_symlink()):
+    if not consumed and (handoff_path.exists() or handoff_path.is_symlink() or
+                         failure_path.exists() or failure_path.is_symlink()):
         raise RestoreError('restore handoff or failure evidence already exists')
-    expectation, expected_migrations, expectation_sha256 = validate_expectation(
-        Path(args.expectation), args.expectation_sha256,
-    )
-    # hash the immutable expected ledger
-    expected_ledger = ''.join(
-        f'{name}|{checksum}\n' for name, checksum in expected_migrations
-    )
-    expected_ledger_sha256 = hashlib.sha256(expected_ledger.encode('utf-8')).hexdigest()
-    args.database_name = expectation['databaseName']
-    entrypoint = Path(args.entrypoint)
-    roles_init = Path(args.roles_init)
-    runtime_acl = Path(args.runtime_acl)
-    args.entrypoint = str(entrypoint)
-    args.roles_init = str(roles_init)
-    args.runtime_acl = str(runtime_acl)
-    config_hashes = {
-        'entrypointSha256': config_file(
-            entrypoint, 'PostgreSQL entrypoint', executable=True,
-        ),
-        'rolesInitSha256': config_file(
-            roles_init, 'PostgreSQL roles initializer', executable=True,
-        ),
-        'runtimeAclSha256': config_file(runtime_acl, 'PostgreSQL runtime ACL'),
-    }
-    inspect_image(args.image, args.expected_image_id)
+    inputs = prepare_restore_inputs(args)
+    expectation = inputs['expectation']
+    expected_migrations = inputs['expectedMigrations']
+    expectation_sha256 = inputs['expectationSha256']
+    expected_ledger_sha256 = inputs['expectedLedgerSha256']
+    entrypoint, roles_init, runtime_acl = inputs['entrypoint'], inputs['rolesInit'], inputs['runtimeAcl']
+    config_hashes = inputs['configHashes']
     volume_device = inspect_volume_set(marker, args.target_volume)
+    if consumed:
+        # require actual fresh post-reset free space, never prospective deletion credit
+        if (parse_timestamp(admission['capturedAt'], 'new restore admission') <=
+                parse_timestamp(reset_complete['completedAt'], 'reset completion') or
+                admission_sha256 == context['priorHandoff']['admissionReceiptSha256'] or
+                reset_complete['resetResult'].get('rootEmpty') is not True or
+                reset_complete['resetResult'].get('rootPreserved') is not True or
+                reset_complete['resetResult'].get('volumeDevice') != str(volume_device)):
+            raise RestoreError('consumed worker fresh post-reset admission differs')
+        validate_consumed_handoff_binding(
+            context['priorHandoff'], args, marker, marker_sha256, volume_device,
+            inputs, admission, approval,
+        )
+        cleanup_proof = validate_consumed_reset_boundary(
+            context, marker, volume_device, history, reset_kernel,
+        )
+        empty_proof = reset_kernel.describe_consumed_pgdata(
+            reset_kernel.inspect_consumed_pgdata(volume_device, marker)
+        )
+        if empty_proof['entryCount'] != 0:
+            raise RestoreError('consumed worker full restore target is not empty')
+        # durably enter exactly one full restore before credentials or containers can be created
+        history.record_restore_intent(
+            context, admission_sha256, empty_proof, cleanup_proof, producer_sources,
+        )
     credential_directory = None
     credentials = None
     credential_manifest_sha256 = None
@@ -1873,7 +2457,19 @@ def main(argv=None):
     cleanup_errors = []
     log_tail = None
     observed_archive_sha256 = None
+    guarded_verification_reached = False
     try:
+        if consumed:
+            # recheck the same actual admission and detached target after intent persistence
+            _, _, current_admission_sha256, _ = validate_admission(
+                marker, marker_sha256, fixture_root, args.max_admission_age_seconds,
+                verify_current_outer=True,
+            )
+            if (current_admission_sha256 != admission_sha256 or
+                    consumed_restore_source_bundle() != producer_sources or
+                    inspect_volume_set(marker, args.target_volume) != volume_device):
+                raise RestoreError('consumed worker restore authority changed before allocation')
+            validate_consumed_reset_boundary(context, marker, volume_device, history, reset_kernel)
         credential_directory, credentials, credential_manifest_sha256 = create_credentials(
             fixture_root,
         )
@@ -1919,12 +2515,20 @@ def main(argv=None):
         _, current_expectation_sha256 = read_private_json(
             Path(args.expectation), 'restore expectation',
         )
-        # recheck every immutable authority artifact
+        # recheck every immutable authority artifact before extension state
         if (current_marker_sha256 != marker_sha256 or
                 current_approval_sha256 != admission['approvedCapSha256'] or
                 current_admission_sha256 != admission_sha256 or
-                current_expectation_sha256 != expectation_sha256 or
-                utc_now() >= parse_timestamp(approval['expiresAt'], 'expiresAt')):
+                current_expectation_sha256 != expectation_sha256):
+            raise RestoreError('fixture authority changed or expired during restore')
+        approved_at = parse_timestamp(approval['approvedAt'], 'approvedAt')
+        expires_at = parse_timestamp(approval['expiresAt'], 'expiresAt')
+        effective_expires_at = effective_approval_expiry(
+            marker['fixtureId'], fixture_root, marker_sha256,
+            admission['approvedCapSha256'], approved_at, expires_at,
+        )
+        # reject expiry under the same immutable authority
+        if utc_now() >= effective_expires_at:
             raise RestoreError('fixture authority changed or expired during restore')
         # recheck mounted configuration bytes
         if config_hashes != {
@@ -1978,6 +2582,27 @@ def main(argv=None):
             'credentialManifestSha256': credential_manifest_sha256,
             'completedAt': utc_now().strftime('%Y-%m-%dT%H:%M:%SZ'),
         }
+        # retain the verified new handoff before replacing the old root authority
+        if consumed:
+            guarded_verification_reached = True
+            stage = 'consumed-verified-handoff'
+            # reprove the complete detached restore boundary before archiving verified evidence
+            _, _, current_admission_sha256, _ = validate_admission(
+                marker, marker_sha256, fixture_root, args.max_admission_age_seconds,
+                restored_fixture=True, verify_current_outer=True,
+            )
+            if (current_admission_sha256 != admission_sha256 or
+                    consumed_restore_source_bundle() != producer_sources):
+                raise RestoreError('consumed worker source or storage changed after verification')
+            validate_consumed_credential_manifest(fixture_root, handoff)
+            validate_consumed_reset_boundary(context, marker, volume_device, history, reset_kernel)
+            # seal the exact detached descriptor inventory before archival or guard clearance
+            detached_proof = reset_kernel.describe_consumed_pgdata(
+                reset_kernel.inspect_consumed_pgdata(volume_device, marker),
+            )
+            history.record_verified_storage(context, handoff, detached_proof, producer_sources)
+            history.record_verified_restore(context, handoff, producer_sources)
+            return finalize_consumed_worker_restore(args)
         write_private_json(handoff_path, handoff)
         try:
             print(json.dumps(handoff, indent=2, sort_keys=True), flush=True)
@@ -2002,7 +2627,7 @@ def main(argv=None):
             except CLEANUP_EXCEPTIONS as cleanup_error:
                 cleanup_errors.append(f'container cleanup: {cleanup_error}')
         # remove only incomplete fixture credentials
-        if credential_directory and credentials:
+        if credential_directory and credentials and not guarded_verification_reached:
             try:
                 remove_credentials(credential_directory, credentials)
                 credential_directory = None
@@ -2020,10 +2645,30 @@ def main(argv=None):
             'observedArchiveSha256': observed_archive_sha256,
             'failedAt': utc_now().strftime('%Y-%m-%dT%H:%M:%SZ'),
         }
+        evidence_written = False
         try:
-            write_private_json(failure_path, failure)
-        except CLEANUP_EXCEPTIONS as evidence_error:
+            # preserve prior fixed restore failure evidence and bind this failure to the guard
+            if consumed:
+                log_bytes = log_tail.encode('utf-8') if log_tail is not None else b''
+                cleanup_bytes = json.dumps(cleanup_errors, sort_keys=True).encode('utf-8')
+                history.record_consumed_failure(context, {
+                    'stage': stage,
+                    **consumed_error_diagnostic(error),
+                    'containerLogTailSha256': hashlib.sha256(log_bytes).hexdigest(),
+                    'containerLogTailBytes': len(log_bytes),
+                    'cleanupErrorsSha256': hashlib.sha256(cleanup_bytes).hexdigest(),
+                    'cleanupErrorCount': len(cleanup_errors),
+                    'observedArchiveSha256': observed_archive_sha256,
+                })
+            else:
+                write_private_json(failure_path, failure)
+            evidence_written = True
+        except (RuntimeError, *CLEANUP_EXCEPTIONS) as evidence_error:
             cleanup_errors.append(f'failure evidence: {evidence_error}')
+        # never expose unvalidated consumed-restore diagnostic content
+        if consumed:
+            raise ConsumedRestoreFailure(f'{stage} failed; consumed worker guard retained; '
+                               f'cleanupErrorCount={len(cleanup_errors)}; failureEvidenceStored={evidence_written}') from error
         raise RestoreError(
             f'{stage} failed: {error}; failureEvidence={failure_path}; '
             f'cleanupErrors={cleanup_errors}'

@@ -757,7 +757,7 @@ fn project_metadata(
             vendor: row.deviceVendor.clone(),
         }),
     };
-    let quality = project_quality(&row.qualityMetadata)?;
+    let quality = project_quality(&row.qualityMetadata);
     let provider = project_provider(&row.providerMetadata, None, time_resolver)?;
 
     Ok(ApiWeatherRecordMetadata {

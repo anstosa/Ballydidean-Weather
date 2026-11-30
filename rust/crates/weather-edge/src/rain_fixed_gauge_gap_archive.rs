@@ -121,6 +121,15 @@ where
         &mut self,
         input: &RainFixedGaugeTargetGapInput,
     ) -> Result<RainFixedGaugeTargetGapReceipt, RainFixedGaugeGapArchiveError> {
+        self.record_with_freshness(input)
+            .map(|(receipt, _)| receipt)
+    }
+
+    /// Keep the creation decision from the storage lease for predecessor wire ordering.
+    fn record_with_freshness(
+        &mut self,
+        input: &RainFixedGaugeTargetGapInput,
+    ) -> Result<(RainFixedGaugeTargetGapReceipt, bool), RainFixedGaugeGapArchiveError> {
         let key = GapKey::admit(&input.logicalHourAt, &input.logicalKeySha256, &self.codec)?;
         self.storage.ensure_revision_root()?;
         let name = key.filename(&self.codec);
@@ -129,8 +138,10 @@ where
         self.storage.with_revision_spool_mutation(
             // keep the read, census, and immutable publish under one shared lease
             |storage| {
+                // retain the stored receipt and its replay order
                 if let Some(bytes) = storage.read_gap_file(&name, MAXIMUM_GAP_BYTES)? {
-                    return decode_bound_receipt(codec, &key, &bytes);
+                    return decode_bound_receipt(codec, &key, &bytes)
+                        .map(|receipt| (receipt, false));
                 }
                 let names = storage.list_gap_names(MAXIMUM_GAP_FILES)?;
                 // preserve retries at capacity while admitting no new gap beyond it
@@ -150,16 +161,19 @@ where
                 let digest = lower_hex(codec.sha256(unsigned.as_bytes()));
                 let receipt = canonical_receipt(&gap_at, &digest, &key);
                 storage.write_gap_exclusive(&name, receipt.as_bytes())?;
-                Ok(RainFixedGaugeTargetGapReceipt {
-                    logicalHourAt: key.hour.to_owned(),
-                    logicalKeySha256: key.digest.to_owned(),
-                    reason: RainFixedGaugeTargetGapInputReasonLiteral,
-                    contractVersion: RainFixedGaugeTargetGapReceiptContractVersionLiteral,
-                    gapAt: gap_at,
-                    gapSha256: digest,
-                    qualificationDisposition:
-                        RainFixedGaugeTargetGapReceiptQualificationDispositionLiteral,
-                })
+                Ok((
+                    RainFixedGaugeTargetGapReceipt {
+                        logicalHourAt: key.hour.to_owned(),
+                        logicalKeySha256: key.digest.to_owned(),
+                        reason: RainFixedGaugeTargetGapInputReasonLiteral,
+                        contractVersion: RainFixedGaugeTargetGapReceiptContractVersionLiteral,
+                        gapAt: gap_at,
+                        gapSha256: digest,
+                        qualificationDisposition:
+                            RainFixedGaugeTargetGapReceiptQualificationDispositionLiteral,
+                    },
+                    true,
+                ))
             },
         )
     }
@@ -211,8 +225,8 @@ where
     fn record_rain_fixed_gauge_target_gap(
         &mut self,
         input: RainFixedGaugeTargetGapInput,
-    ) -> Result<RainFixedGaugeTargetGapReceipt, PrivateArchiveStorageError> {
-        self.record(&input).map_err(
+    ) -> Result<(RainFixedGaugeTargetGapReceipt, bool), PrivateArchiveStorageError> {
+        self.record_with_freshness(&input).map_err(
             // preserve the source's ordinary 409 disposition
             |_| PrivateArchiveStorageError::Rejected,
         )

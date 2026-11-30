@@ -108,7 +108,7 @@ where
     <Database::Session as ScheduledRunFailureCommandPort>::Error: Display,
 {
     /// Execute one Ecowitt task with the retained iteration pool and locked start clock.
-    fn run_source<Clock: FnMut() -> i64>(
+    fn run_source_before_success<Clock: FnMut() -> i64>(
         &mut self,
         repository: &mut WorkerIterationDatabaseRepository<'a, Database, Values>,
         source: &WorkerDueSource,
@@ -116,7 +116,9 @@ where
     ) -> Result<SourceRunResult, TaskFailure> {
         // delegate non-Ecowitt work without consuming its execution clock
         let WorkerDueSource::Ecowitt(source) = source else {
-            return self.other.run_source(repository, source, clock);
+            return self
+                .other
+                .run_source_before_success(repository, source, clock);
         };
         let _execution_started_at_ms = clock();
         let configuration = self
@@ -173,7 +175,8 @@ impl<Transport: WorkerEcowittTransport> ScheduledProvider
             return Err(TaskFailure {
                 attempts: 0,
                 code: "ecowitt_provider_deadline_missing".to_owned(),
-            });
+            }
+            .into());
         };
         let exchange = self.transport.bind_request(&request)?;
         RetryingEcowittProvider::new(

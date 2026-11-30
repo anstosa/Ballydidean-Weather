@@ -289,6 +289,29 @@ where
         self.state.borrow().initial_trigger
     }
 
+    /// Admit optional backfill only after the process owner has checked for shutdown.
+    pub fn start_startup_backfill(&self)
+    where
+        Configuration: AdmittedWorkerProcessConfiguration,
+    {
+        let mut state = self.state.borrow_mut();
+        // retain at most one startup task and never admit work after close
+        if state.closed
+            || state.backfill_handle.is_some()
+            || state.configuration.startup_backfill() != AdmittedWorkerStartupTask::Active
+        {
+            return;
+        }
+        let RunningWorkerProcessState {
+            backfill,
+            backfill_handle,
+            configuration,
+            pool,
+            ..
+        } = &mut *state;
+        *backfill_handle = Some(backfill.start(configuration, pool));
+    }
+
     /// Expose the process-owned overlap state for scheduler integration.
     pub const fn non_overlapping_gate(&self) -> &NonOverlappingGate {
         &self.gate
@@ -380,7 +403,8 @@ pub fn parse_worker_process_arguments(
     })
 }
 
-/// Load, verify, and start one worker process using only typed injected ports.
+/// Load and verify the worker, then complete its immediate admitted iteration.
+/// The caller owns admission of optional startup backfill after the stop check.
 pub fn start_worker_process<Environment, Factory, Loaders, Scheduler, Backfill, IterationFactory>(
     options: WorkerProcessOptions,
     ports: WorkerProcessPorts<Environment, Factory, Loaders, Scheduler, Backfill, IterationFactory>,
@@ -453,22 +477,7 @@ where
         state.scheduler.start(schedule)?;
     }
     let initial_trigger = process.trigger()?;
-    {
-        let mut state = process.state.borrow_mut();
-        state.initial_trigger = initial_trigger;
-
-        // start backfill only after the normal initial iteration
-        if state.configuration.startup_backfill() == AdmittedWorkerStartupTask::Active {
-            let RunningWorkerProcessState {
-                backfill,
-                backfill_handle,
-                configuration,
-                pool,
-                ..
-            } = &mut *state;
-            *backfill_handle = Some(backfill.start(configuration, pool));
-        }
-    }
+    process.state.borrow_mut().initial_trigger = initial_trigger;
     Ok(WorkerProcessStartResult::Running(process))
 }
 
@@ -856,6 +865,10 @@ mod tests {
         };
 
         assert_eq!(process.initial_trigger(), WorkerProcessTrigger::Completed);
+        assert!(!trace.borrow().iter().any(|step| step == "backfill-start"));
+        // admit the optional task only once after the owning process checks for stop
+        process.start_startup_backfill();
+        process.start_startup_backfill();
         assert_eq!(process.poll(), Ok(WorkerProcessPoll::Completed));
         assert_eq!(process.poll(), Ok(WorkerProcessPoll::Failed));
         assert_eq!(
@@ -933,6 +946,7 @@ mod tests {
         else {
             panic!("normal worker should remain running");
         };
+        process.start_startup_backfill();
         let permit = process
             .non_overlapping_gate()
             .try_enter()
@@ -971,6 +985,34 @@ mod tests {
                 "close",
             ]
         );
+    }
+
+    /// A stop between immediate initialization and optional admission never launches backfill.
+    #[test]
+    fn shutdown_before_optional_admission_does_not_start_backfill() {
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let result = start_worker_process(
+            WorkerProcessOptions { once: false },
+            fake_ports(
+                &trace,
+                AdmittedWorkerStartupTask::Inactive,
+                AdmittedWorkerStartupTask::Active,
+                usize::MAX,
+            ),
+        )
+        .expect("complete the admitted immediate iteration");
+        // obtain the retained owner without admitting optional archive work
+        let WorkerProcessStartResult::Running(process) = result else {
+            panic!("expected retained worker");
+        };
+        process.shutdown().expect("stop before archive admission");
+        process.start_startup_backfill();
+        assert!(trace.borrow().ends_with(&[
+            "iteration:1:Some(37)".to_owned(),
+            "scheduler-stop".to_owned(),
+            "close".to_owned(),
+        ]));
+        assert!(!trace.borrow().iter().any(|step| step == "backfill-start"));
     }
 
     // compare startup ordering and poll behavior with the compiled Node worker

@@ -8,6 +8,12 @@ use weather_contracts::JsonValue;
 use crate::forecast_training_package_manifest::ForecastTrainingPackageSourceIdentity;
 use crate::maintenance_canonical_json::{exact_keys, field, text, valid_hash};
 
+#[cfg(target_os = "linux")]
+#[path = "retained_training_row.rs"]
+mod retained_training_row;
+#[cfg(target_os = "linux")]
+pub(crate) use retained_training_row::parse_retained_training_row;
+
 const MAXIMUM_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const ROW_KEYS: &[&str] = &[
     "adapter_contracts",

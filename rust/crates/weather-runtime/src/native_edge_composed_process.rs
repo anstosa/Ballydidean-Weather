@@ -13,7 +13,10 @@ use std::{
 };
 
 use hyper::{Request, body::Incoming};
-use weather_edge::{EdgeStartupArchive, ForecastCycleHashPair, ForecastEvidenceReceiptCodec};
+use weather_edge::{
+    EdgeStartupArchive, ForecastCycleHashPair, ForecastEvidenceReceiptCodec,
+    NativeForecastCaptureActivation,
+};
 
 use crate::native_api_process_listeners::{
     CoordinatedNativeHttpListenerError, NativeHttpServeFuture, native_http_listener_stop_fanout,
@@ -52,7 +55,7 @@ where
     public_handler: NativeEdgeComposedPublicHandler<Codec, Statfs>,
     private_handler: Option<NativeEdgePrivateHandler<NativeEdgeRevisionArchive>>,
     scheduler: NativeEdgeRuntimeScheduler<Codec, Statfs>,
-    channel_bound_capture_active: bool,
+    capture_activation: NativeForecastCaptureActivation,
 }
 
 /// Composition, listener, or post-response drain failure for the real edge process.
@@ -168,11 +171,11 @@ where
         if public_body_deadline.is_zero() || (private_enabled && private_body_deadline.is_zero()) {
             return Err(NativeEdgeComposedProcessError::InvalidBodyDeadline);
         }
-        let channel_bound_capture_active = evidence
-            .shared()
-            .lock()
-            .map(|store| store.initialized())
-            .unwrap_or(false);
+        // the scheduler is still idle before any public request can poll it
+        let capture_activation = scheduler
+            .idle_target()
+            .expect("prepared scheduler has not begun processing requests")
+            .capture_activation();
         let (mut startup, client, scheduler_registry) = resources.into_route_inputs();
         let release = startup.configuration.release.clone();
         let admin_admission =
@@ -207,7 +210,7 @@ where
             private_handler: private_enabled
                 .then(|| NativeEdgePrivateHandler::new(revision_archive, private_body_deadline)),
             scheduler,
-            channel_bound_capture_active,
+            capture_activation,
         })
     }
 
@@ -227,7 +230,7 @@ where
             public_handler,
             private_handler,
             mut scheduler,
-            channel_bound_capture_active,
+            capture_activation,
         } = self;
         let public_listener = match tokio::net::TcpListener::from_std(public_listener) {
             Ok(listener) => listener,
@@ -255,9 +258,10 @@ where
         let public_service =
             move |request: Request<Incoming>, peer, scope: NativeHttpConnectionScope| {
                 let handler = public_service_handler.clone();
+                let capture_activation = capture_activation.clone();
                 async move {
                     handler
-                        .serve(request, peer, scope, channel_bound_capture_active)
+                        .serve(request, peer, scope, capture_activation)
                         .await
                 }
             };

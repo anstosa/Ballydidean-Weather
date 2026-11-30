@@ -497,6 +497,47 @@ class ColdProofRegression(unittest.TestCase):
         self.assertEqual(self.target_volume, f'{self.prefix}slot-01')
         self.assertEqual(self.admission['markerSha256'], marker_sha256)
 
+    # retain the original cap and admission bytes through a separately approved extension
+    def test_cold_storage_admission_honors_exact_retention_extension(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        self.approved_at = now - timedelta(hours=25)
+        self.expires_at = self.approved_at + timedelta(hours=24)
+        self.captured_at = self.approved_at + timedelta(hours=1)
+        self.approval = self.make_approval()
+        self.write_private_json(self.approved_path, self.approval)
+        self.admission = self.make_admission()
+        self.write_private_json(self.admission_path, self.admission)
+        marker_sha = hashlib.sha256(self.marker_path.read_bytes()).hexdigest()
+        approval_sha = hashlib.sha256(self.approved_path.read_bytes()).hexdigest()
+        args = (self.admission, self.admission_path, self.marker, marker_sha,
+                self.volume_names, self.policy)
+        with self.assertRaisesRegex(RuntimeError, 'expired'):
+            cold.storage_from_admission(*args)
+        sidecar = {
+            'schemaVersion': 1,
+            'kind': 'weather-native-rust-rewrite-retention-extension',
+            'approvalAuthority': 'ansel',
+            'fixtureId': self.fixture_id,
+            'fixtureRoot': str(self.fixture_root),
+            'markerSha256': marker_sha,
+            'previousApprovedCapSha256': approval_sha,
+            'previousExpiresAt': self.format_clock(self.expires_at),
+            'approvedAt': self.format_clock(self.expires_at - timedelta(hours=1)),
+            'expiresAt': self.format_clock(self.expires_at + timedelta(hours=48)),
+            'extensionSeconds': 172800,
+            'storageChange': 'retention-only-no-growth',
+            'expiryTimerName': f'weather-native-fixture-expiry-{self.fixture_id}-extension48h.timer',
+        }
+        path = self.output_root / 'retention-extension.json'
+        path.write_text(json.dumps(sidecar,sort_keys=True,separators=(',', ':')) + '\n')
+        path.chmod(0o600)
+        self.assertEqual(cold.storage_from_admission(*args)['loopDevice'], '/dev/loop7')
+        self.assertEqual(hashlib.sha256(self.approved_path.read_bytes()).hexdigest(), approval_sha)
+        sidecar['previousApprovedCapSha256']='0'*64
+        path.write_text(json.dumps(sidecar,sort_keys=True,separators=(',', ':')) + '\n')
+        with self.assertRaises(cold.retention_extension.RetentionExtensionError):
+            cold.storage_from_admission(*args)
+
     # reject estimate-only admission receipts
     def test_rejects_estimate_receipt_before_storage_observation(self):
         estimate = dict(self.admission)

@@ -140,7 +140,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node scripts/generate-rust-contracts.mjs --check
           node --harmony-temporal scripts/native-calendar-compatibility.mjs --check rust/crates/weather-runtime/native-calendar/america-los-angeles-node-24.16.0.bin
           # keep native host dispatch and publication fixtures in the exact-commit gate
           node --test --test-concurrency=1 \
@@ -174,6 +173,15 @@ jobs:
           export CARGO_TARGET_DIR
           CARGO_TARGET_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/weather-rust-target.XXXXXX")"
           trap 'rm -rf -- "${CARGO_TARGET_DIR}"' EXIT
+          # compile the same canonical positive and negative layouts with both pinned compilers
+          contract_layout="${CARGO_TARGET_DIR}/contract-layout"
+          mkdir "${contract_layout}"
+          rustc_bin="$(realpath "$(cd rust && rustc --print sysroot)/bin/rustc")"
+          node scripts/test-fixtures/rust-contract-layout/check-typescript.mjs
+          "${rustc_bin}" --edition 2024 --crate-type lib --crate-name weather_contracts_generated \
+            --emit metadata rust/crates/weather-contracts/src/generated.rs \
+            -o "${contract_layout}/libweather_contracts_generated.rmeta"
+          node scripts/test-fixtures/rust-contract-layout/check-rust.mjs "${rustc_bin}" "${contract_layout}"
           # populate the exact approved locked dependency graph before offline validation
           (cd rust && cargo fetch --locked)
           node scripts/check-rust-source-quality.mjs
@@ -286,10 +294,14 @@ jobs:
           run_native_suite weather-database tides
           run_native_suite weather-edge native_public_assets
           run_native_suite weather-edge forecast_recorded_products
+          # compare durable scheduler restart and ordinary archive failure on the release target
+          run_native_suite weather-edge forecast_evidence_material scheduler_lifecycle_matches_node_with_real_native_restart_state
           run_native_lib_suite weather-edge edge_process_environment
           run_native_lib_suite weather-edge edge_startup_configuration
           run_native_suite weather-runtime ecowitt_scheduled
           run_native_suite weather-runtime native_cold_custody_command private_archive_native_http_transport_matches_node
+          run_native_suite weather-runtime native_cold_custody_command native_api_maintenance_schedule_wire_matches_original_node
+          run_native_suite weather-runtime native_cold_custody_command native_api_state_and_gap_relay_matches_original_node
           run_native_suite weather-runtime native_cold_custody_command native_evidence_command_emits_and_reenters_actual_ack
           run_native_suite weather-runtime native_evidence_read_commands
           run_native_suite weather-runtime native_evidence_gap_commands
@@ -315,6 +327,7 @@ jobs:
           run_native_lib_suite weather-runtime native_outbound_http_test
           run_native_lib_suite weather-runtime native_open_meteo_transport::tests
           run_native_lib_suite weather-runtime native_open_meteo_scheduled_transport
+          run_native_lib_suite weather-runtime native_outbound_http::paired_cancellation
           run_native_lib_suite weather-runtime native_tempest_tide_transport
           run_native_lib_suite weather-runtime native_ambient_transport
           run_native_lib_suite weather-runtime native_ecowitt_transport
@@ -452,7 +465,9 @@ jobs:
           cargo test --locked --offline --target aarch64-unknown-linux-gnu -p weather-runtime --bin weather-http-health |
             tee "$CARGO_TARGET_DIR/health-test-result.log"
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$CARGO_TARGET_DIR/health-test-result.log"
+          # pair the existing queued-signal gate with typed worker startup
           run_native_lib_suite weather-runtime native_process_shutdown
+          run_native_lib_suite weather-worker startup::tests
           run_native_lib_suite weather-runtime native_api_revision_document_decode
           run_native_lib_suite weather-runtime native_migration_output
           run_native_lib_suite weather-runtime native_worker_database
@@ -466,7 +481,7 @@ jobs:
             native_registration_schedule_initializer_matches_source native_registration_schedule_projection_matches_predecessor \
             native_registration_lifecycle_projection_matches_predecessor native_host_owner_operation::tests \
             native_host_owner_access_installed::tests native_confirmation_export_projection::tests \
-            native_adjustment_evaluation_v2_envelope_matches_predecessor native_evaluation_export_archive_matches_predecessor \
+            native_adjustment_evaluation_v2_envelope_matches_predecessor native_evaluation_export_archive \
             native_node_gzip_incremental_matches_predecessor; do
             cargo test --locked --offline --target aarch64-unknown-linux-gnu -p weather-runtime \
               --features node-zlib-candidate --lib "$filter" | tee "$CARGO_TARGET_DIR/controller-test-result.log"
@@ -481,6 +496,20 @@ jobs:
           cargo test --locked --offline --target aarch64-unknown-linux-gnu -p weather-runtime --features node-zlib-candidate --lib native_node_gzip_candidate |
             tee "$CARGO_TARGET_DIR/gzip-candidate-result.log"
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$CARGO_TARGET_DIR/gzip-candidate-result.log"
+          # retain actual offline command and timestamp parity on the release architecture
+          run_native_suite weather-runtime native_confirmation_export_process --features node-zlib-candidate
+          run_native_suite weather-runtime native_owner_operation_result_process --features node-zlib-candidate
+          run_native_suite weather-runtime native_maintenance_database_ledger_process --features node-zlib-candidate
+          run_native_suite weather-runtime native_forecast_training_export_process --features node-zlib-candidate
+          run_native_suite weather-runtime native_snapshot_evaluation_process --features node-zlib-candidate
+          run_native_lib_suite weather-runtime native_retained_snapshot_input_test --features node-zlib-candidate
+          run_native_lib_suite weather-runtime native_retained_development_test --features node-zlib-candidate
+          run_native_lib_suite weather-runtime native_retained_development_fit_test --features node-zlib-candidate
+          run_native_lib_suite weather-runtime native_retained_holdout_test --features node-zlib-candidate
+          run_native_suite weather-runtime native_scorecard_install_process --features node-zlib-candidate
+          run_native_suite weather-runtime native_shared_performance_process --features node-zlib-candidate
+          run_native_suite weather-runtime native_verify_scorecard_process --features node-zlib-candidate
+          run_native_lib_suite weather-runtime native_performance_timestamps --features node-zlib-candidate
       - name: Set up the native candidate image builder
         uses: docker/setup-buildx-action@v3
       - name: Build native ARM64 candidate images and independent expected material
@@ -585,6 +614,9 @@ jobs:
           assert.equal(inspection.inspection.extractedFileBytes, true);
           assert.equal(inspection.inspection.provesElfArchitecture, true);
           NODE
+      - name: Run the loaded native image startup smoke
+        timeout-minutes: 2
+        run: bash scripts/verify-native-runtime-image-startup.sh
 
   native-android:
     name: Native Android

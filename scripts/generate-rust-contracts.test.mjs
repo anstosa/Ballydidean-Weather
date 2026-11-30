@@ -4967,7 +4967,7 @@ test(
 
 test(
   "projects the producer's ordered finite property-sensor readings",
-  // preserve optional air quality, channel nullability, and insertion-ordered readings
+  // preserve optional air quality, nullable channels, model code units and ordered readings
   () => {
     const { rust } = repositoryProjection();
     assert.match(
@@ -4976,7 +4976,28 @@ test(
     );
     assert.match(
       rust,
-      /pub struct ApiPropertySensorSnapshot \{\s*pub airQuality: FieldPresence<Nullable<ApiAirQualityHourlyContext>>,\s*#\[doc = "wire rule: safe-unsigned-integer, range 0\.\.=9007199254740991"\]\s*pub channel: Nullable<u64>,\s*pub key: String,\s*pub model: String,\s*#\[doc = "wire rule: ordered-finite-f64-record, ordered unique string keys and finite values"\]\s*pub readings: OrderedFiniteNumberRecord,\s*\}/,
+      /pub struct ApiPropertySensorSnapshot \{\s*pub airQuality: FieldPresence<Nullable<ApiAirQualityHourlyContext>>,\s*#\[doc = "wire rule: safe-unsigned-integer, range 0\.\.=9007199254740991"\]\s*pub channel: Nullable<u64>,\s*pub key: String,\s*#\[doc = "wire rule: raw-utf16-string, exact UTF-16 code units including lone surrogates"\]\s*pub model: Vec<u16>,\s*#\[doc = "wire rule: ordered-finite-f64-record, ordered unique string keys and finite values"\]\s*pub readings: OrderedFiniteNumberRecord,\s*\}/,
+    );
+  },
+);
+
+test(
+  "keeps raw UTF-16 storage scoped to mapped string leaves",
+  // preserve nullable string arrays and reject the same rule on a boolean
+  () => {
+    const config = fixtureConfig("Root", { flags: "raw-utf16-string" });
+    const source = `export interface Root {
+  readonly flags: readonly string[] | null;
+  readonly label: string;
+}`;
+    const { rust } = generateRustContracts(config, { "fixture.ts": source });
+    assert.deepEqual(rustStructFieldEntries(rust, "Root"), [
+      ["flags", "Nullable<Vec<Vec<u16>>>"],
+      ["label", "String"],
+    ]);
+    assert.throws(
+      () => generateRustContracts(config, { "fixture.ts": source.replace("string[]", "boolean[]") }),
+      /wrong field mapping raw-utf16-string for boolean at Root\.flags/u,
     );
   },
 );
@@ -5058,10 +5079,16 @@ test(
       upstream: "ApiWeatherRecordMetadataUpstream",
     });
     assert.deepEqual(fields("ApiWeatherRecordMetadataProvider"), {
-      dataset: "Nullable<String>",
+      dataset: "Nullable<Vec<u16>>",
       elevationM: "Nullable<f64>",
-      gridCell: "Nullable<String>",
+      gridCell: "Nullable<Vec<u16>>",
       propertySensors: "Nullable<Vec<ApiPropertySensorSnapshot>>",
+    });
+    assert.deepEqual(fields("ApiWeatherRecordMetadataQuality"), {
+      confidencePercent: "Nullable<f64>",
+      flags: "Nullable<Vec<Vec<u16>>>",
+      interpolation: "Nullable<Vec<u16>>",
+      status: "Nullable<Vec<u16>>",
     });
     assert.deepEqual(fields("ApiWeatherRecordProvenance"), {
       attribution: "ApiWeatherRecordProvenanceAttribution",

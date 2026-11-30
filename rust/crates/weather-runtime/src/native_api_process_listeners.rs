@@ -129,14 +129,6 @@ pub struct NativeApiPreparedListeners<Pool, External> {
 
 impl<Pool, External> NativeApiPreparedListeners<Pool, External> {
     /// construct production listeners on every IPv4 interface
-    pub const fn new(
-        public_configuration: NativeHttpListenerConfiguration,
-        maintenance_configuration: NativeHttpListenerConfiguration,
-    ) -> Self {
-        Self::production(public_configuration, maintenance_configuration)
-    }
-
-    /// construct production listeners on every IPv4 interface
     pub const fn production(
         public_configuration: NativeHttpListenerConfiguration,
         maintenance_configuration: NativeHttpListenerConfiguration,

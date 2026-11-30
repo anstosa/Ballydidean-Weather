@@ -103,7 +103,7 @@ where
     <Database::Session as ScheduledRunFailureCommandPort>::Error: Display,
 {
     /// Execute the current-weather lane with its single bounded exchange.
-    fn run_source<C: FnMut() -> i64>(
+    fn run_source_before_success<C: FnMut() -> i64>(
         &mut self,
         repository: &mut WorkerIterationDatabaseRepository<'a, Database, Values>,
         source: &WorkerDueSource,
@@ -111,7 +111,9 @@ where
     ) -> Result<SourceRunResult, TaskFailure> {
         // route the other source families without reading an extra execution clock
         let Some(source) = open_meteo_task(source, OpenMeteoSourceKind::ModelCurrent) else {
-            return self.other.run_source(repository, source, clock);
+            return self
+                .other
+                .run_source_before_success(repository, source, clock);
         };
         self.site.run(
             repository,
@@ -172,7 +174,7 @@ where
     <Database::Session as ScheduledRunFailureCommandPort>::Error: Display,
 {
     /// Execute the committed forecast lane using separately bounded weather and air quality.
-    fn run_source<C: FnMut() -> i64>(
+    fn run_source_before_success<C: FnMut() -> i64>(
         &mut self,
         repository: &mut WorkerIterationDatabaseRepository<'a, Database, Values>,
         source: &WorkerDueSource,
@@ -180,7 +182,9 @@ where
     ) -> Result<SourceRunResult, TaskFailure> {
         // route current weather and other families to the configured fallback
         let Some(source) = open_meteo_task(source, OpenMeteoSourceKind::Forecast) else {
-            return self.other.run_source(repository, source, clock);
+            return self
+                .other
+                .run_source_before_success(repository, source, clock);
         };
         self.site.run(
             repository,
@@ -360,7 +364,8 @@ where
             return Err(TaskFailure {
                 attempts: 0,
                 code: "open_meteo_provider_deadline_missing".to_owned(),
-            });
+            }
+            .into());
         };
         (self.fetch)(self.location, request, policy)
     }

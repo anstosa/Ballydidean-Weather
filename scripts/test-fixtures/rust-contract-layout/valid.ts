@@ -6,7 +6,8 @@ const airQualityHourlyContext: ApiAirQualityHourlyContext = {
 export const propertyWithoutAirQuality: ApiPropertySensorSnapshot = {
   channel: null,
   key: "outside",
-  model: "fixture",
+  // retain the same lone code unit admitted by the generated rust storage
+  model: "\ud83d",
   readings: { temperatureC: 12.5 },
 };
 

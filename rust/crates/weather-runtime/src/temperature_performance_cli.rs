@@ -3,7 +3,7 @@
 use std::fmt::{self, Display};
 use std::io::{self, Write};
 
-use crate::rain_performance_cli::{option_values, parse_options};
+use crate::rain_performance_cli::{ParsedOptions, option_values, parse_options};
 use crate::{
     AdjustmentEvaluationPackageVerificationValues, ForecastTrainingPackageVerificationValues,
     RainPerformanceCliError, RainPerformanceNativePackageValues,
@@ -68,13 +68,7 @@ where
 {
     use TemperaturePerformanceCliError as Error;
 
-    let options = parse_options(argv).map_err(Error::Arguments)?;
-    // dispatch before performing any file or output effect
-    if options.command != SELECTED_COMMAND {
-        return Err(Error::Arguments(
-            RainPerformanceCliError::UnsupportedCommand(options.command),
-        ));
-    }
+    let options = parse_temperature_data_options(argv)?;
     let loaded = load_verified_temperature_performance_packages(
         option_values(&options.values, "--forecast-package"),
         option_values(&options.values, "--adjustment-package"),
@@ -95,6 +89,27 @@ where
         .ok_or(Error::Serialization)?;
     stdout.write_all(&bytes).map_err(Error::Write)?;
     Ok(0)
+}
+
+/// Admit the original temperature-data verb before any package effect.
+pub fn validate_temperature_data_command(
+    argv: &[String],
+) -> Result<(), TemperaturePerformanceCliError> {
+    parse_temperature_data_options(argv).map(|_| ())
+}
+
+/// Preserve the shared argument parser and close the dedicated command.
+fn parse_temperature_data_options(
+    argv: &[String],
+) -> Result<ParsedOptions, TemperaturePerformanceCliError> {
+    let options = parse_options(argv).map_err(TemperaturePerformanceCliError::Arguments)?;
+    // reject other verbs before performing any package or output effect
+    if options.command != SELECTED_COMMAND {
+        return Err(TemperaturePerformanceCliError::Arguments(
+            RainPerformanceCliError::UnsupportedCommand(options.command),
+        ));
+    }
+    Ok(options)
 }
 
 #[cfg(test)]

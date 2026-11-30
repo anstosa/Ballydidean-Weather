@@ -9,9 +9,10 @@ use std::{
 use hyper::{Method, Request, Response, body::Incoming};
 use tokio::task::JoinHandle;
 use weather_edge::{
-    EdgeForecastCaptureAdmission, EdgeWireReply, ForecastResponseEvidenceStore,
-    ForecastResponseTerminal, ForecastScheduledEvidenceArchive, RevisionArchiveCanonicalClock,
-    XweatherMapProxyMethod, edge_terminal_admin_reply, edge_terminal_text_reply,
+    EdgeForecastCaptureActivation, EdgeForecastCaptureAdmission, EdgeWireReply,
+    ForecastResponseEvidenceStore, ForecastResponseTerminal, ForecastScheduledEvidenceArchive,
+    RevisionArchiveCanonicalClock, XweatherMapProxyMethod, edge_terminal_admin_reply,
+    edge_terminal_text_reply,
 };
 
 use crate::{
@@ -58,12 +59,12 @@ enum Dispatch<Prepared> {
     Terminal(EdgeWireReply<()>),
 }
 
-enum RequestStage<Prepared> {
+enum RequestStage<Prepared, Activation> {
     Complete(Dispatch<Prepared>),
     Body {
         request: Box<NativeEdgeHttpRequest>,
         plan: NativeEdgeAdminBodyPlan,
-        capture: EdgeForecastCaptureAdmission,
+        capture: EdgeForecastCaptureAdmission<Activation>,
     },
 }
 
@@ -99,7 +100,7 @@ where
         request: Request<Incoming>,
         peer: SocketAddr,
         scope: NativeHttpConnectionScope,
-        channel_bound_capture_active: bool,
+        channel_bound_capture_active: impl EdgeForecastCaptureActivation + Send + 'static,
     ) -> Result<Response<NativeTrackedHttpBody>, NativeEdgeHttpResponseError> {
         let head = request.method() == Method::HEAD;
         let Ok(mut request) = NativeEdgeHttpRequest::read(request, peer, &NativeWirePrimitives)
@@ -247,7 +248,7 @@ fn dispatch_request<Store: ForecastResponseEvidenceStore>(
     request: &NativeEdgeHttpRequest,
     outcome: Result<NativeEdgeAdminAdmissionOutcome, NativeEdgeAdminAdmissionError>,
     release: &str,
-    capture: EdgeForecastCaptureAdmission,
+    capture: EdgeForecastCaptureAdmission<impl EdgeForecastCaptureActivation>,
     mut store: Store,
 ) -> Dispatch<Store::Prepared> {
     let head = request.parts().method == Method::HEAD;

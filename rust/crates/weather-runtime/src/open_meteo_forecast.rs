@@ -14,7 +14,7 @@ use crate::open_meteo_forecast_evidence::{
     OpenMeteoForecastEvidenceValues, OpenMeteoForecastResponseEvidence,
     build_open_meteo_forecast_evidence,
 };
-use crate::{OpenMeteoWorkerLocation, provider_task_failure};
+use crate::{OpenMeteoWorkerLocation, scheduled_provider_failure};
 
 /// Parsed weather forecast plus its admitted upstream evidence.
 #[derive(Clone, Debug, PartialEq)]
@@ -53,19 +53,21 @@ pub trait WorkerOpenMeteoForecastTransport {
         request: &ProviderRequest,
         weather: Weather,
         air_quality: AirQuality,
-    ) -> Result<OpenMeteoForecastPair, TaskFailure>
+    ) -> Result<OpenMeteoForecastPair, weather_worker::ScheduledProviderFailure>
     where
         Weather: FnOnce(
                 &mut Self::WeatherExchange,
-            )
-                -> Result<ProviderResponse<OpenMeteoForecastWeatherProduct>, TaskFailure>
-            + Send
+            ) -> Result<
+                ProviderResponse<OpenMeteoForecastWeatherProduct>,
+                weather_worker::ScheduledProviderFailure,
+            > + Send
             + 'static,
         AirQuality: FnOnce(
                 &mut Self::AirQualityExchange,
-            )
-                -> Result<ProviderResponse<OpenMeteoForecastAirQualityProduct>, TaskFailure>
-            + Send
+            ) -> Result<
+                ProviderResponse<OpenMeteoForecastAirQualityProduct>,
+                weather_worker::ScheduledProviderFailure,
+            > + Send
             + 'static;
 
     /// Sample the provider receipt clock once, after both forecast products succeed.
@@ -89,7 +91,8 @@ pub fn fetch_worker_open_meteo_forecast(
         return Err(TaskFailure {
             attempts: 0,
             code: "invalid_payload".to_owned(),
-        });
+        }
+        .into());
     }
     let weather_policy = policy;
     let air_quality_policy = policy;
@@ -97,10 +100,10 @@ pub fn fetch_worker_open_meteo_forecast(
         location,
         &request,
         move |exchange| {
-            run_provider_request(weather_policy, exchange).map_err(provider_task_failure)
+            run_provider_request(weather_policy, exchange).map_err(scheduled_provider_failure)
         },
         move |exchange| {
-            run_provider_request(air_quality_policy, exchange).map_err(provider_task_failure)
+            run_provider_request(air_quality_policy, exchange).map_err(scheduled_provider_failure)
         },
     )?;
     let received_at_ms = transport.forecast_received_at_ms();
@@ -242,19 +245,21 @@ mod tests {
             _request: &ProviderRequest,
             weather: Weather,
             air_quality: AirQuality,
-        ) -> Result<OpenMeteoForecastPair, TaskFailure>
+        ) -> Result<OpenMeteoForecastPair, weather_worker::ScheduledProviderFailure>
         where
             Weather: FnOnce(
                     &mut Self::WeatherExchange,
-                )
-                    -> Result<ProviderResponse<OpenMeteoForecastWeatherProduct>, TaskFailure>
-                + Send
+                ) -> Result<
+                    ProviderResponse<OpenMeteoForecastWeatherProduct>,
+                    weather_worker::ScheduledProviderFailure,
+                > + Send
                 + 'static,
             AirQuality: FnOnce(
                     &mut Self::AirQualityExchange,
-                )
-                    -> Result<ProviderResponse<OpenMeteoForecastAirQualityProduct>, TaskFailure>
-                + Send
+                ) -> Result<
+                    ProviderResponse<OpenMeteoForecastAirQualityProduct>,
+                    weather_worker::ScheduledProviderFailure,
+                > + Send
                 + 'static,
         {
             let weather_exchange = &mut self.weather;

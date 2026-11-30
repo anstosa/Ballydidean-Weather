@@ -1,7 +1,12 @@
+use std::io::Read as _;
+
 use weather_contracts::JsonValue;
 use weather_edge::{ArchiveWirePrimitives, RevisionArchiveCanonicalCodec};
 
-use super::{retained_unsupported_proof, retirement_sql};
+use super::{
+    NativeHostOwnerUnsupportedKind, admit_request, retained_unsupported_proof, retirement_sql,
+    unsupported_record_sql,
+};
 use crate::native_maintenance_policy_comparison::{object, string};
 use crate::native_maintenance_retirement_files_v2::format_digest;
 use crate::{NativeUnsupportedTerminalProofCurrent, NativeWirePrimitives};
@@ -56,6 +61,42 @@ fn unsupported_retirement_uses_exact_retained_proof_without_shadow_registration(
         ("terminalRecord", terminal_record()),
     ]);
     assert!(retained_unsupported_proof(&changed_request, &retained).is_none());
+}
+
+/// Project admitted fixture operands for the disposable PostgreSQL differential only.
+#[test]
+fn unsupported_terminal_disposable_postgres_projection() {
+    // leave ordinary tests independent of the isolated database fixture
+    let Ok(mode) = std::env::var("WEATHER_LOCAL_UNSUPPORTED_SQL_FIXTURE") else {
+        return;
+    };
+    // permit only the two original unsupported operation kinds
+    let kind = match mode.as_str() {
+        "terminal" => NativeHostOwnerUnsupportedKind::Record,
+        "retire" => NativeHostOwnerUnsupportedKind::Retire,
+        _ => panic!("unsupported fixture operation"),
+    };
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(64 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .expect("read disposable fixture request");
+    assert!(bytes.len() <= 64 * 1024);
+    let identity = format_digest(RevisionArchiveCanonicalCodec::sha256(
+        &NativeWirePrimitives,
+        &bytes,
+    ));
+    let request = admit_request(kind, &bytes, &identity).expect("admit fixture request");
+    // exercise only the SQL projection, never substitute for installed authority
+    let sql = match kind {
+        NativeHostOwnerUnsupportedKind::Record => unsupported_record_sql(&request, &identity),
+        NativeHostOwnerUnsupportedKind::Retire => retirement_sql(&request, &identity),
+    }
+    .expect("project unsupported fixture SQL");
+    assert!(sql.starts_with("BEGIN;\n"));
+    assert!(sql.ends_with("COMMIT;\n"));
+    print!("WEATHER-LOCAL-TERMINAL-SQL-BEGIN\n{sql}WEATHER-LOCAL-TERMINAL-SQL-END\n");
 }
 
 /// Build only fields consumed by the already validated retirement SQL projection.

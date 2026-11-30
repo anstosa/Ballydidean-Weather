@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""Run one isolated read-only Node API against a restored benchmark slot.
+"""Run isolated Node fixture operations against a restored benchmark slot.
 
-The helper never runs migrations or workers. It starts one PostgreSQL container
+The base helper never runs migrations or workers. It starts one PostgreSQL container
 from an already verified restored volume and one API container from the exact
 currently installed release. Both containers use a fixture-only internal
 network. The API keeps a loopback publication request, while the handoff uses
 its separately verified internal bridge endpoint.
+
+Explicit exclusive resource v2 mode adds fresh disposable cgroup parents and
+read-only resource packets. It does not admit native performance targets.
+The separately selected worker-current mode runs only the fixed one-shot
+disposable Open-Meteo scenario and requires full restore before reuse.
 """
 
 import argparse
+import fcntl
 import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import os
 import re
 import stat
@@ -20,8 +27,25 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from datetime import datetime, timezone
 from pathlib import Path
+
+# execute the retained adjacent helper bytes and expose their exact identity
+_RETENTION_PATH = (
+    Path(__file__).resolve().with_name("native-benchmark-retention-extension.py")
+)
+with _RETENTION_PATH.open("rb") as _retention_file:
+    _RETENTION_RAW = _retention_file.read(1024 * 1024 + 1)
+# reject an empty or oversized staged helper before execution
+if not 0 < len(_RETENTION_RAW) <= 1024 * 1024:
+    raise RuntimeError("retention helper source size differs")
+RETENTION_HELPER_SHA256 = hashlib.sha256(_RETENTION_RAW).hexdigest()
+retention_extension = types.ModuleType("native_benchmark_retention_extension")
+retention_extension.__file__ = str(_RETENTION_PATH)
+exec(  # noqa: S102 - fixed adjacent source bytes
+    compile(_RETENTION_RAW, str(_RETENTION_PATH), "exec"), retention_extension.__dict__
+)
 
 DOCKER = "/usr/bin/docker"
 FIXTURE_BASE = Path("/var/lib/weather-native-benchmark")
@@ -29,6 +53,7 @@ INSTALLED_ROOT = Path("/opt/weather/current")
 RUNTIME_BASE = Path("/run")
 MARKER_NAME = ".fixture-marker.json"
 APPROVAL_NAME = ".approved-cap.json"
+WORKER_RESTORE_GUARD_NAME = ".worker-current-restore-required.json"
 ADMISSION_NAME = ".storage-admission.json"
 RESTORE_HANDOFF_NAME = ".restore-handoff.json"
 SESSION_DIRECTORY_NAME = "node-api"
@@ -39,6 +64,35 @@ VOLUME_KIND = "rust-rewrite"
 SESSION_KIND = "weather-native-node-api/v1"
 PROFILE_API_ONLY = "api-only"
 PROFILE_API_WEB = "api-web"
+EXCLUSIVE_PACKET_VERSION = "weather-native-exclusive-parent-resource-packet/v2"
+MAX_EXCLUSIVE_WAVES = 4096
+MAX_EXCLUSIVE_JOURNAL_BYTES = 1024 * 1024
+MAX_EXCLUSIVE_RAW_OUTPUT_BYTES = 1024 * 1024
+MAX_EXCLUSIVE_RAW_OUTPUT_TOTAL_BYTES = 64 * 1024 * 1024
+EXCLUSIVE_HTTP_RAW_CUSTODY_VERSION = "weather-native-exclusive-http-raw-custody/v1"
+EXCLUSIVE_HTTP_PRESTART_RAW_VERSION = (
+    "weather-native-exclusive-http-prestart-raw-projection/v1"
+)
+EXCLUSIVE_PRESTART_PROOF_VERSION = "weather-backend-native-exclusive-prestart-proof/v1"
+EXCLUSIVE_PROCESS_IDENTITY_VERSION = "weather-native-exclusive-http-process-identity/v1"
+EXCLUSIVE_PRESTART_OBSERVATION_VERSION = (
+    "weather-native-exclusive-http-prestart-observation/v1"
+)
+MIN_WORKER_LAUNCH_LEAD_SECONDS = 30
+WORKER_HELD_OBSERVATION_SECONDS = 4
+EXCLUSIVE_SOURCE_FILES = (
+    "native-benchmark-node-api.py",
+    "native-benchmark-exclusive-parent-slices.py",
+    "native-benchmark-exclusive-parent-resources.py",
+    "native-benchmark-service-resources.py",
+    "native-benchmark-live-observation.py",
+    "native-benchmark-retention-extension.py",
+)
+EXCLUSIVE_WORKER_SOURCE_FILES = (
+    "native-benchmark-exclusive-worker-current.py",
+    "native-benchmark-worker-current-db.py",
+    "native-benchmark-open-meteo-current-cassette.mjs",
+)
 FIXTURE_ID_RE = re.compile(r"rust-rewrite-[0-9a-f]{16}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
@@ -82,6 +136,139 @@ HANDOFF_KEYS = {
     "credentialManifestSha256",
     "completedAt",
 }
+EXCLUSIVE_HTTP_START_KEYS = {
+    "activeEnvironmentTarget",
+    "apiContainerId",
+    "apiContainerName",
+    "apiInternalHostHealth",
+    "apiInternalIPv4",
+    "apiInternalNetworkEndpointId",
+    "apiInternalOrigin",
+    "apiInternalPort",
+    "apiInternalSubnet",
+    "candidateCatalogSha256",
+    "captureEpochSha256",
+    "contractVersion",
+    "currentReleaseStateSha256",
+    "deploymentEnvironmentSha256",
+    "deploymentRoot",
+    "exclusiveResourceV2",
+    "fixtureId",
+    "fixtureRoot",
+    "hostLoopbackOrigin",
+    "hostLoopbackPublicationVerified",
+    "maintenanceListenerConfigured",
+    "migrationExecuted",
+    "networkId",
+    "networkName",
+    "postgresContainerId",
+    "postgresContainerName",
+    "postgresImage",
+    "postgresImageId",
+    "profile",
+    "release",
+    "restoreHandoffSha256",
+    "serverImage",
+    "serverImageId",
+    "startedAt",
+    "volumeDevice",
+    "volumeName",
+    "webContainerId",
+    "webContainerName",
+    "webImage",
+    "webImageId",
+    "webInternalHostHealth",
+    "webInternalIPv4",
+    "webInternalNetworkEndpointId",
+    "webInternalOrigin",
+    "webInternalPort",
+    "webInternalSubnet",
+    "webMapProviderAvailable",
+    "webMapProviderStatus",
+    "webOrdinaryPagePrefetched",
+    "webProductionMountsUsed",
+    "webReadinessPaths",
+    "workerExecuted",
+}
+EXCLUSIVE_HTTP_START_RESOURCE_KEYS = {
+    "lifecycleId",
+    "nativeEligible",
+    "officialTarget",
+    "packets",
+    "parentAdmission",
+    "sourceBinding",
+    "workerIncluded",
+}
+EXCLUSIVE_HTTP_STOP_KEYS = {
+    "contractVersion",
+    "exclusiveResourceV2",
+    "fixtureId",
+    "status",
+    "stoppedAt",
+}
+EXCLUSIVE_HTTP_STOP_RESOURCE_KEYS = {
+    "captureError",
+    "nativeEligible",
+    "officialTarget",
+    "parentCleanup",
+    "terminalPacket",
+    "workerIncluded",
+}
+EXCLUSIVE_HTTP_SOURCE_OUTER_FIELDS = {
+    "candidateCatalogSha256",
+    "captureEpochSha256",
+    "currentReleaseStateSha256",
+    "deploymentEnvironmentSha256",
+    "postgresImage",
+    "postgresImageId",
+    "release",
+    "restoreHandoffSha256",
+    "serverImage",
+    "serverImageId",
+    "webImage",
+    "webImageId",
+}
+EXCLUSIVE_HTTP_SOURCE_BINDING_KEYS = EXCLUSIVE_HTTP_SOURCE_OUTER_FIELDS | {
+    "markerSha256",
+    "producerSourceSha256s",
+}
+EXCLUSIVE_COLD_OPERATIONS = {
+    "application-cache-cold": {
+        1121: "edge.viewer-context",
+        1122: "edge.forecast-observations",
+        1123: "edge.solar-cloud-evidence",
+    },
+    "process-pool-cold": {
+        1124: "page.home",
+        1125: "page.logs",
+        1126: "page.map",
+        1127: "page.forecast",
+        1128: "page.trends",
+        1129: "page.settings",
+        1130: "page.privacy",
+        1131: "api.sites",
+        1132: "api.health",
+        1133: "api.current",
+        1134: "api.daily-precipitation",
+        1135: "api.history-25",
+        1136: "api.forecast-default",
+        1137: "api.forecast-1d",
+        1138: "api.forecast-5d",
+        1139: "api.forecast-10d",
+        1140: "api.forecast-overnight",
+        1141: "api.rain-collection",
+        1142: "api.trends",
+        1143: "api.tides",
+        1144: "edge.viewer-context",
+        1145: "edge.property-sensor-layout",
+        1146: "edge.forecast-adjustment-settings",
+        1147: "edge.widget-forecast-v1",
+        1148: "edge.widget-forecast-v2",
+        1149: "edge.widget-forecast-v3",
+        1150: "edge.forecast-observations",
+        1151: "edge.solar-cloud-evidence",
+    },
+}
 
 
 class FixtureError(RuntimeError):
@@ -105,6 +292,173 @@ def utc_now():
 # hash one byte sequence
 def bytes_sha256(value):
     return hashlib.sha256(value).hexdigest()
+
+
+# encode the stable packet digest independently of transport formatting
+def exclusive_packet_sha256(value):
+    raw = (
+        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        + "\n"
+    ).encode("utf-8")
+    return bytes_sha256(raw)
+
+
+# read one exact root-private staged source without bytecode ambiguity
+def read_exclusive_source(filename):
+    # admit only the closed producer source bundle
+    if filename not in EXCLUSIVE_SOURCE_FILES + EXCLUSIVE_WORKER_SOURCE_FILES:
+        raise FixtureError("exclusive resource source member differs")
+    directory = Path(__file__).resolve().parent
+    require_path(
+        directory, "exclusive source directory", "directory", owner=(0, 0), mode=0o700
+    )
+    require_canonical(directory, "exclusive source directory")
+    cache = directory / "__pycache__"
+    # nested standard source imports must not reuse staged bytecode
+    if sys.pycache_prefix is not None or cache.exists() or cache.is_symlink():
+        raise FixtureError("exclusive resource source must be staged without bytecode")
+    path = directory / filename
+    return read_regular_bytes(
+        path, "exclusive producer source", 1024 * 1024, owner=(0, 0)
+    )
+
+
+# select the exact staged source set for the explicit fixture profile
+def exclusive_source_files(worker_current=False):
+    return EXCLUSIVE_SOURCE_FILES + (
+        EXCLUSIVE_WORKER_SOURCE_FILES if worker_current else ()
+    )
+
+
+# capture one closed bundle of actual staged source bytes
+def exclusive_source_bundle(worker_current=False):
+    bundle = {
+        filename: bytes_sha256(read_exclusive_source(filename))
+        for filename in exclusive_source_files(worker_current)
+    }
+    # bind the staged source receipt to the exact helper bytes already executing
+    if bundle["native-benchmark-retention-extension.py"] != RETENTION_HELPER_SHA256:
+        raise FixtureError("exclusive retention helper source changed after loading")
+    return bundle
+
+
+# admit the same staged producer before a separate lifecycle action
+def validate_exclusive_source_bundle(journal):
+    source_binding = journal.get("exclusiveSourceBinding")
+    expected = (
+        source_binding.get("producerSourceSha256s")
+        if isinstance(source_binding, dict)
+        else None
+    )
+    observed = exclusive_source_bundle(journal.get("exclusiveWorkerCurrent") is True)
+    # reject source changes before any capture or slice cleanup
+    if expected != observed:
+        raise FixtureError("exclusive resource producer source bundle changed")
+    return observed
+
+
+# execute the exact verified bytes of one fixed adjacent helper
+def exclusive_helper(filename, name, expected_sha256):
+    raw = read_exclusive_source(filename)
+    # reject any helper byte changes after bundle admission
+    if bytes_sha256(raw) != expected_sha256:
+        raise FixtureError(f"exclusive resource helper {filename} changed")
+    path = Path(__file__).resolve().with_name(filename)
+    module = types.ModuleType(name)
+    module.__file__ = str(path)
+    sys.dont_write_bytecode = True
+    exec(compile(raw, str(path), "exec"), module.__dict__)  # noqa: S102 - fixed private digest-bound source
+    return module
+
+
+# load disposable parent lifecycle operations
+def exclusive_parent_module(expected_sha256):
+    return exclusive_helper(
+        "native-benchmark-exclusive-parent-slices.py",
+        "native_benchmark_exclusive_parent_slices",
+        expected_sha256,
+    )
+
+
+# load the read-only exclusive resource producer
+def exclusive_resources_module(expected_sha256):
+    return exclusive_helper(
+        "native-benchmark-exclusive-parent-resources.py",
+        "native_benchmark_exclusive_parent_resources",
+        expected_sha256,
+    )
+
+
+# constrain the selected create command to its admitted disposable parent
+def exclusive_create_command(command_args, slice_record, role):
+    # preserve the existing v1 command byte for byte
+    if slice_record is None:
+        return command_args
+    # never accept a caller-selected cgroup path or an existing override
+    if (
+        role not in {"application", "database"}
+        or command_args[:2] != [DOCKER, "create"]
+        or "--cgroup-parent" in command_args
+        or slice_record.get("state") != "active"
+    ):
+        raise FixtureError("exclusive parent create command differs")
+    unit = slice_record["parents"][role]["unit"]
+    return [*command_args[:2], "--cgroup-parent", unit, *command_args[2:]]
+
+
+# lock the exact session directory without creating extra persistent state
+def lock_runtime_session(session_directory):
+    before = require_path(
+        session_directory,
+        "node API session directory",
+        "directory",
+        owner=(0, 0),
+        mode=0o700,
+    )
+    descriptor = os.open(
+        session_directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    )
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        opened = os.fstat(descriptor)
+        current = session_directory.lstat()
+        # reject path replacement and competing lifecycle operations
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino) or (
+            current.st_dev,
+            current.st_ino,
+        ) != (opened.st_dev, opened.st_ino):
+            raise FixtureError("node API runtime session changed during lock")
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+# lock the exact fixture root across every lifecycle action
+def lock_fixture_root(fixture_root):
+    before = require_path(
+        fixture_root,
+        "fixture root",
+        "directory",
+        owner=(0, 0),
+        mode=0o700,
+    )
+    require_canonical(fixture_root, "fixture root")
+    descriptor = os.open(fixture_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        opened = os.fstat(descriptor)
+        current = fixture_root.lstat()
+        # reject replacement of the locked fixture namespace
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino) or (
+            current.st_dev,
+            current.st_ino,
+        ) != (opened.st_dev, opened.st_ino):
+            raise FixtureError("fixture root changed during lock")
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
 
 
 # run one bounded command without a shell
@@ -337,11 +691,29 @@ def validate_restore_handoff(
             handoff["approvedCapExpiresAt"],
             "%Y-%m-%dT%H:%M:%SZ",
         ).replace(tzinfo=timezone.utc)
-    except (TypeError, ValueError) as error:
+        approved_at = datetime.strptime(
+            approval.get("approvedAt"), "%Y-%m-%dT%H:%M:%SZ"
+        ).replace(tzinfo=timezone.utc)
+        effective_expiry = retention_extension.effective_retention_expiry(
+            marker["fixtureId"],
+            fixture_root,
+            marker_sha256,
+            approval_sha256,
+            approved_at,
+            expires_at,
+            runtime_base=RUNTIME_BASE,
+            authority_owner=owner,
+        )
+    except (
+        TypeError,
+        ValueError,
+        retention_extension.RetentionExtensionError,
+    ) as error:
         raise FixtureError("restore handoff expiry is invalid") from error
-    # bind approval identity and current retention authority
+    # bind original approval identity and separately approved retention authority
     if (
-        current >= expires_at
+        current < approved_at
+        or current >= effective_expiry
         or approval.get("schemaVersion") != 1
         or approval.get("kind") != "weather-native-rust-rewrite-storage-approval"
         or approval.get("approvalAuthority") != "ansel"
@@ -1836,6 +2208,8 @@ def resolve_container_resource(resource, marker, expected_role, command=run_comm
         "node-baseline-api": "api",
         "node-baseline-postgres": "postgres",
         "node-baseline-web": "web",
+        "node-baseline-worker": "worker",
+        "node-baseline-worker-cassette": "cassette",
     }
     suffix = role_suffixes.get(expected_role)
     # reject every role outside the fixed lifecycle set
@@ -2028,6 +2402,1289 @@ def cleanup_runtime(journal, marker, command=run_command):
     return errors
 
 
+# clean child containers before releasing any exclusive parent ownership
+def cleanup_exclusive_runtime(journal, marker, journal_path, command=run_command):
+    # remove the journaled one-shot worker and harness before their upstreams
+    if journal.get("exclusiveWorkerCurrent") is True:
+        try:
+            cleanup_worker_child(journal, marker, "worker", journal_path, command)
+            cleanup_worker_child(journal, marker, "cassette", journal_path, command)
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            return [f"exclusive worker cleanup: {error}"]
+    errors = cleanup_runtime(journal, marker, command)
+    # preserve all slice identities when any child cleanup is uncertain
+    if not errors and "exclusiveParentSlices" in journal:
+        try:
+            expected = journal.get("exclusiveSourceBinding", {}).get(
+                "producerSourceSha256s", {}
+            )
+            exclusive_parent_module(
+                expected.get("native-benchmark-exclusive-parent-slices.py")
+            ).cleanup_slices(
+                marker["fixtureId"],
+                journal,
+                # persist each parent cleanup transition before proceeding
+                lambda: replace_private_json(journal_path, journal),
+                command,
+            )
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            errors.append(f"exclusive parent cleanup: {error}")
+    return errors
+
+
+# query exact deterministic container identities without mutating anything
+def worker_container_matches(filter_value, command):
+    output = (
+        command(
+            [
+                DOCKER,
+                "container",
+                "ls",
+                "--all",
+                "--quiet",
+                "--no-trunc",
+                "--filter",
+                filter_value,
+            ],
+            timeout=30,
+        )
+        .stdout.decode("ascii", errors="strict")
+        .splitlines()
+    )
+    # reject ambiguous or malformed container identities
+    if len(output) > 1 or any(
+        re.fullmatch(r"[0-9a-f]{64}", value) is None for value in output
+    ):
+        raise FixtureError("exclusive worker container lookup is ambiguous")
+    return output
+
+
+# remove one journaled ephemeral container with crash-safe absence reconciliation
+def cleanup_worker_child(journal, marker, suffix, journal_path, command):
+    role = {
+        "worker": "node-baseline-worker",
+        "cassette": "node-baseline-worker-cassette",
+    }.get(suffix)
+    # allow only the closed disposable worker child roles
+    if role is None:
+        raise FixtureError("exclusive worker cleanup role differs")
+    resources = journal["resources"]
+    resource = resources.get(suffix)
+    # no mutation is needed for a never-entered or already reconciled child
+    if resource is None:
+        return
+    name = f"weather-native-{marker['fixtureId']}-{suffix}"
+    if resource.get("state") == "removing":
+        # verify a persisted removal record before admitting absence
+        if (
+            set(resource) != {"state", "name", "imageId", "labels", "role", "id"}
+            or resource.get("name") != name
+            or resource.get("role") != role
+            or resource.get("labels") != fixture_labels(marker, role)
+            or IMAGE_ID_RE.fullmatch(resource.get("imageId", "")) is None
+            or re.fullmatch(r"[0-9a-f]{64}", resource.get("id", "")) is None
+        ):
+            raise FixtureError("exclusive worker removal record differs")
+        container_id = resource["id"]
+    else:
+        container_id = resolve_container_resource(resource, marker, role, command)
+        # reconcile a never-created planned child
+        if container_id is None:
+            del resources[suffix]
+            replace_private_json(journal_path, journal)
+            return
+        resource = {**resource, "id": container_id, "state": "removing"}
+        resources[suffix] = resource
+        replace_private_json(journal_path, journal)
+    by_name = worker_container_matches(f"name=^/{name}$", command)
+    by_id = worker_container_matches(f"id={container_id}", command)
+    # refuse a replaced name or inconsistent absence
+    if by_name != by_id or (by_id and by_id != [container_id]):
+        raise FixtureError("exclusive worker removal identity changed")
+    # remove only the exact present journal-owned child
+    if by_id:
+        remove_container(
+            container_id, name, marker, resource["imageId"], role, 0, command
+        )
+        # verify both immutable and deterministic names are truly absent
+        if worker_container_matches(
+            f"name=^/{name}$", command
+        ) or worker_container_matches(f"id={container_id}", command):
+            raise FixtureError("exclusive worker container remained after removal")
+    del resources[suffix]
+    replace_private_json(journal_path, journal)
+
+
+# bind each resource capture to the current owned fixture container identity
+def exclusive_container_records(journal, marker, phase, command):
+    resources = journal["resources"]
+    roles = ("postgres", "api", "web")
+    # include the ephemeral worker only at its explicit observed-running boundary
+    if phase == "worker-running":
+        roles += ("worker",)
+    # opening must precede every container creation
+    if phase == "opening":
+        if any(role in resources for role in roles):
+            raise FixtureError("exclusive opening must precede all fixture containers")
+        return {}
+    records = {}
+    # capture only the three admitted v2 read-only fixture roles
+    for role in roles:
+        resource = resources.get(role)
+        label_role = f"node-baseline-{role}"
+        expected_name = f"weather-native-{marker['fixtureId']}-{role}"
+        # reject partial ownership and arbitrary resource identities
+        if (
+            not isinstance(resource, dict)
+            or resource.get("state") != "created"
+            or resource.get("role") != label_role
+            or resource.get("name") != expected_name
+            or resource.get("labels") != fixture_labels(marker, label_role)
+            or not isinstance(resource.get("id"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", resource["id"]) is None
+            or not isinstance(resource.get("imageId"), str)
+            or IMAGE_ID_RE.fullmatch(resource["imageId"]) is None
+        ):
+            raise FixtureError(f"exclusive resource capture lacks owned {role}")
+        records[role] = inspect_container(
+            resource["id"],
+            expected_name,
+            marker,
+            resource["imageId"],
+            label_role,
+            command,
+        )
+    return records
+
+
+# verify the exact retained prior packet rather than trusting journal indexes
+def validate_exclusive_packet_chain(
+    chain, fixture_id, lifecycle_id, source_binding_sha256
+):
+    # admit only one packet and its canonical content identity
+    if not isinstance(chain, dict) or set(chain) != {"lastPacket", "lastPacketSha256"}:
+        raise FixtureError("exclusive resource packet chain differs")
+    packet = chain["lastPacket"]
+    packet_sha256 = chain["lastPacketSha256"]
+    # reject any shape or digest drift before deriving chronology
+    if (
+        not isinstance(packet, dict)
+        or set(packet)
+        != {
+            "contractVersion",
+            "fixtureId",
+            "lifecycleId",
+            "nativeEligible",
+            "officialTarget",
+            "ordinal",
+            "phase",
+            "previousPacketSha256",
+            "sourceBindingSha256",
+            "wave",
+        }
+        or not isinstance(packet_sha256, str)
+        or SHA256_RE.fullmatch(packet_sha256) is None
+        or exclusive_packet_sha256(packet) != packet_sha256
+        or packet["contractVersion"] != EXCLUSIVE_PACKET_VERSION
+        or packet["fixtureId"] != fixture_id
+        or packet["lifecycleId"] != lifecycle_id
+        or packet["nativeEligible"] is not False
+        or packet["officialTarget"] is not None
+        or not isinstance(packet["phase"], str)
+        or type(packet["ordinal"]) is not int
+        or not 0 <= packet["ordinal"] < MAX_EXCLUSIVE_WAVES
+        or not isinstance(packet["wave"], dict)
+        or packet["wave"].get("phase") != packet["phase"]
+    ):
+        raise FixtureError("exclusive resource packet chain differs")
+    phase = packet["phase"]
+    ordinal = packet["ordinal"]
+    predecessor = packet["previousPacketSha256"]
+    # require the fixed initial and later ordinal/predecessor relationships
+    if not (
+        (phase == "opening" and ordinal == 0 and predecessor is None)
+        or (
+            isinstance(predecessor, str)
+            and SHA256_RE.fullmatch(predecessor) is not None
+            and (
+                (phase == "ready" and ordinal == 1)
+                or (
+                    phase in {"workload", "worker-running", "post-worker", "terminal"}
+                    and ordinal >= 2
+                )
+            )
+        )
+    ):
+        raise FixtureError("exclusive resource packet phase differs")
+    # preserve the exact opening source binding for the entire resource chain
+    if packet["sourceBindingSha256"] != source_binding_sha256:
+        raise FixtureError("exclusive resource source binding changed")
+    return packet, packet_sha256
+
+
+# validate an entire retained packet chain against separately supplied source identities
+def validate_exclusive_packet_transcript(
+    packets,
+    fixture_id,
+    lifecycle_id,
+    source_binding,
+    expected_phases,
+    *,
+    worker_current,
+):
+    expected_sources = (
+        source_binding.get("producerSourceSha256s")
+        if isinstance(source_binding, dict)
+        else None
+    )
+    # reject missing or widened producer identity before deriving packet digests
+    if (
+        not isinstance(expected_sources, dict)
+        or set(expected_sources) != set(exclusive_source_files(worker_current))
+        or any(
+            not isinstance(value, str) or SHA256_RE.fullmatch(value) is None
+            for value in expected_sources.values()
+        )
+        or not isinstance(packets, list)
+        or not 2 <= len(packets) <= MAX_EXCLUSIVE_WAVES
+        or len(packets) != len(expected_phases)
+    ):
+        raise FixtureError("exclusive resource transcript envelope differs")
+    source_sha256 = exclusive_packet_sha256(source_binding)
+    collector_bindings = {
+        "exclusiveCollectorSha256": expected_sources[
+            "native-benchmark-exclusive-parent-resources.py"
+        ],
+        "ambientPrimitiveSha256": expected_sources[
+            "native-benchmark-service-resources.py"
+        ],
+        "liveObservationHelperSha256": expected_sources[
+            "native-benchmark-live-observation.py"
+        ],
+    }
+    previous_sha256 = None
+    waves = []
+    # bind every consecutive packet and raw wave to the same independent source
+    for ordinal, (item, phase) in enumerate(zip(packets, expected_phases, strict=True)):
+        if not isinstance(item, dict) or set(item) != {"packet", "packetSha256"}:
+            raise FixtureError("exclusive resource transcript packet differs")
+        packet, digest = validate_exclusive_packet_chain(
+            {"lastPacket": item["packet"], "lastPacketSha256": item["packetSha256"]},
+            fixture_id,
+            lifecycle_id,
+            source_sha256,
+        )
+        wave = packet["wave"]
+        # reject rehashed discontinuities and cross-fixture or collector substitutions
+        if (
+            packet["ordinal"] != ordinal
+            or packet["phase"] != phase
+            or packet["previousPacketSha256"] != previous_sha256
+            or wave.get("fixtureId") != fixture_id
+            or wave.get("lifecycleId") != lifecycle_id
+            or wave.get("collectorBindings") != collector_bindings
+            or not isinstance(wave.get("authority"), dict)
+            or wave["authority"].get("physicalCapture") is not True
+        ):
+            raise FixtureError("exclusive resource transcript continuity differs")
+        waves.append(wave)
+        previous_sha256 = digest
+    return waves
+
+
+# reject duplicate object members while decoding retained controller output
+def _exclusive_raw_object(pairs):
+    value = {}
+    # retain every member exactly once
+    for key, member in pairs:
+        if key in value:
+            raise FixtureError(
+                "exclusive HTTP raw output contains duplicate JSON members"
+            )
+        value[key] = member
+    return value
+
+
+# reject JavaScript-style nonfinite constants accepted by Python's JSON decoder
+def _exclusive_raw_constant(_value):
+    raise FixtureError("exclusive HTTP raw output contains a nonfinite number")
+
+
+# reject finite-overflow floats that do not use an explicit JSON constant token
+def _require_exclusive_raw_finite(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        raise FixtureError("exclusive HTTP raw output contains a nonfinite number")
+    if isinstance(value, list):
+        # inspect every array member recursively
+        for member in value:
+            _require_exclusive_raw_finite(member)
+    elif isinstance(value, dict):
+        # inspect every object value recursively
+        for member in value.values():
+            _require_exclusive_raw_finite(member)
+
+
+# recognize the exact second-resolution UTC format emitted by start and stop
+def _exclusive_raw_timestamp(value):
+    if (
+        not isinstance(value, str)
+        or re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value
+        )
+        is None
+    ):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.strftime("%Y-%m-%dT%H:%M:%SZ") == value else None
+
+
+# validate the fixed installed-source record bound before the first raw packet
+def _validate_exclusive_http_source_binding(value):
+    digest_fields = {
+        "candidateCatalogSha256",
+        "captureEpochSha256",
+        "currentReleaseStateSha256",
+        "deploymentEnvironmentSha256",
+        "markerSha256",
+        "restoreHandoffSha256",
+    }
+    return (
+        isinstance(value, dict)
+        and set(value) == EXCLUSIVE_HTTP_SOURCE_BINDING_KEYS
+        and all(
+            isinstance(value.get(field), str)
+            and SHA256_RE.fullmatch(value[field]) is not None
+            for field in digest_fields
+        )
+        and isinstance(value.get("release"), str)
+        and RELEASE_RE.fullmatch(value["release"]) is not None
+        and all(
+            isinstance(value.get(field), str)
+            and IMAGE_REFERENCE_RE.fullmatch(value[field]) is not None
+            for field in ("postgresImage", "serverImage", "webImage")
+        )
+        and all(
+            isinstance(value.get(field), str)
+            and IMAGE_ID_RE.fullmatch(value[field]) is not None
+            for field in ("postgresImageId", "serverImageId", "webImageId")
+        )
+    )
+
+
+# decode one exact controller stdout document and preserve its producer formatting
+def _parse_exclusive_raw_output(raw, expected_sha256, *, indented):
+    if (
+        type(raw) is not bytes
+        or not 0 < len(raw) <= MAX_EXCLUSIVE_RAW_OUTPUT_BYTES
+        or not isinstance(expected_sha256, str)
+        or SHA256_RE.fullmatch(expected_sha256) is None
+        or bytes_sha256(raw) != expected_sha256
+    ):
+        raise FixtureError("exclusive HTTP raw output identity differs")
+    try:
+        text = raw.decode("utf-8", errors="strict")
+        value = json.loads(
+            text,
+            object_pairs_hook=_exclusive_raw_object,
+            parse_constant=_exclusive_raw_constant,
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
+        raise FixtureError("exclusive HTTP raw output is not exact JSON") from error
+    try:
+        _require_exclusive_raw_finite(value)
+        # match actual start/sample pretty output or compact stop output byte for byte
+        expected = (
+            json.dumps(value, sort_keys=True, indent=2)
+            if indented
+            else json.dumps(value, sort_keys=True)
+        ) + "\n"
+    except RecursionError as error:
+        raise FixtureError(
+            "exclusive HTTP raw output nesting exceeds its bound"
+        ) from error
+    if text != expected:
+        raise FixtureError("exclusive HTTP raw output encoding differs")
+    return value
+
+
+# replay a complete ordinary HTTP lifecycle without issuing requests or reading counters
+def validate_exclusive_http_transcript(
+    packets,
+    fixture_id,
+    lifecycle_id,
+    source_binding,
+    *,
+    parent_admission=None,
+    parent_cleanup=None,
+):
+    # require terminal custody and leave no room for omitted initial boundaries
+    if not isinstance(packets, list) or not 3 <= len(packets) <= MAX_EXCLUSIVE_WAVES:
+        raise FixtureError("exclusive HTTP resource transcript count differs")
+    phases = ["opening", "ready", *(["workload"] * (len(packets) - 3)), "terminal"]
+    waves = validate_exclusive_packet_transcript(
+        packets, fixture_id, lifecycle_id, source_binding, phases, worker_current=False
+    )
+    # load only the exact staged producer bundle bound by the retained transcript
+    bundle = validate_exclusive_source_bundle(
+        {"exclusiveSourceBinding": source_binding}
+    )
+    producer = exclusive_resources_module(
+        bundle["native-benchmark-exclusive-parent-resources.py"]
+    )
+    # require opening and cleanup custody together when externally retained raw output is supplied
+    if (parent_admission is None) != (parent_cleanup is None):
+        raise FixtureError("exclusive HTTP parent lifecycle custody is incomplete")
+    if parent_admission is not None:
+        active = producer.validate_removed_slice_record(
+            parent_admission, parent_cleanup
+        )
+        active_sha256 = producer.canonical_sha256(active)
+        # bind every raw counter wave to the exact pre-start active parent record
+        if any(wave.get("sliceRecordSha256") != active_sha256 for wave in waves):
+            raise FixtureError("exclusive HTTP resource slice identity differs")
+    return producer.validate_wave_sequence(
+        waves[0], waves[1], waves[-1], workload_waves=waves[2:-1]
+    )
+
+
+# validate one exact raw API-plus-web start document without changing runtime state
+def _validate_exclusive_http_raw_start(start, fixture_id, lifecycle_id, source_binding):
+    if not isinstance(start, dict) or set(start) != EXCLUSIVE_HTTP_START_KEYS:
+        raise FixtureError("exclusive HTTP raw start schema differs")
+    start_resource = start.get("exclusiveResourceV2")
+    # require the complete non-worker pre-traffic handoff
+    if (
+        start.get("contractVersion") != SESSION_KIND
+        or start.get("fixtureId") != fixture_id
+        or start.get("profile") != PROFILE_API_WEB
+        or start.get("hostLoopbackPublicationVerified") is not False
+        or start.get("maintenanceListenerConfigured") is not False
+        or start.get("migrationExecuted") is not False
+        or start.get("workerExecuted") is not False
+        or start.get("webMapProviderAvailable") is not False
+        or start.get("webMapProviderStatus") != "unavailable-no-credentials-or-egress"
+        or start.get("webOrdinaryPagePrefetched") is not False
+        or start.get("webProductionMountsUsed") is not False
+        or start.get("webReadinessPaths") != ["/api/v1/health"]
+        or _exclusive_raw_timestamp(start.get("startedAt")) is None
+        or not isinstance(start_resource, dict)
+        or set(start_resource) != EXCLUSIVE_HTTP_START_RESOURCE_KEYS
+        or start_resource.get("lifecycleId") != lifecycle_id
+        or start_resource.get("nativeEligible") is not False
+        or start_resource.get("officialTarget") is not None
+        or start_resource.get("workerIncluded") is not False
+        or start_resource.get("sourceBinding") != source_binding
+        or not isinstance(start_resource.get("parentAdmission"), dict)
+        or start_resource["parentAdmission"].get("state") != "active"
+        or not isinstance(start_resource.get("packets"), list)
+        or len(start_resource["packets"]) != 2
+    ):
+        raise FixtureError("exclusive HTTP raw start authority differs")
+    # bind every duplicated installed-source identity to its independent owner
+    for field in EXCLUSIVE_HTTP_SOURCE_OUTER_FIELDS:
+        if start.get(field) != source_binding.get(field):
+            raise FixtureError("exclusive HTTP raw start source identity differs")
+    return start_resource
+
+
+# bind separately captured raw start/sample/stop output to one closed ordinary lifecycle
+def validate_exclusive_http_raw_outputs(
+    raw_outputs,
+    expected_raw_sha256s,
+    fixture_id,
+    lifecycle_id,
+    source_binding,
+):
+    if (
+        not isinstance(raw_outputs, (list, tuple))
+        or not isinstance(expected_raw_sha256s, (list, tuple))
+        or not 2 <= len(raw_outputs) <= MAX_EXCLUSIVE_WAVES - 1
+        or len(raw_outputs) != len(expected_raw_sha256s)
+        or any(type(raw) is not bytes for raw in raw_outputs)
+        or any(
+            not isinstance(digest, str) or SHA256_RE.fullmatch(digest) is None
+            for digest in expected_raw_sha256s
+        )
+        or sum(len(raw) for raw in raw_outputs) > MAX_EXCLUSIVE_RAW_OUTPUT_TOTAL_BYTES
+        or not _validate_exclusive_http_source_binding(source_binding)
+        or not isinstance(fixture_id, str)
+        or FIXTURE_ID_RE.fullmatch(fixture_id) is None
+        or not isinstance(lifecycle_id, str)
+        or re.fullmatch(re.escape(fixture_id) + r":[0-9a-f]{32}", lifecycle_id) is None
+    ):
+        raise FixtureError("exclusive HTTP raw output sequence differs")
+    # require independent source identities for every distinct controller output
+    if len(set(expected_raw_sha256s)) != len(expected_raw_sha256s) or len(
+        set(raw_outputs)
+    ) != len(raw_outputs):
+        raise FixtureError("exclusive HTTP raw output sequence contains duplicates")
+    documents = [
+        # start and samples use pretty output while stop is one compact line
+        _parse_exclusive_raw_output(raw, digest, indented=index < len(raw_outputs) - 1)
+        for index, (raw, digest) in enumerate(
+            zip(raw_outputs, expected_raw_sha256s, strict=True)
+        )
+    ]
+    start = documents[0]
+    stop = documents[-1]
+    start_resource = _validate_exclusive_http_raw_start(
+        start, fixture_id, lifecycle_id, source_binding
+    )
+    if not isinstance(stop, dict) or set(stop) != EXCLUSIVE_HTTP_STOP_KEYS:
+        raise FixtureError("exclusive HTTP raw stop schema differs")
+    stop_resource = stop.get("exclusiveResourceV2")
+    if (
+        stop.get("contractVersion") != SESSION_KIND
+        or stop.get("fixtureId") != fixture_id
+        or stop.get("status") != "stopped"
+        or _exclusive_raw_timestamp(stop.get("stoppedAt")) is None
+        or not isinstance(stop_resource, dict)
+        or set(stop_resource) != EXCLUSIVE_HTTP_STOP_RESOURCE_KEYS
+        or stop_resource.get("captureError") is not None
+        or stop_resource.get("nativeEligible") is not False
+        or stop_resource.get("officialTarget") is not None
+        or stop_resource.get("workerIncluded") is not False
+        or not isinstance(stop_resource.get("parentCleanup"), dict)
+        or stop_resource["parentCleanup"].get("state") != "removed"
+        or not isinstance(stop_resource.get("terminalPacket"), dict)
+    ):
+        raise FixtureError("exclusive HTTP raw stop authority differs")
+    packets = [
+        *start_resource["packets"],
+        *documents[1:-1],
+        stop_resource["terminalPacket"],
+    ]
+    resource_sequence = validate_exclusive_http_transcript(
+        packets,
+        fixture_id,
+        lifecycle_id,
+        source_binding,
+        parent_admission=start_resource["parentAdmission"],
+        parent_cleanup=stop_resource["parentCleanup"],
+    )
+    authority = (
+        resource_sequence.get("authority")
+        if isinstance(resource_sequence, dict)
+        else None
+    )
+    if (
+        not isinstance(authority, dict)
+        or authority.get("nativeEligible") is not False
+        or authority.get("promotable") is not False
+    ):
+        raise FixtureError("exclusive HTTP raw resource authority is promotable")
+    try:
+        ready_closed = datetime.fromisoformat(
+            packets[1]["packet"]["wave"]["closed"]["utc"]
+        )
+        terminal_closed = datetime.fromisoformat(
+            packets[-1]["packet"]["wave"]["closed"]["utc"]
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise FixtureError("exclusive HTTP raw output clock custody differs") from error
+    started_at = _exclusive_raw_timestamp(start["startedAt"])
+    stopped_at = _exclusive_raw_timestamp(stop["stoppedAt"])
+    # start/stop seconds may truncate subsecond resource clocks but never cross seconds
+    if not (
+        ready_closed.tzinfo is not None
+        and terminal_closed.tzinfo is not None
+        and ready_closed.replace(microsecond=0) <= started_at <= stopped_at
+        and started_at <= terminal_closed.replace(microsecond=0)
+        and terminal_closed.replace(microsecond=0) <= stopped_at
+    ):
+        raise FixtureError("exclusive HTTP raw output chronology differs")
+    return {
+        "contractVersion": EXCLUSIVE_HTTP_RAW_CUSTODY_VERSION,
+        "fixtureId": fixture_id,
+        "lifecycleId": lifecycle_id,
+        "nativeEligible": False,
+        "officialTarget": None,
+        "rawOutputSha256s": list(expected_raw_sha256s),
+        "resourceSequence": resource_sequence,
+        "sourceBindingSha256": exclusive_packet_sha256(source_binding),
+    }
+
+
+# parse one canonical source attempt from the closed v4 cold schedule
+def _exclusive_prestart_attempt(attempt_id, stratum):
+    match = (
+        re.fullmatch(
+            r"planned-functional-v4-r2:run-slot-(0[1-5]):([0-9]{4}):"
+            r"([a-z0-9.-]+):(application-cache-cold|process-pool-cold)",
+            attempt_id,
+        )
+        if isinstance(attempt_id, str)
+        else None
+    )
+    # reject aliases and cross-stratum operation identities
+    if (
+        stratum not in EXCLUSIVE_COLD_OPERATIONS
+        or match is None
+        or match.group(4) != stratum
+        or EXCLUSIVE_COLD_OPERATIONS[stratum].get(int(match.group(2))) != match.group(3)
+    ):
+        raise FixtureError("exclusive HTTP prestart attempt identity differs")
+    return match.group(3)
+
+
+# parse one physical UTC observation without accepting a naive clock
+def _exclusive_observed_timestamp(value, label):
+    if not isinstance(value, str):
+        raise FixtureError(f"{label} timestamp differs")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise FixtureError(f"{label} timestamp differs") from error
+    # require a real UTC instant rather than a local or offset observation
+    if parsed.tzinfo is None or parsed.utcoffset() != timezone.utc.utcoffset(parsed):
+        raise FixtureError(f"{label} timestamp differs")
+    return parsed
+
+
+# render one JavaScript-canonical millisecond UTC timestamp
+def _exclusive_javascript_timestamp(value):
+    return (
+        value.astimezone(timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
+
+
+# recognize only the private IPv4 ranges admitted by the JS tunnel client
+def _exclusive_private_bridge_ipv4(value):
+    if not isinstance(value, ipaddress.IPv4Address):
+        return False
+    octets = value.packed
+    return (
+        octets[0] == 10
+        or (octets[0] == 172 and 16 <= octets[1] <= 31)
+        or (octets[0] == 192 and octets[1] == 168)
+    )
+
+
+# observe both current direct endpoints without issuing application traffic
+def _exclusive_prestart_endpoints(records, start, fixture_id, command):
+    network_record = inspect_network(
+        start["networkId"], start["networkName"], fixture_id, command
+    )
+    network_members = {
+        start["apiContainerId"]: start["apiContainerName"],
+        start["postgresContainerId"]: start["postgresContainerName"],
+        start["webContainerId"]: start["webContainerName"],
+    }
+    current = {
+        "api": validate_internal_endpoint(
+            records["api"],
+            start["apiContainerId"],
+            start["apiContainerName"],
+            3001,
+            network_record,
+            start["networkId"],
+            start["networkName"],
+            network_members,
+            required_alias="api",
+        ),
+        "web": validate_internal_endpoint(
+            records["web"],
+            start["webContainerId"],
+            start["webContainerName"],
+            3000,
+            network_record,
+            start["networkId"],
+            start["networkName"],
+            network_members,
+        ),
+    }
+    # require both retained direct endpoints to equal current Docker state
+    for endpoint_role, endpoint in current.items():
+        if endpoint != {
+            "endpointId": start[f"{endpoint_role}InternalNetworkEndpointId"],
+            "ipv4": start[f"{endpoint_role}InternalIPv4"],
+            "port": start[f"{endpoint_role}InternalPort"],
+            "subnet": start[f"{endpoint_role}InternalSubnet"],
+        }:
+            raise FixtureError(
+                f"exclusive HTTP prestart {endpoint_role} endpoint differs"
+            )
+    return current
+
+
+# locate one exact prestart session while its fixture-root lock is held
+def _exclusive_prestart_session(
+    fixture_root, fixture_base, runtime_base, start, source_binding
+):
+    marker, marker_sha256 = validate_marker(fixture_root, fixture_base=fixture_base)
+    # bind the retained output to the currently locked fixture root
+    if (
+        start.get("fixtureRoot") != str(fixture_root)
+        or source_binding.get("markerSha256") != marker_sha256
+    ):
+        raise FixtureError("exclusive HTTP prestart fixture source differs")
+    runtime_root = runtime_base / f"weather-native-benchmark-{fixture_root.name}"
+    require_path(
+        runtime_root,
+        "fixture runtime root",
+        "directory",
+        owner=(0, 0),
+        mode=0o700,
+    )
+    require_canonical(runtime_root, "fixture runtime root")
+    session_directory = runtime_root / SESSION_DIRECTORY_NAME
+    require_path(
+        session_directory,
+        "node API session directory",
+        "directory",
+        owner=(0, 0),
+        mode=0o700,
+    )
+    return marker, session_directory
+
+
+# project one independently retained live pre-traffic handoff without mutation
+def validate_exclusive_http_prestart_raw(
+    raw_start,
+    expected_raw_sha256,
+    fixture_id,
+    lifecycle_id,
+    source_binding,
+    attempt_id,
+    stratum,
+    source_receipt_sha256,
+    *,
+    command=run_command,
+    fixture_base=FIXTURE_BASE,
+    runtime_base=RUNTIME_BASE,
+):
+    operation_id = _exclusive_prestart_attempt(attempt_id, stratum)
+    # reject unbound source or lifecycle identities before reading live state
+    if (
+        not _validate_exclusive_http_source_binding(source_binding)
+        or not isinstance(fixture_id, str)
+        or FIXTURE_ID_RE.fullmatch(fixture_id) is None
+        or not isinstance(lifecycle_id, str)
+        or re.fullmatch(re.escape(fixture_id) + r":[0-9a-f]{32}", lifecycle_id) is None
+        or not isinstance(source_receipt_sha256, str)
+        or SHA256_RE.fullmatch(source_receipt_sha256) is None
+    ):
+        raise FixtureError("exclusive HTTP prestart source identity differs")
+    start = _parse_exclusive_raw_output(raw_start, expected_raw_sha256, indented=True)
+    start_resource = _validate_exclusive_http_raw_start(
+        start, fixture_id, lifecycle_id, source_binding
+    )
+    packets = start_resource["packets"]
+    waves = validate_exclusive_packet_transcript(
+        packets,
+        fixture_id,
+        lifecycle_id,
+        source_binding,
+        ("opening", "ready"),
+        worker_current=False,
+    )
+    fixture_base = Path(fixture_base)
+    runtime_base = Path(runtime_base)
+    fixture_root = fixture_base / fixture_id
+    fixture_lock_descriptor = lock_fixture_root(fixture_root)
+    try:
+        marker, session_directory = _exclusive_prestart_session(
+            fixture_root, fixture_base, runtime_base, start, source_binding
+        )
+        session_lock_descriptor = lock_runtime_session(session_directory)
+    except BaseException:
+        os.close(fixture_lock_descriptor)
+        raise
+    try:
+        handoff_path = session_directory / HANDOFF_NAME
+        require_path(
+            handoff_path,
+            "node API handoff",
+            "file",
+            owner=(0, 0),
+            mode=0o600,
+        )
+        current_handoff_raw = read_regular_bytes(
+            handoff_path,
+            "node API handoff",
+            MAX_EXCLUSIVE_RAW_OUTPUT_BYTES,
+            owner=(0, 0),
+        )
+        # require the independently retained bytes to equal the live locked handoff
+        if current_handoff_raw != raw_start:
+            raise FixtureError("exclusive HTTP prestart live handoff differs")
+        journal, journal_sha256 = read_json(
+            session_directory / JOURNAL_NAME,
+            "node API lifecycle journal",
+            maximum_bytes=MAX_EXCLUSIVE_JOURNAL_BYTES,
+            owner=(0, 0),
+            mode=0o600,
+        )
+        expected_journal_keys = {
+            "contractVersion",
+            "exclusiveParentSlices",
+            "exclusiveResourceChain",
+            "exclusiveResourceV2",
+            "exclusiveSourceBinding",
+            "fixtureId",
+            "fixtureRoot",
+            "profile",
+            "resources",
+            "state",
+        }
+        # require the exact untouched opening-to-ready journal state
+        if (
+            set(journal) != expected_journal_keys
+            or journal.get("contractVersion") != SESSION_KIND
+            or journal.get("fixtureId") != fixture_id
+            or journal.get("fixtureRoot") != str(fixture_root)
+            or journal.get("profile") != PROFILE_API_WEB
+            or journal.get("state") != "running"
+            or journal.get("exclusiveResourceV2") is not True
+            or journal.get("exclusiveSourceBinding") != source_binding
+            or journal.get("exclusiveParentSlices") != start_resource["parentAdmission"]
+            or journal.get("exclusiveResourceChain")
+            != {
+                "lastPacket": packets[1]["packet"],
+                "lastPacketSha256": packets[1]["packetSha256"],
+            }
+            or not isinstance(journal.get("resources"), dict)
+            or set(journal["resources"]) != {"api", "network", "postgres", "web"}
+        ):
+            raise FixtureError("exclusive HTTP prestart live journal differs")
+        network_resource = journal["resources"]["network"]
+        # bind the exact deterministic network before deriving cleanup authority
+        if (
+            not isinstance(network_resource, dict)
+            or set(network_resource) != {"id", "labels", "name", "role", "state"}
+            or network_resource.get("id") != start.get("networkId")
+            or network_resource.get("name") != start.get("networkName")
+            or network_resource.get("role") != "node-baseline-network"
+            or network_resource.get("state") != "created"
+            or network_resource.get("labels")
+            != fixture_labels(marker, "node-baseline-network")
+        ):
+            raise FixtureError("exclusive HTTP prestart network identity differs")
+        expected_sources = validate_exclusive_source_bundle(journal)
+        # retain only the exact staged producer admitted by the raw source binding
+        if expected_sources != source_binding["producerSourceSha256s"]:
+            raise FixtureError("exclusive HTTP prestart staged source differs")
+        producer = exclusive_resources_module(
+            expected_sources["native-benchmark-exclusive-parent-resources.py"]
+        )
+        try:
+            active_parent = producer.validate_slice_record(
+                start_resource["parentAdmission"]
+            )
+            slice_record_sha256 = producer.canonical_sha256(active_parent)
+            producer.validate_wave_pair(waves[0], waves[1])
+        except (RuntimeError, ValueError, OSError) as error:
+            raise FixtureError(
+                "exclusive HTTP prestart physical source differs"
+            ) from error
+        # bind both packets to the same current active parent identity
+        if active_parent != journal["exclusiveParentSlices"] or any(
+            wave.get("sliceRecordSha256") != slice_record_sha256 for wave in waves
+        ):
+            raise FixtureError("exclusive HTTP prestart active parent differs")
+        records = exclusive_container_records(journal, marker, "ready", command)
+        ready_bindings = waves[1].get("containers")
+        # require the physical producer's exact current API web and database bindings
+        if not isinstance(ready_bindings, dict) or set(ready_bindings) != {
+            "api",
+            "postgres",
+            "web",
+        }:
+            raise FixtureError("exclusive HTTP prestart ready bindings differ")
+        current_endpoints = _exclusive_prestart_endpoints(
+            records, start, fixture_id, command
+        )
+        started_times = {}
+        process_roles = {}
+        container_runtime_identities = {}
+        role_fields = {
+            "api": ("apiContainerId", "apiContainerName", "serverImageId"),
+            "postgres": (
+                "postgresContainerId",
+                "postgresContainerName",
+                "postgresImageId",
+            ),
+            "web": ("webContainerId", "webContainerName", "webImageId"),
+        }
+        # inspect every immutable role without retaining the full Docker record
+        for role in ("api", "postgres", "web"):
+            id_field, name_field, image_field = role_fields[role]
+            record = records[role]
+            state = record.get("State") if isinstance(record, dict) else None
+            if (
+                record.get("Id") != start.get(id_field)
+                or record.get("Name") != f"/{start.get(name_field)}"
+                or record.get("Image") != start.get(image_field)
+                or not isinstance(state, dict)
+                or state.get("Running") is not True
+                or type(state.get("Pid")) is not int
+                or state["Pid"] <= 0
+            ):
+                raise FixtureError(
+                    f"exclusive HTTP prestart {role} container identity differs"
+                )
+            started = _exclusive_observed_timestamp(
+                state.get("StartedAt"), f"exclusive HTTP prestart {role}"
+            )
+            started_times[role] = started
+            container_runtime_identities[role] = {
+                "containerId": record["Id"],
+                "imageId": record["Image"],
+                "name": start[name_field],
+                "pid": state["Pid"],
+                "running": True,
+                "startedAt": _exclusive_javascript_timestamp(started),
+            }
+        try:
+            current_wave = producer.capture_wave(
+                active_parent, records, "workload", command
+            )
+            producer.validate_wave_pair(waves[1], current_wave)
+            current_wave_sha256 = producer.canonical_sha256(current_wave)
+        except (RuntimeError, ValueError, OSError, KeyError) as error:
+            raise FixtureError(
+                "exclusive HTTP prestart current parent topology differs"
+            ) from error
+        current_bindings = current_wave.get("containers")
+        # retain only the staged producer's fully validated current bindings
+        if (
+            current_wave.get("phase") != "workload"
+            or not isinstance(current_bindings, dict)
+            or current_bindings != ready_bindings
+        ):
+            raise FixtureError(
+                "exclusive HTTP prestart current container bindings differ"
+            )
+        later_records = exclusive_container_records(journal, marker, "ready", command)
+        later_endpoints = _exclusive_prestart_endpoints(
+            later_records, start, fixture_id, command
+        )
+        later_runtime_identities = {}
+        # bracket the physical observation with the same immutable live processes
+        for role in ("api", "postgres", "web"):
+            later_record = later_records[role]
+            later_state = later_record.get("State", {})
+            later_runtime_identities[role] = {
+                "containerId": later_record.get("Id"),
+                "imageId": later_record.get("Image"),
+                "name": later_record.get("Name", "").removeprefix("/"),
+                "pid": later_state.get("Pid"),
+                "running": later_state.get("Running"),
+                "startedAt": _exclusive_javascript_timestamp(
+                    _exclusive_observed_timestamp(
+                        later_state.get("StartedAt"),
+                        f"exclusive HTTP prestart later {role}",
+                    )
+                ),
+            }
+        if (
+            later_endpoints != current_endpoints
+            or later_runtime_identities != container_runtime_identities
+        ):
+            raise FixtureError("exclusive HTTP prestart live identity drifted")
+        # retain only sanitized identities from the validated physical wave
+        for role in ("api", "postgres", "web"):
+            process_roles[role] = {
+                "binding": current_bindings[role],
+                **container_runtime_identities[role],
+            }
+        opening_closed = _exclusive_observed_timestamp(
+            waves[0].get("closed", {}).get("utc"),
+            "exclusive HTTP prestart opening closed",
+        )
+        ready_opened = _exclusive_observed_timestamp(
+            waves[1].get("opened", {}).get("utc"),
+            "exclusive HTTP prestart ready opened",
+        )
+        ready_closed = _exclusive_observed_timestamp(
+            waves[1].get("closed", {}).get("utc"),
+            "exclusive HTTP prestart ready closed",
+        )
+        observation_opened = _exclusive_observed_timestamp(
+            current_wave.get("opened", {}).get("utc"),
+            "exclusive HTTP prestart observation opened",
+        )
+        observation_closed = _exclusive_observed_timestamp(
+            current_wave.get("closed", {}).get("utc"),
+            "exclusive HTTP prestart observation closed",
+        )
+        handoff_started = _exclusive_raw_timestamp(start["startedAt"])
+        # require physical container starts after opening and before ready observation
+        if (
+            not opening_closed < min(started_times.values())
+            or max(started_times.values()) > ready_opened
+            or ready_opened > ready_closed
+            or ready_closed.replace(microsecond=0) > handoff_started
+        ):
+            raise FixtureError("exclusive HTTP prestart physical chronology differs")
+        lifecycle_started = min(started_times["api"], started_times["web"])
+        process_identity = {
+            "contractVersion": EXCLUSIVE_PROCESS_IDENTITY_VERSION,
+            "fixtureId": fixture_id,
+            "lifecycleId": lifecycle_id,
+            "prestartObservationSha256": current_wave_sha256,
+            "roles": process_roles,
+        }
+        process_identity_sha256 = exclusive_packet_sha256(process_identity)
+        cleanup_identity = {
+            field: start[field]
+            for field in (
+                "fixtureId",
+                "networkId",
+                "apiContainerId",
+                "postgresContainerId",
+                "apiInternalNetworkEndpointId",
+                "webContainerId",
+                "webInternalNetworkEndpointId",
+            )
+        }
+        cleanup_identity_sha256 = bytes_sha256(
+            json.dumps(cleanup_identity, sort_keys=True, separators=(",", ":")).encode(
+                "utf-8"
+            )
+        )
+        endpoint_prefix = "api" if operation_id.startswith("api.") else "web"
+        endpoint_port = 3001 if endpoint_prefix == "api" else 3000
+        endpoint_address = ipaddress.ip_address(
+            current_endpoints[endpoint_prefix]["ipv4"]
+        )
+        endpoint_subnet = ipaddress.ip_network(
+            current_endpoints[endpoint_prefix]["subnet"]
+        )
+        # accept only the reviewed private bridge endpoint and fixed service port
+        if (
+            not _exclusive_private_bridge_ipv4(endpoint_address)
+            or not isinstance(endpoint_subnet, ipaddress.IPv4Network)
+            or endpoint_address not in endpoint_subnet
+            or start.get(f"{endpoint_prefix}InternalPort") != endpoint_port
+            or re.fullmatch(r"[0-9a-f]{64}", start.get("networkId", "")) is None
+            or re.fullmatch(
+                r"[0-9a-f]{64}",
+                start.get(f"{endpoint_prefix}InternalNetworkEndpointId", ""),
+            )
+            is None
+        ):
+            raise FixtureError("exclusive HTTP prestart endpoint differs")
+        completed_at = _exclusive_javascript_timestamp(opening_closed)
+        started_at = _exclusive_javascript_timestamp(lifecycle_started)
+        ready_at = _exclusive_javascript_timestamp(ready_closed)
+        source_binding_sha256 = exclusive_packet_sha256(source_binding)
+        prestart_observation = {
+            "closedAt": _exclusive_javascript_timestamp(observation_closed),
+            "contractVersion": EXCLUSIVE_PRESTART_OBSERVATION_VERSION,
+            "openedAt": _exclusive_javascript_timestamp(observation_opened),
+            "phase": "workload",
+            "sliceRecordSha256": slice_record_sha256,
+            "waveSha256": current_wave_sha256,
+        }
+        prestart_proof = {
+            "attemptId": attempt_id,
+            "cleanupIdentitySha256": cleanup_identity_sha256,
+            "completedAt": completed_at,
+            "contractVersion": EXCLUSIVE_PRESTART_PROOF_VERSION,
+            "fixtureId": fixture_id,
+            "openingPacketSha256": packets[0]["packetSha256"],
+            "processIdentitySha256": process_identity_sha256,
+            "profile": PROFILE_API_WEB,
+            "rawStartSha256": expected_raw_sha256,
+            "readyPacketSha256": packets[1]["packetSha256"],
+            "sliceRecordSha256": slice_record_sha256,
+            "sourceBindingSha256": source_binding_sha256,
+            "sourceReceiptSha256": source_receipt_sha256,
+            "stratum": stratum,
+            "webOrdinaryPagePrefetched": False,
+            "webProductionMountsUsed": False,
+            "webReadinessPaths": ["/api/v1/health"],
+        }
+        return {
+            "api": {
+                "bridgeIpv4": str(endpoint_address),
+                "cleanupIdentitySha256": cleanup_identity_sha256,
+                "endpointIdSha256": bytes_sha256(
+                    start[f"{endpoint_prefix}InternalNetworkEndpointId"].encode("utf-8")
+                ),
+                "networkIdSha256": bytes_sha256(start["networkId"].encode("utf-8")),
+                "port": endpoint_port,
+                "processIdentitySha256": process_identity_sha256,
+                "readyAt": ready_at,
+                "startedAt": started_at,
+            },
+            "attemptId": attempt_id,
+            "authority": {
+                "nativeEligible": False,
+                "officialTarget": None,
+                "promotable": False,
+                "reason": "prestart custody is not workload receipt authority",
+            },
+            "cleanupIdentity": cleanup_identity,
+            "containerIdentities": process_identity,
+            "contractVersion": EXCLUSIVE_HTTP_PRESTART_RAW_VERSION,
+            "custody": {
+                "handoffSha256": expected_raw_sha256,
+                "journalSha256": journal_sha256,
+                "openingPacketSha256": packets[0]["packetSha256"],
+                "readyPacketSha256": packets[1]["packetSha256"],
+                "sliceRecordSha256": slice_record_sha256,
+                "sourceBindingSha256": source_binding_sha256,
+            },
+            "fixtureId": fixture_id,
+            "lifecycleId": lifecycle_id,
+            "prestartObservation": prestart_observation,
+            "prestartProof": prestart_proof,
+            "stratum": stratum,
+        }
+    finally:
+        # release the nested session before its owning fixture namespace
+        try:
+            os.close(session_lock_descriptor)
+        finally:
+            os.close(fixture_lock_descriptor)
+
+
+# capture and durably link one target-side resource packet
+def capture_exclusive_packet(journal, marker, phase, journal_path, command=run_command):
+    # require explicit resource-mode admission
+    if journal.get("exclusiveResourceV2") is not True:
+        raise FixtureError("exclusive resource capture was not admitted")
+    chain = journal.get("exclusiveResourceChain")
+    slice_record = journal.get("exclusiveParentSlices")
+    # interrupted startup may not have admitted a parent record yet
+    if not isinstance(slice_record, dict) or not isinstance(
+        slice_record.get("lifecycleId"), str
+    ):
+        raise FixtureError("exclusive parent resource capture lacks a lifecycle")
+    source_binding = journal.get("exclusiveSourceBinding")
+    # tie each packet to the exact source and restored state selected at startup
+    if not isinstance(source_binding, dict) or not source_binding:
+        raise FixtureError("exclusive resource source binding is unavailable")
+    expected = source_binding.get("producerSourceSha256s")
+    # require the closed staged producer bundle for every target-side packet
+    if (
+        not isinstance(expected, dict)
+        or set(expected)
+        != set(exclusive_source_files(journal.get("exclusiveWorkerCurrent") is True))
+        or any(
+            not isinstance(value, str) or SHA256_RE.fullmatch(value) is None
+            for value in expected.values()
+        )
+    ):
+        raise FixtureError("exclusive resource producer source bundle differs")
+    source_binding_sha256 = exclusive_packet_sha256(source_binding)
+    previous = None
+    previous_sha256 = None
+    # rederive exact previous packet integrity before admitting any new observation
+    if chain is not None:
+        previous, previous_sha256 = validate_exclusive_packet_chain(
+            chain,
+            marker["fixtureId"],
+            slice_record["lifecycleId"],
+            source_binding_sha256,
+        )
+    state = journal.get("state")
+    previous_phase = previous["phase"] if previous is not None else None
+    transitions = {
+        "opening": ("starting", {None}),
+        "ready": ("starting", {"opening"}),
+        "workload": ("running", {"ready", "workload"}),
+        "terminal": ("running", {"ready", "workload"}),
+    }
+    # admit worker membership changes only in the explicitly selected source profile
+    if journal.get("exclusiveWorkerCurrent") is True:
+        transitions["worker-running"] = ("running", {"ready", "workload"})
+        transitions["post-worker"] = ("running", {"worker-running"})
+        transitions["terminal"] = ("running", {"ready", "workload", "post-worker"})
+        attempt = journal.get("workerCurrentAttempt", {})
+        worker_state = attempt.get("state") if isinstance(attempt, dict) else None
+        # bind both worker boundaries to the journaled one-shot lifecycle
+        if (
+            (phase == "worker-running" and worker_state != "worker-running")
+            or (phase == "post-worker" and worker_state != "worker-removed")
+            or (phase == "workload" and worker_state is not None)
+        ):
+            raise FixtureError("exclusive worker resource phase differs")
+    # enforce the fixed resource chronology and reject duplicate terminal packets
+    if (
+        phase not in transitions
+        or state != transitions[phase][0]
+        or previous_phase not in transitions[phase][1]
+    ):
+        raise FixtureError("exclusive resource packet phase differs")
+    ordinal = previous["ordinal"] + 1 if previous is not None else 0
+    # reserve capacity for the terminal capture
+    if (
+        type(ordinal) is not int
+        or ordinal < 0
+        or ordinal >= MAX_EXCLUSIVE_WAVES
+        or (phase == "workload" and ordinal == MAX_EXCLUSIVE_WAVES - 1)
+    ):
+        raise FixtureError("exclusive resource packet count exceeds its bound")
+    records = exclusive_container_records(journal, marker, phase, command)
+    producer = exclusive_resources_module(
+        expected.get("native-benchmark-exclusive-parent-resources.py")
+    )
+    try:
+        wave = producer.capture_wave(slice_record, records, phase, command)
+        # bind every actual capture dependency to the source bundle frozen at startup
+        if (
+            not isinstance(wave, dict)
+            or not isinstance(wave.get("authority"), dict)
+            or wave["authority"].get("physicalCapture") is not True
+            or wave.get("phase") != phase
+            or wave.get("fixtureId") != marker["fixtureId"]
+            or wave.get("lifecycleId") != slice_record["lifecycleId"]
+            or wave.get("collectorBindings")
+            != {
+                "exclusiveCollectorSha256": expected[
+                    "native-benchmark-exclusive-parent-resources.py"
+                ],
+                "ambientPrimitiveSha256": expected[
+                    "native-benchmark-service-resources.py"
+                ],
+                "liveObservationHelperSha256": expected[
+                    "native-benchmark-live-observation.py"
+                ],
+            }
+        ):
+            raise FixtureError("exclusive resource collector source bundle differs")
+        # validate the adjacent raw counter interval before retaining a new packet
+        if previous is not None:
+            producer.validate_wave_pair(previous["wave"], wave)
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        raise FixtureError(f"exclusive resource capture failed: {error}") from error
+    packet = {
+        "contractVersion": EXCLUSIVE_PACKET_VERSION,
+        "fixtureId": marker["fixtureId"],
+        "lifecycleId": slice_record["lifecycleId"],
+        "nativeEligible": False,
+        "officialTarget": None,
+        "ordinal": ordinal,
+        "phase": phase,
+        "previousPacketSha256": previous_sha256,
+        "sourceBindingSha256": source_binding_sha256,
+        "wave": wave,
+    }
+    packet_sha256 = exclusive_packet_sha256(packet)
+    next_chain = {
+        "lastPacket": packet,
+        "lastPacketSha256": packet_sha256,
+    }
+    # bound the private journal so stop can always load it
+    updated = {**journal, "exclusiveResourceChain": next_chain}
+    if (
+        len((json.dumps(updated, sort_keys=True, indent=2) + "\n").encode("utf-8"))
+        > MAX_EXCLUSIVE_JOURNAL_BYTES
+    ):
+        raise FixtureError("exclusive resource journal exceeds its bound")
+    replace_private_json(journal_path, updated)
+    journal["exclusiveResourceChain"] = next_chain
+    return {"packet": packet, "packetSha256": packet_sha256}
+
+
 # remove one owned session directory after runtime cleanup
 def remove_session_directory(session_directory):
     require_path(
@@ -2044,6 +3701,9 @@ def remove_session_directory(session_directory):
         "weather_api_password",
         "adjustment-candidate-catalog.json",
         "adjustment-capture-epoch.json",
+        "weather_ingest_password",
+        "worker-current-cassette.mjs",
+        "worker-current-cassette.json",
     }
     # refuse every path outside the closed session file set
     if any(
@@ -2066,10 +3726,24 @@ def start(args, command=run_command):
     fixture_root = Path(args.fixture_root)
     deployment_root = Path(args.deployment_root)
     profile = args.profile
+    exclusive_v2 = getattr(args, "exclusive_resource_v2", False)
+    worker_current = getattr(args, "exclusive_worker_current", False)
     # accept only the closed API-only or API-plus-web lifecycle profiles
     if profile not in {PROFILE_API_ONLY, PROFILE_API_WEB}:
         raise FixtureError("fixture runtime profile is unsupported")
+    # require the full read-only API and web topology for the new resource lane
+    if exclusive_v2 and profile != PROFILE_API_WEB:
+        raise FixtureError("exclusive resource v2 requires api-web profile")
+    # require a separately admitted full isolated worker scenario
+    if worker_current and not exclusive_v2:
+        raise FixtureError("exclusive worker current requires exclusive resource v2")
     marker, marker_sha256 = validate_marker(fixture_root)
+    # never restart a fixture database consumed by a stateful worker operation
+    guard = fixture_root / WORKER_RESTORE_GUARD_NAME
+    if guard.exists() or guard.is_symlink():
+        raise FixtureError(
+            "fixture worker state requires a verified full restore before reuse"
+        )
     handoff, restore_handoff_sha256 = validate_restore_handoff(
         fixture_root,
         marker,
@@ -2127,6 +3801,8 @@ def start(args, command=run_command):
         runtime_root, "fixture runtime root", "directory", owner=(0, 0), mode=0o700
     )
     require_canonical(runtime_root, "fixture runtime root")
+    # bind the entire producer bundle before any v2 fixture mutation
+    producer_sources = exclusive_source_bundle(worker_current) if exclusive_v2 else None
     session_directory = runtime_root / SESSION_DIRECTORY_NAME
     # refuse to overwrite any prior session evidence
     if session_directory.exists() or session_directory.is_symlink():
@@ -2146,8 +3822,58 @@ def start(args, command=run_command):
         "resources": {},
         "state": "starting",
     }
-    write_private_json(journal_path, journal)
+    lock_descriptor = None
+    # serialize the v2 start against resource sampling and teardown
+    if exclusive_v2:
+        journal["exclusiveResourceV2"] = True
+        # keep the worker source profile explicit and immutable
+        if worker_current:
+            journal["exclusiveWorkerCurrent"] = True
+        journal["exclusiveSourceBinding"] = {
+            "markerSha256": marker_sha256,
+            "restoreHandoffSha256": restore_handoff_sha256,
+            "deploymentEnvironmentSha256": environment_sha256,
+            "currentReleaseStateSha256": installed_state["currentRelease"]["sha256"],
+            "release": environment["WEATHER_RELEASE"],
+            "candidateCatalogSha256": installed_state["candidateCatalog"]["sha256"],
+            "captureEpochSha256": installed_state["captureEpoch"]["sha256"],
+            "postgresImage": environment["POSTGRES_IMAGE"],
+            "postgresImageId": postgres_image["Id"],
+            "serverImage": environment["WEATHER_SERVER_IMAGE"],
+            "serverImageId": server_image["Id"],
+            "webImage": environment["WEATHER_WEB_IMAGE"],
+            "webImageId": web_image["Id"],
+            "producerSourceSha256s": producer_sources,
+        }
+        lock_descriptor = lock_runtime_session(session_directory)
     try:
+        write_private_json(journal_path, journal)
+    except BaseException:
+        # release the session lock if initial custody could not be established
+        if lock_descriptor is not None:
+            os.close(lock_descriptor)
+        raise
+    try:
+        slice_record = None
+        exclusive_packets = []
+        parent_module = None
+        # establish the fresh app and database parents before any child creation
+        if exclusive_v2:
+            parent_module = exclusive_parent_module(
+                producer_sources["native-benchmark-exclusive-parent-slices.py"]
+            )
+            slice_record = parent_module.open_slices(
+                marker["fixtureId"],
+                journal,
+                # persist each planned and created slice before further mutation
+                lambda: replace_private_json(journal_path, journal),
+                command,
+            )
+            exclusive_packets.append(
+                capture_exclusive_packet(
+                    journal, marker, "opening", journal_path, command
+                )
+            )
         api_secret = session_directory / "weather_api_password"
         catalog = session_directory / "adjustment-candidate-catalog.json"
         capture = session_directory / "adjustment-capture-epoch.json"
@@ -2210,12 +3936,16 @@ def start(args, command=run_command):
         }
         replace_private_json(journal_path, journal)
         postgres_result = command(
-            build_postgres_command(
-                marker,
-                handoff,
-                environment["POSTGRES_IMAGE"],
-                network_name,
-                postgres_name,
+            exclusive_create_command(
+                build_postgres_command(
+                    marker,
+                    handoff,
+                    environment["POSTGRES_IMAGE"],
+                    network_name,
+                    postgres_name,
+                ),
+                slice_record,
+                "database",
             ),
             timeout=120,
         )
@@ -2240,6 +3970,9 @@ def start(args, command=run_command):
         validate_postgres_container(
             postgres_record, network_name, handoff["volumeName"]
         )
+        # require Docker to retain the exact admitted database parent
+        if parent_module is not None:
+            parent_module.require_parent(slice_record, "database", postgres_record)
         command([DOCKER, "start", postgres_id], timeout=120)
         wait_postgres(postgres_id, args.ready_timeout_seconds, command)
         journal["resources"]["api"] = {
@@ -2251,17 +3984,21 @@ def start(args, command=run_command):
         }
         replace_private_json(journal_path, journal)
         api_result = command(
-            build_api_command(
-                marker,
-                handoff,
-                environment,
-                environment["WEATHER_SERVER_IMAGE"],
-                network_name,
-                api_name,
-                args.listen_port,
-                api_secret,
-                catalog,
-                capture,
+            exclusive_create_command(
+                build_api_command(
+                    marker,
+                    handoff,
+                    environment,
+                    environment["WEATHER_SERVER_IMAGE"],
+                    network_name,
+                    api_name,
+                    args.listen_port,
+                    api_secret,
+                    catalog,
+                    capture,
+                ),
+                slice_record,
+                "application",
             ),
             timeout=120,
         )
@@ -2291,6 +4028,9 @@ def start(args, command=run_command):
             catalog,
             capture,
         )
+        # require Docker to retain the exact admitted application parent
+        if parent_module is not None:
+            parent_module.require_parent(slice_record, "application", api_record)
         command([DOCKER, "start", api_id], timeout=120)
         wait_api(api_id, args.ready_timeout_seconds, command)
         internal_endpoint = inspect_api_internal_endpoint(
@@ -2332,7 +4072,7 @@ def start(args, command=run_command):
             }
             replace_private_json(journal_path, journal)
             web_result = command(
-                web_command,
+                exclusive_create_command(web_command, slice_record, "application"),
                 timeout=120,
             )
             web_id = web_result.stdout.decode("ascii", errors="strict").strip()
@@ -2354,6 +4094,9 @@ def start(args, command=run_command):
                 command,
             )
             validate_web_container(web_record, network_name, environment)
+            # bind the web edge to the same exclusive application parent
+            if parent_module is not None:
+                parent_module.require_parent(slice_record, "application", web_record)
             command([DOCKER, "start", web_id], timeout=120)
             web_endpoint = inspect_web_internal_endpoint(
                 web_id,
@@ -2423,6 +4166,13 @@ def start(args, command=run_command):
             != installed_state["captureEpoch"]["sha256"]
         ):
             raise FixtureError("installed release changed during fixture startup")
+        # retain a fresh ready wave after all exact roles and installed bytes are confirmed
+        if exclusive_v2:
+            exclusive_packets.append(
+                capture_exclusive_packet(
+                    journal, marker, "ready", journal_path, command
+                )
+            )
         handoff_output = {
             "contractVersion": SESSION_KIND,
             "fixtureId": marker["fixtureId"],
@@ -2490,13 +4240,29 @@ def start(args, command=run_command):
                     "webReadinessPaths": ["/api/v1/health"],
                 }
             )
+        # retain the complete opening and pre-traffic packets without promoting eligibility
+        if exclusive_v2:
+            handoff_output["exclusiveResourceV2"] = {
+                "lifecycleId": slice_record["lifecycleId"],
+                "nativeEligible": False,
+                "officialTarget": None,
+                "parentAdmission": slice_record,
+                "packets": exclusive_packets,
+                "sourceBinding": journal["exclusiveSourceBinding"],
+                "workerIncluded": False,
+            }
+            # identify the separately admitted one-shot worker profile
+            if worker_current:
+                handoff_output["exclusiveResourceV2"]["workerCurrentAdmitted"] = True
         write_private_json(session_directory / HANDOFF_NAME, handoff_output)
         journal["state"] = "running"
         replace_private_json(journal_path, journal)
         print(json.dumps(handoff_output, sort_keys=True, indent=2), flush=True)
         return 0
     except BaseException as error:
-        cleanup_errors = cleanup_runtime(journal, marker, command)
+        cleanup_errors = cleanup_exclusive_runtime(
+            journal, marker, journal_path, command
+        )
         # remove the session only after complete resource cleanup
         if not cleanup_errors:
             journal["resources"] = {}
@@ -2508,10 +4274,14 @@ def start(args, command=run_command):
         if cleanup_errors:
             detail += f"; cleanupErrors={cleanup_errors}"
         raise FixtureError(detail) from error
+    finally:
+        # keep the v2 directory locked through readiness or exact failure cleanup
+        if lock_descriptor is not None:
+            os.close(lock_descriptor)
 
 
-# stop one isolated fixture runtime
-def stop(args, command=run_command):
+# locate the exact owned runtime session for sampling or teardown
+def locate_runtime_session(args):
     # require root for exact lifecycle custody
     if os.geteuid() != 0:
         raise FixtureError("root is required for fixture lifecycle operations")
@@ -2529,9 +4299,16 @@ def stop(args, command=run_command):
         owner=(0, 0),
         mode=0o700,
     )
+    return fixture_root, marker, session_directory
+
+
+# read the bounded private journal under the session lock
+def read_runtime_journal(fixture_root, marker, session_directory):
+    journal_path = session_directory / JOURNAL_NAME
     journal, _ = read_json(
-        session_directory / JOURNAL_NAME,
+        journal_path,
         "node API lifecycle journal",
+        maximum_bytes=MAX_EXCLUSIVE_JOURNAL_BYTES,
         owner=(0, 0),
         mode=0o600,
     )
@@ -2543,27 +4320,810 @@ def stop(args, command=run_command):
         or not isinstance(journal.get("resources"), dict)
     ):
         raise FixtureError("node API lifecycle journal identity differs")
-    errors = cleanup_runtime(journal, marker, command)
+    return journal_path, journal
+
+
+# re-admit the exact running disposable fixture before any worker state change
+def admit_worker_current(fixture_root, marker, session_directory, journal, command):
+    _, marker_sha256 = validate_marker(fixture_root)
+    restore, restore_sha256 = validate_restore_handoff(
+        fixture_root, marker, marker_sha256
+    )
+    credentials = validate_credentials(restore, fixture_root)
+    handoff, _ = read_json(
+        session_directory / HANDOFF_NAME,
+        "node API handoff",
+        maximum_bytes=MAX_EXCLUSIVE_JOURNAL_BYTES,
+        owner=(0, 0),
+        mode=0o600,
+    )
+    binding = journal["exclusiveSourceBinding"]
+    evidence = handoff.get("exclusiveResourceV2", {})
+    # require the same admitted source, fixture, and current runtime identity
+    if (
+        handoff.get("contractVersion") != SESSION_KIND
+        or handoff.get("fixtureId") != marker["fixtureId"]
+        or handoff.get("fixtureRoot") != str(fixture_root)
+        or handoff.get("profile") != PROFILE_API_WEB
+        or evidence.get("workerCurrentAdmitted") is not True
+        or evidence.get("sourceBinding") != binding
+        or evidence.get("parentAdmission") != journal["exclusiveParentSlices"]
+        or binding.get("markerSha256") != marker_sha256
+        or binding.get("restoreHandoffSha256") != restore_sha256
+        or handoff.get("restoreHandoffSha256") != restore_sha256
+        or handoff.get("volumeName") != restore["volumeName"]
+    ):
+        raise FixtureError("exclusive worker fixture handoff changed")
+    packets = evidence.get("packets")
+    # bind the original fresh-parent and ready observations to the retained journal
+    if not isinstance(packets, list) or len(packets) != 2:
+        raise FixtureError("exclusive worker opening and ready packet custody differs")
+    lifecycle_id = journal["exclusiveParentSlices"]["lifecycleId"]
+    waves = validate_exclusive_packet_transcript(
+        packets,
+        marker["fixtureId"],
+        lifecycle_id,
+        binding,
+        ("opening", "ready"),
+        worker_current=True,
+    )
+    # require the admitted prefix to end at the exact retained journal packet
+    if journal["exclusiveResourceChain"] != {
+        "lastPacket": packets[1]["packet"],
+        "lastPacketSha256": packets[1]["packetSha256"],
+    }:
+        raise FixtureError("exclusive worker original resource packet chain differs")
+    # independently replay the fresh-to-ready raw counter transition before any DB mutation
+    producer = exclusive_resources_module(
+        binding["producerSourceSha256s"][
+            "native-benchmark-exclusive-parent-resources.py"
+        ]
+    )
+    producer.validate_wave_pair(*waves)
+    deployment_root = Path(handoff["deploymentRoot"])
+    environment, environment_sha256, installed = validate_deployment_root(
+        deployment_root
+    )
+    # bind the still-installed release and exact mounted source configuration
+    if (
+        binding.get("release") != environment["WEATHER_RELEASE"]
+        or binding.get("deploymentEnvironmentSha256") != environment_sha256
+        or binding.get("currentReleaseStateSha256")
+        != installed["currentRelease"]["sha256"]
+        or binding.get("candidateCatalogSha256")
+        != installed["candidateCatalog"]["sha256"]
+        or binding.get("captureEpochSha256") != installed["captureEpoch"]["sha256"]
+        or binding.get("serverImage") != environment["WEATHER_SERVER_IMAGE"]
+        or binding.get("postgresImage") != environment["POSTGRES_IMAGE"]
+        or binding.get("webImage") != environment["WEATHER_WEB_IMAGE"]
+    ):
+        raise FixtureError("exclusive worker installed source changed")
+    # the worker reuses only unchanged fixture-local source metadata snapshots
+    for filename, digest_key in (
+        ("adjustment-candidate-catalog.json", "candidateCatalogSha256"),
+        ("adjustment-capture-epoch.json", "captureEpochSha256"),
+    ):
+        if (
+            bytes_sha256(
+                read_regular_bytes(
+                    session_directory / filename,
+                    "fixture installed state snapshot",
+                    1024 * 1024,
+                    owner=(10002, 10002),
+                )
+            )
+            != binding[digest_key]
+        ):
+            raise FixtureError("exclusive worker fixture source snapshot changed")
+    image = inspect_image(binding["serverImage"], command)
+    production_worker = inspect_production_container(
+        "weather-worker-1", binding["serverImage"], image["Id"], command
+    )
+    # preserve the exact installed Node worker entrypoint
+    if (
+        image["Id"] != binding["serverImageId"]
+        or production_worker.get("Config", {}).get("Cmd")
+        != ["node", "apps/worker/dist/worker.js"]
+        or production_worker.get("Config", {}).get("Entrypoint")
+        != image.get("Config", {}).get("Entrypoint")
+    ):
+        raise FixtureError("exclusive worker installed command differs")
+    records = exclusive_container_records(journal, marker, "ready", command)
+    network = journal["resources"].get("network", {})
+    if (
+        network.get("state") != "created"
+        or network.get("name") != handoff.get("networkName")
+        or network.get("id") != handoff.get("networkId")
+        or records["postgres"]["Id"] != handoff.get("postgresContainerId")
+        or records["api"]["Id"] != handoff.get("apiContainerId")
+        or records["web"]["Id"] != handoff.get("webContainerId")
+        or records["postgres"]["Image"] != binding["postgresImageId"]
+    ):
+        raise FixtureError("exclusive worker runtime identity changed")
+    validate_postgres_container(
+        records["postgres"], network["name"], restore["volumeName"]
+    )
+    # reprove the exact isolated internal network before admitting any new child
+    network_record = inspect_network(
+        network["id"], network["name"], marker["fixtureId"], command
+    )
+    return {
+        "binding": binding,
+        "credentials": credentials,
+        "environment": environment,
+        "image": image,
+        "network": network,
+        "networkRecord": network_record,
+        "records": records,
+        "restore": restore,
+        "restoreSha256": restore_sha256,
+        "openingReadyPackets": packets,
+    }
+
+
+# create a disposable worker replay guard before the first checkpoint mutation
+def require_worker_restore(fixture_root, marker, journal, admitted):
+    path = fixture_root / WORKER_RESTORE_GUARD_NAME
+    guard = {
+        "contractVersion": "weather-native-worker-current-restore-required/v1",
+        "fixtureId": marker["fixtureId"],
+        "fixtureRoot": str(fixture_root),
+        "lifecycleId": journal["exclusiveParentSlices"]["lifecycleId"],
+        "restoreHandoffSha256": admitted["restoreSha256"],
+        "volumeName": admitted["restore"]["volumeName"],
+        "createdAt": utc_now().isoformat(),
+        "nativeEligible": False,
+        "officialTarget": None,
+    }
+    # create once and never clear it from a benchmark action
+    write_private_json(path, guard)
+    return guard
+
+
+# create one exact journaled worker or cassette container without starting it
+def create_worker_child(
+    journal, marker, suffix, spec, image, worker_module, journal_path, command
+):
+    resources = journal["resources"]
+    # forbid replacing any prior or uncertain child
+    if suffix in resources:
+        raise FixtureError("exclusive worker child already entered")
+    planned = {
+        "imageId": image["Id"],
+        "labels": spec["labels"],
+        "name": spec["name"],
+        "role": spec["role"],
+        "state": "planned",
+    }
+    resources[suffix] = planned
+    replace_private_json(journal_path, journal)
+    result = command(spec["argv"], timeout=120)
+    container_id = result.stdout.decode("ascii", errors="strict").strip()
+    # require a returned immutable id before any child startup
+    if re.fullmatch(r"[0-9a-f]{64}", container_id) is None:
+        raise FixtureError("exclusive worker child create identity differs")
+    resources[suffix] = {**planned, "id": container_id, "state": "created"}
+    replace_private_json(journal_path, journal)
+    record = inspect_container(
+        container_id, spec["name"], marker, image["Id"], spec["role"], command
+    )
+    worker_module.validate_container(
+        spec,
+        record,
+        image,
+        types.SimpleNamespace(validate_host_constraints=validate_host_constraints),
+    )
+    return container_id
+
+
+# re-inspect one exact current child before a controller action
+def inspect_worker_child(journal, marker, suffix, command):
+    resource = journal["resources"].get(suffix)
+    # require a normally created resource with exact durable ownership
+    if not isinstance(resource, dict) or resource.get("state") != "created":
+        raise FixtureError("exclusive worker child identity is unavailable")
+    return inspect_container(
+        resource["id"],
+        resource["name"],
+        marker,
+        resource["imageId"],
+        resource["role"],
+        command,
+    )
+
+
+# read a bounded complete cassette log prefix with no error stream
+def cassette_transcript(journal, marker, config, worker_module, command):
+    record = inspect_worker_child(journal, marker, "cassette", command)
+    result = command([DOCKER, "logs", "--tail", "10", record["Id"]], timeout=10)
+    # the strict harness writes only structured stdout events
+    if result.stderr:
+        raise FixtureError("exclusive cassette emitted an unexpected error stream")
+    return worker_module.parse_cassette_transcript(result.stdout, config), record
+
+
+# bind every child command to one absolute operation deadline
+def deadline_bound_command(command, deadline, label):
+    # cap every child process by the remaining admitted operation time
+    def bounded_command(argv, timeout=60, **kwargs):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise FixtureError(f"{label} deadline expired")
+        return command(argv, timeout=min(timeout, remaining), **kwargs)
+
+    return bounded_command
+
+
+# wait for one exact cassette prefix without generating probe traffic
+def wait_cassette_prefix(
+    journal, marker, config, worker_module, count, deadline, command
+):
+    previous = []
+    bounded_command = deadline_bound_command(
+        command, deadline, "exclusive cassette event"
+    )
+    while time.monotonic() < deadline:
+        transcript, record = cassette_transcript(
+            journal, marker, config, worker_module, bounded_command
+        )
+        events = transcript["events"]
+        # reject reordered or changed observations rather than retrying the request
+        if events[: len(previous)] != previous or len(events) > count:
+            raise FixtureError("exclusive cassette transcript advanced unexpectedly")
+        if len(events) == count:
+            return transcript
+        previous = events
+        # stop immediately if the harness or admitted worker terminated before completion
+        if record.get("State", {}).get("Running") is not True:
+            raise FixtureError("exclusive cassette exited before its expected event")
+        if count == 2:
+            worker_record = inspect_worker_child(
+                journal, marker, "worker", bounded_command
+            )
+            if worker_record.get("State", {}).get("Running") is not True:
+                raise FixtureError(
+                    "exclusive worker exited before accepting its request"
+                )
+        time.sleep(0.05)
+    raise FixtureError("exclusive cassette event deadline expired")
+
+
+# verify the actual one-shot process completed without restarting it
+def wait_worker_exit(journal, marker, suffix, deadline, command):
+    bounded_command = deadline_bound_command(
+        command, deadline, "exclusive worker process"
+    )
+    record = inspect_worker_child(journal, marker, suffix, bounded_command)
+    remaining = deadline - time.monotonic()
+    # never extend the fixed measured attempt deadline
+    if remaining <= 0:
+        raise FixtureError("exclusive worker process deadline expired")
+    outcome = bounded_command([DOCKER, "wait", record["Id"]], timeout=remaining)
+    stopped = inspect_worker_child(journal, marker, suffix, bounded_command)
+    state = stopped.get("State", {})
+    # bind the process exit to the exact immutable owned container
+    if (
+        outcome.stdout != b"0\n"
+        or state.get("Running") is not False
+        or type(state.get("ExitCode")) is not int
+        or state["ExitCode"] != 0
+        or state.get("OOMKilled") is not False
+        or state.get("Error") != ""
+        or not isinstance(state.get("FinishedAt"), str)
+    ):
+        raise FixtureError("exclusive worker process did not complete successfully")
+    return {
+        "containerId": stopped["Id"],
+        "exitCode": 0,
+        "finishedAt": state["FinishedAt"],
+        "oomKilled": False,
+        "startedAt": state.get("StartedAt"),
+    }
+
+
+# enforce the same bounded database due-set horizon at the actual launch edge
+def require_worker_launch_deadline(prestate, launch, now):
+    value = launch.get("launchNotAfter") if isinstance(launch, dict) else None
+    # reject missing or drifting launch authority rather than interpreting a different clock
+    if (
+        not isinstance(value, str)
+        or re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", value
+        )
+        is None
+        or prestate.get("launchNotAfter") != value
+    ):
+        raise FixtureError("exclusive worker staged launch deadline differs")
+    deadline = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    # fail before starting the worker if the staged due-source horizon expired
+    if (deadline - now).total_seconds() < MIN_WORKER_LAUNCH_LEAD_SECONDS:
+        raise FixtureError(
+            "exclusive worker staged launch deadline expired or too near"
+        )
+
+
+# execute the first exact stateful worker scenario under one admitted session lock
+def run_worker_current(
+    fixture_root, marker, session_directory, journal_path, journal, command
+):
+    # only the explicitly prepared worker topology can enter this one-shot operation
+    if (
+        journal.get("exclusiveResourceV2") is not True
+        or journal.get("exclusiveWorkerCurrent") is not True
+        or journal.get("state") != "running"
+        or "workerCurrentAttempt" in journal
+        or journal.get("exclusiveResourceChain", {}).get("lastPacket", {}).get("phase")
+        != "ready"
+    ):
+        raise FixtureError("exclusive worker current scenario was not admitted")
+    bundle = validate_exclusive_source_bundle(journal)
+    # validate the exact retained ready packet before any stateful operation enters
+    validate_exclusive_packet_chain(
+        journal["exclusiveResourceChain"],
+        marker["fixtureId"],
+        journal["exclusiveParentSlices"]["lifecycleId"],
+        exclusive_packet_sha256(journal["exclusiveSourceBinding"]),
+    )
+    worker_module = exclusive_helper(
+        "native-benchmark-exclusive-worker-current.py",
+        "native_benchmark_exclusive_worker_current",
+        bundle["native-benchmark-exclusive-worker-current.py"],
+    )
+    db_module = exclusive_helper(
+        "native-benchmark-worker-current-db.py",
+        "native_benchmark_worker_current_db",
+        bundle["native-benchmark-worker-current-db.py"],
+    )
+    admitted = admit_worker_current(
+        fixture_root, marker, session_directory, journal, command
+    )
+    worker_module.validate_retained_node_binding(admitted["binding"])
+    persistent_ids = [record["Id"] for record in admitted["records"].values()]
+    worker_module.validate_network_members(admitted["networkRecord"], persistent_ids)
+    # prove every existing fixture role has only the admitted internal network
+    for record in admitted["records"].values():
+        worker_module.validate_network_attachment(
+            record, admitted["network"]["name"], admitted["network"]["id"]
+        )
+    slice_record = journal["exclusiveParentSlices"]
+    instance = f"native-current-{slice_record['token']}"
+    fixture_id = marker["fixtureId"]
+    database_name = admitted["restore"]["databaseName"]
+    network = admitted["network"]
+    image = admitted["image"]
+    # retain a create-once replay barrier before any stateful operation can enter
+    guard = require_worker_restore(fixture_root, marker, journal, admitted)
+    attempt = {
+        "contractVersion": "weather-native-worker-current-attempt/v1",
+        "scenario": worker_module.SCENARIO,
+        "state": "entered",
+        "workerInstance": instance,
+        "restoreGuardSha256": exclusive_packet_sha256(guard),
+        "enteredAt": utc_now().isoformat(),
+    }
+    journal["workerCurrentAttempt"] = attempt
+    receipt = {
+        "contractVersion": "weather-native-worker-current-operation/v1",
+        "fixtureId": fixture_id,
+        "lifecycleId": slice_record["lifecycleId"],
+        "nativeEligible": False,
+        "officialTarget": None,
+        "scenario": worker_module.SCENARIO,
+        "restoreRequired": True,
+        "restoreGuard": guard,
+        "sourceBindingSha256": exclusive_packet_sha256(admitted["binding"]),
+        "workerInstance": instance,
+        "status": "entered-incomplete",
+        "prestate": None,
+        "cassetteTranscript": None,
+        "workerRunningPacket": None,
+        "postWorkerPacket": None,
+        "terminalPacket": None,
+        "workerExit": None,
+        "cassetteExit": None,
+        "databaseVerification": None,
+        "launchVerification": None,
+        "resourceSequence": None,
+        "instrumentedElapsedNanoseconds": None,
+        "error": None,
+        "cleanupErrors": None,
+        "failureCassetteEvidence": None,
+    }
+    config = None
+    try:
+        replace_private_json(journal_path, journal)
+        # stage only the admitted disposable checkpoint state before any worker is launched
+        prestate = db_module.prepare_current_scenario(
+            admitted["records"]["postgres"],
+            fixture_id,
+            database_name,
+            instance,
+            command,
+        )
+        receipt["prestate"] = prestate
+        attempt["prestateSha256"] = prestate["prestateSha256"]
+        attempt["state"] = "prestate-staged"
+        replace_private_json(journal_path, journal)
+        config = {
+            "contractVersion": worker_module.CASSETTE_CONFIG_CONTRACT,
+            "fixtureId": fixture_id,
+            "lifecycleId": slice_record["lifecycleId"],
+            "sourceId": prestate["sourceId"],
+            "latitude": prestate["latitude"],
+            "longitude": prestate["longitude"],
+            "timezone": prestate["timezone"],
+            "validAt": prestate["validAt"],
+        }
+        cassette_source = read_exclusive_source(
+            "native-benchmark-open-meteo-current-cassette.mjs"
+        )
+        if (
+            bytes_sha256(cassette_source)
+            != bundle["native-benchmark-open-meteo-current-cassette.mjs"]
+        ):
+            raise FixtureError("exclusive cassette source changed")
+        write_snapshot(
+            session_directory / "worker-current-cassette.mjs",
+            cassette_source,
+            10002,
+            10002,
+        )
+        write_snapshot(
+            session_directory / "worker-current-cassette.json",
+            worker_module.canonical_bytes(config),
+            10002,
+            10002,
+        )
+        write_snapshot(
+            session_directory / "weather_ingest_password",
+            read_regular_bytes(
+                admitted["credentials"] / "weather_ingest_password",
+                "fixture ingestion credential",
+                1024,
+                owner=(999, 999),
+            ),
+            10002,
+            10002,
+        )
+        cassette_spec = worker_module.build_cassette_spec(
+            fixture_id,
+            network["name"],
+            admitted["binding"]["serverImage"],
+            session_directory,
+        )
+        cassette_id = create_worker_child(
+            journal,
+            marker,
+            "cassette",
+            cassette_spec,
+            image,
+            worker_module,
+            journal_path,
+            command,
+        )
+        command([DOCKER, "start", cassette_id], timeout=120)
+        ready = wait_cassette_prefix(
+            journal, marker, config, worker_module, 1, time.monotonic() + 30, command
+        )
+        receipt["cassetteTranscript"] = ready
+        worker_module.validate_network_attachment(
+            inspect_worker_child(journal, marker, "cassette", command),
+            network["name"],
+            network["id"],
+        )
+        worker_module.validate_network_members(
+            inspect_network(network["id"], network["name"], fixture_id, command),
+            [*persistent_ids, cassette_id],
+        )
+        worker_spec = worker_module.build_worker_spec(
+            fixture_id,
+            network["name"],
+            admitted["binding"]["serverImage"],
+            slice_record["parents"]["application"]["unit"],
+            session_directory,
+            database_name,
+            instance,
+            admitted["environment"],
+        )
+        worker_id = create_worker_child(
+            journal,
+            marker,
+            "worker",
+            worker_spec,
+            image,
+            worker_module,
+            journal_path,
+            command,
+        )
+        # bind the measured worker to the exact exclusive application parent before start
+        exclusive_parent_module(
+            bundle["native-benchmark-exclusive-parent-slices.py"]
+        ).require_parent(
+            slice_record,
+            "application",
+            inspect_worker_child(journal, marker, "worker", command),
+        )
+        attempt["state"] = "worker-starting"
+        replace_private_json(journal_path, journal)
+        # recheck the real due-source set and window immediately before process launch
+        launch = db_module.validate_launch_current_scenario(
+            admitted["records"]["postgres"],
+            fixture_id,
+            database_name,
+            prestate,
+            instance,
+            command,
+        )
+        receipt["launchVerification"] = launch
+        attempt["launchVerificationSha256"] = exclusive_packet_sha256(launch)
+        replace_private_json(journal_path, journal)
+        require_worker_launch_deadline(prestate, launch, utc_now())
+        started = time.monotonic_ns()
+        deadline = time.monotonic() + 150
+        command([DOCKER, "start", worker_id], timeout=10)
+        held = wait_cassette_prefix(
+            journal, marker, config, worker_module, 2, deadline, command
+        )
+        # retain the same ready prefix and exact single accepted request
+        if held["events"][:1] != ready["events"]:
+            raise FixtureError("exclusive cassette ready transcript changed")
+        receipt["cassetteTranscript"] = held
+        # leave a bounded margin inside the cassette's fixed five-second hold
+        held_command = deadline_bound_command(
+            command,
+            min(deadline, time.monotonic() + WORKER_HELD_OBSERVATION_SECONDS),
+            "exclusive worker held observation",
+        )
+        # verify both live children are confined before observing or releasing the response
+        for suffix in ("worker", "cassette"):
+            worker_module.validate_network_attachment(
+                inspect_worker_child(journal, marker, suffix, held_command),
+                network["name"],
+                network["id"],
+            )
+        worker_module.validate_network_members(
+            inspect_network(network["id"], network["name"], fixture_id, held_command),
+            [*persistent_ids, cassette_id, worker_id],
+        )
+        attempt["state"] = "worker-running"
+        replace_private_json(journal_path, journal)
+        running = capture_exclusive_packet(
+            journal, marker, "worker-running", journal_path, held_command
+        )
+        receipt["workerRunningPacket"] = running
+        attempt["workerRunningPacketSha256"] = running["packetSha256"]
+        replace_private_json(journal_path, journal)
+        # release only the still-held exact request after observing the live worker scope
+        held_check, cassette_record = cassette_transcript(
+            journal, marker, config, worker_module, held_command
+        )
+        if (
+            held_check["events"] != held["events"]
+            or cassette_record.get("State", {}).get("Running") is not True
+        ):
+            raise FixtureError(
+                "exclusive cassette no longer holds the admitted request"
+            )
+        worker_module.validate_network_attachment(
+            cassette_record, network["name"], network["id"]
+        )
+        worker_module.validate_network_attachment(
+            inspect_worker_child(journal, marker, "worker", held_command),
+            network["name"],
+            network["id"],
+        )
+        held_command([DOCKER, "kill", "--signal=USR2", cassette_id], timeout=5)
+        complete = wait_cassette_prefix(
+            journal, marker, config, worker_module, 5, deadline, command
+        )
+        if complete["events"][:2] != held["events"]:
+            raise FixtureError("exclusive cassette held transcript changed")
+        receipt["cassetteTranscript"] = complete
+        receipt["workerExit"] = wait_worker_exit(
+            journal, marker, "worker", deadline, command
+        )
+        receipt["instrumentedElapsedNanoseconds"] = time.monotonic_ns() - started
+        receipt["cassetteExit"] = wait_worker_exit(
+            journal, marker, "cassette", deadline, command
+        )
+        cleanup_worker_child(journal, marker, "worker", journal_path, command)
+        cleanup_worker_child(journal, marker, "cassette", journal_path, command)
+        attempt["state"] = "worker-removed"
+        replace_private_json(journal_path, journal)
+        receipt["postWorkerPacket"] = capture_exclusive_packet(
+            journal, marker, "post-worker", journal_path, command
+        )
+        worker_module.validate_network_members(
+            inspect_network(network["id"], network["name"], fixture_id, command),
+            persistent_ids,
+        )
+        terminal_receipt = complete["events"][-1]["receipt"]
+        # require the real database transaction effects, not merely exit code zero
+        verification = db_module.verify_current_scenario(
+            exclusive_container_records(journal, marker, "post-worker", command)[
+                "postgres"
+            ],
+            fixture_id,
+            database_name,
+            prestate,
+            terminal_receipt,
+            instance,
+            command,
+        )
+        heartbeat = verification["databaseReceipt"]["benchmarkHeartbeat"]
+        if heartbeat.get("workerVersion") != admitted["binding"]["release"]:
+            raise FixtureError("exclusive worker heartbeat release differs")
+        receipt["databaseVerification"] = verification
+        receipt["terminalPacket"] = capture_exclusive_packet(
+            journal, marker, "terminal", journal_path, command
+        )
+        # reduce the actual fresh app parent across the exact five-boundary worker lifetime
+        opening, ready_packet = admitted["openingReadyPackets"]
+        reducer = exclusive_resources_module(
+            bundle["native-benchmark-exclusive-parent-resources.py"]
+        )
+        receipt["resourceSequence"] = reducer.validate_worker_wave_sequence(
+            opening["packet"]["wave"],
+            ready_packet["packet"]["wave"],
+            receipt["workerRunningPacket"]["packet"]["wave"],
+            receipt["postWorkerPacket"]["packet"]["wave"],
+            receipt["terminalPacket"]["packet"]["wave"],
+        )
+        attempt["state"] = "verified-requires-restore"
+        receipt["status"] = "scoped-verified-requires-restore"
+        replace_private_json(journal_path, journal)
+    except BaseException as error:  # noqa: BLE001 - preserve cleanup on an interrupted stateful attempt
+        # retain partial evidence and stop the entire fixture immediately
+        attempt["state"] = "failed-requires-restore"
+        receipt["status"] = "entered-incomplete"
+        receipt["error"] = str(error)[:1024]
+        # terminate the exact worker before diagnostic reads can delay failure cleanup
+        try:
+            cleanup_worker_child(journal, marker, "worker", journal_path, command)
+        except (
+            RuntimeError,
+            ValueError,
+            OSError,
+            subprocess.SubprocessError,
+        ) as worker_cleanup_error:
+            receipt["error"] += f"; worker cleanup: {str(worker_cleanup_error)[:256]}"
+        try:
+            replace_private_json(journal_path, journal)
+        except (RuntimeError, OSError) as persistence_error:
+            receipt["error"] += f"; journal failure: {str(persistence_error)[:256]}"
+        # retain only bounded digests of unvalidated failure logs
+        try:
+            if (
+                config is not None
+                and journal["resources"].get("cassette", {}).get("state") == "created"
+            ):
+                record = inspect_worker_child(journal, marker, "cassette", command)
+                failed_logs = command(
+                    [DOCKER, "logs", "--tail", "10", record["Id"]], timeout=5
+                )
+                if (
+                    len(failed_logs.stdout) <= 64 * 1024
+                    and len(failed_logs.stderr) <= 64 * 1024
+                ):
+                    receipt["failureCassetteEvidence"] = {
+                        "stdoutBytes": len(failed_logs.stdout),
+                        "stdoutSha256": bytes_sha256(failed_logs.stdout),
+                        "stderrBytes": len(failed_logs.stderr),
+                        "stderrSha256": bytes_sha256(failed_logs.stderr),
+                    }
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            # cleanup remains mandatory if failure evidence cannot be collected
+            pass
+    cleanup_errors = cleanup_exclusive_runtime(journal, marker, journal_path, command)
+    receipt["cleanupErrors"] = cleanup_errors
+    receipt["parentCleanup"] = journal.get("exclusiveParentSlices")
+    # preserve the journal for exact recovery whenever any cleanup is uncertain
+    if not cleanup_errors:
+        journal["resources"] = {}
+        journal["state"] = "cleanup-complete"
+        replace_private_json(journal_path, journal)
+        remove_session_directory(session_directory)
+    else:
+        receipt["status"] = "entered-incomplete"
+        attempt["state"] = "cleanup-incomplete-requires-restore"
+        attempt["cleanupErrors"] = [str(error)[:1024] for error in cleanup_errors]
+        replace_private_json(journal_path, journal)
+    return receipt
+
+
+# run one fixed isolated worker current operation without a replay path
+def worker_current(args, command=run_command):
+    fixture_root, marker, session_directory = locate_runtime_session(args)
+    descriptor = lock_runtime_session(session_directory)
+    try:
+        journal_path, journal = read_runtime_journal(
+            fixture_root, marker, session_directory
+        )
+        receipt = run_worker_current(
+            fixture_root, marker, session_directory, journal_path, journal, command
+        )
+        print(json.dumps(receipt, sort_keys=True, indent=2), flush=True)
+        return 0 if receipt["status"] == "scoped-verified-requires-restore" else 1
+    except (RuntimeError, ValueError) as error:
+        raise FixtureError(f"exclusive worker current failed: {error}") from error
+    finally:
+        os.close(descriptor)
+
+
+# capture one workload wave only in an admitted running v2 session
+def sample(args, command=run_command):
+    fixture_root, marker, session_directory = locate_runtime_session(args)
+    descriptor = lock_runtime_session(session_directory)
+    try:
+        journal_path, journal = read_runtime_journal(
+            fixture_root, marker, session_directory
+        )
+        # v1 sessions never acquire producer evidence authority
+        if journal.get("exclusiveResourceV2") is not True:
+            raise FixtureError("exclusive resource capture was not admitted")
+        validate_exclusive_source_bundle(journal)
+        packet = capture_exclusive_packet(
+            journal, marker, "workload", journal_path, command
+        )
+        print(json.dumps(packet, sort_keys=True, indent=2), flush=True)
+        return 0
+    finally:
+        os.close(descriptor)
+
+
+# stop one locked isolated fixture runtime
+def stop_runtime(fixture_root, marker, session_directory, command):
+    journal_path, journal = read_runtime_journal(
+        fixture_root, marker, session_directory
+    )
+    exclusive_v2 = journal.get("exclusiveResourceV2") is True
+    terminal_packet = None
+    capture_error = None
+    # capture before stopping any child without blocking cleanup on an incomplete read
+    if exclusive_v2:
+        try:
+            validate_exclusive_source_bundle(journal)
+            terminal_packet = capture_exclusive_packet(
+                journal, marker, "terminal", journal_path, command
+            )
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            capture_error = str(error)
+    errors = cleanup_exclusive_runtime(journal, marker, journal_path, command)
     # preserve the journal for a safe retry after any cleanup failure
     if errors:
         raise FixtureError(f"fixture runtime cleanup failed: {errors}")
     journal["resources"] = {}
     journal["state"] = "cleanup-complete"
-    replace_private_json(session_directory / JOURNAL_NAME, journal)
+    replace_private_json(journal_path, journal)
+    output = {
+        "contractVersion": SESSION_KIND,
+        "fixtureId": marker["fixtureId"],
+        "status": "stopped",
+        "stoppedAt": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    # distinguish partial resource evidence from ordinary successful fixture teardown
+    if exclusive_v2:
+        output["exclusiveResourceV2"] = {
+            "captureError": capture_error,
+            "nativeEligible": False,
+            "officialTarget": None,
+            "parentCleanup": journal.get("exclusiveParentSlices"),
+            "terminalPacket": terminal_packet,
+            "workerIncluded": False,
+        }
     remove_session_directory(session_directory)
-    print(
-        json.dumps(
-            {
-                "contractVersion": SESSION_KIND,
-                "fixtureId": marker["fixtureId"],
-                "status": "stopped",
-                "stoppedAt": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
-            },
-            sort_keys=True,
-        ),
-        flush=True,
-    )
-    return 0
+    print(json.dumps(output, sort_keys=True), flush=True)
+    return 1 if capture_error is not None else 0
+
+
+# stop one isolated fixture runtime under the same lock used by sampling
+def stop(args, command=run_command):
+    fixture_root, marker, session_directory = locate_runtime_session(args)
+    descriptor = lock_runtime_session(session_directory)
+    try:
+        return stop_runtime(fixture_root, marker, session_directory, command)
+    finally:
+        os.close(descriptor)
 
 
 # parse the closed lifecycle command line
@@ -2580,6 +5140,12 @@ def parse_args(argv=None):
         choices=(PROFILE_API_ONLY, PROFILE_API_WEB),
         default=PROFILE_API_ONLY,
     )
+    start_parser.add_argument("--exclusive-resource-v2", action="store_true")
+    start_parser.add_argument("--exclusive-worker-current", action="store_true")
+    sample_parser = subparsers.add_parser("sample")
+    sample_parser.add_argument("--fixture-root", required=True)
+    worker_parser = subparsers.add_parser("worker-current")
+    worker_parser.add_argument("--fixture-root", required=True)
     stop_parser = subparsers.add_parser("stop")
     stop_parser.add_argument("--fixture-root", required=True)
     return parser.parse_args(argv)
@@ -2596,10 +5162,35 @@ def main(argv=None):
         raise FixtureError(
             "listen port or readiness timeout is outside supported bounds"
         )
-    # dispatch one exact action
-    if args.action == "start":
-        return start(args)
-    return stop(args)
+    # reject an incomplete v2 topology before the lifecycle dispatcher
+    if (
+        args.action == "start"
+        and args.exclusive_resource_v2
+        and args.profile != PROFILE_API_WEB
+    ):
+        raise FixtureError("exclusive resource v2 requires api-web profile")
+    # reject worker source mode without exact isolated resource custody
+    if (
+        args.action == "start"
+        and args.exclusive_worker_current
+        and not args.exclusive_resource_v2
+    ):
+        raise FixtureError("exclusive worker current requires exclusive resource v2")
+    fixture_root = Path(args.fixture_root)
+    descriptor = lock_fixture_root(fixture_root)
+    try:
+        # dispatch one exact action while expiry and restore remain excluded
+        if args.action == "start":
+            return start(args)
+        # admit only the fixed workload sample action
+        if args.action == "sample":
+            return sample(args)
+        # admit only the fixed one-shot worker scenario
+        if args.action == "worker-current":
+            return worker_current(args)
+        return stop(args)
+    finally:
+        os.close(descriptor)
 
 
 # emit only bounded lifecycle failures

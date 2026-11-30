@@ -27,6 +27,36 @@ pub(super) struct WindFitTrainingRow {
     kind: WindFitTrainingKind,
 }
 
+/// Project one already verified retained row without the recurring fitter's wind-only mask.
+pub(super) fn project_retained_training_row(
+    values: &impl ApiMaintenanceShadowEvidenceValues,
+    calendar: &impl WindFitInputCalendar,
+    row: &JsonValue,
+) -> Option<WindFitTrainingRow> {
+    let valid_at = text(row, "validAt")?;
+    let valid_at_ms = values.canonical_utc_epoch_milliseconds(&valid_at)?;
+    let features = calendar.wind_fit_local_features(&valid_at, valid_at_ms)?;
+    let kind = match text(row, "recordKind")?.as_str() {
+        "station_hour" => WindFitTrainingKind::Station {
+            station_key: station_key(row)?,
+            metrics: read_retained_metrics(row)?,
+        },
+        "legacy_v4_retrieval_snapshot" => retrieval(values, row, read_retained_metrics(row)?)?,
+        // keep the row index when the original served-cohort fitter excludes an anchor
+        "fixed_lead_anchor" => WindFitTrainingKind::Anchor,
+        _ => return None,
+    };
+    Some(WindFitTrainingRow {
+        header: WindFitRowHeader {
+            features,
+            received_at: None,
+            valid_at,
+            valid_at_ms,
+        },
+        kind,
+    })
+}
+
 enum WindFitTrainingKind {
     Anchor,
     Station {
@@ -205,6 +235,18 @@ fn read_wind_metrics(row: &JsonValue) -> Option<SanitizedTrainingMetrics> {
     })
 }
 
+/// Retain all five model channels in the existing generated metric contract.
+fn read_retained_metrics(row: &JsonValue) -> Option<SanitizedTrainingMetrics> {
+    let metrics = field(row, "metrics")?;
+    Some(SanitizedTrainingMetrics {
+        relativeHumidityPercent: read_numeric_metric(metrics, "relativeHumidityPercent")?,
+        temperatureC: read_numeric_metric(metrics, "temperatureC")?,
+        windDirectionDegrees: read_numeric_metric(metrics, "windDirectionDegrees")?,
+        windGustMps: read_numeric_metric(metrics, "windGustMps")?,
+        windSpeedMps: read_numeric_metric(metrics, "windSpeedMps")?,
+    })
+}
+
 /// Admit finite original scalars and explicit JSON nulls without coercion.
 fn read_numeric_metric(metrics: &JsonValue, name: &str) -> Option<Nullable<f64>> {
     match field(metrics, name)? {
@@ -215,7 +257,9 @@ fn read_numeric_metric(metrics: &JsonValue, name: &str) -> Option<Nullable<f64>>
 }
 
 /// Take the retained served identity exactly as original candidate construction does.
-fn first_forecast_identity(row: &JsonValue) -> Option<ForecastAdjustmentForecastIdentity> {
+pub(super) fn first_forecast_identity(
+    row: &JsonValue,
+) -> Option<ForecastAdjustmentForecastIdentity> {
     Some(ForecastAdjustmentForecastIdentity {
         adapterVersion: text(row, "adapterVersion")?,
         cohort: ForecastAdjustmentForecastIdentityCohortLiteral,

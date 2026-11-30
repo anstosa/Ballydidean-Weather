@@ -1,25 +1,27 @@
 //! Native PostgreSQL execution for retained scheduled-ingestion sessions.
 
-use tokio_postgres::Row;
+use tokio_postgres::{Row, error::SqlState};
 use weather_contracts::{
     IngestionErrorClassification, IngestionState, JsonValue, Nullable, SourceKind,
 };
 use weather_database::{
     AssertRunningScheduledBind, AssertRunningScheduledQuery, CheckpointUpdateBind,
-    FinalizeFailedIngestionBind, FinalizeFailedIngestionQuery, FinalizeScheduledRunBind,
-    FinalizeScheduledRunQuery, FindRunningIngestionBind, FindRunningIngestionQuery,
-    GetScheduledCheckpointBind, GetScheduledCheckpointQuery, InitialCheckpointBind,
-    InsertScheduledIngestionBind, InsertScheduledIngestionQuery, RetainedSourceSession,
-    RunningIngestionLookup, ScheduledCheckpointDbRow, ScheduledCheckpointQuery,
-    ScheduledCheckpointReadPort, ScheduledIngestionCommandPort, ScheduledRunFailureCommandPort,
-    ScheduledRunIdentityBind, ScheduledRunIdentityQuery, ScheduledRunStartCommandPort,
-    SerializedJson, StartedScheduledIngestion, WeatherRecordBind, WeatherRecordUpsertQuery,
+    CompleteScheduledIngestion, FinalizeFailedIngestionBind, FinalizeFailedIngestionQuery,
+    FinalizeScheduledRunBind, FinalizeScheduledRunQuery, FindRunningIngestionBind,
+    FindRunningIngestionQuery, GetScheduledCheckpointBind, GetScheduledCheckpointQuery,
+    InitialCheckpointBind, InsertScheduledIngestionBind, InsertScheduledIngestionQuery,
+    RetainedSourceSession, RunningIngestionLookup, ScheduledCheckpointDbRow,
+    ScheduledCheckpointQuery, ScheduledCheckpointReadPort, ScheduledIngestionCommandPort,
+    ScheduledIngestionExecutionError, ScheduledRunFailureCommandPort, ScheduledRunIdentityBind,
+    ScheduledRunIdentityQuery, ScheduledRunStartCommandPort, SerializedJson,
+    StartedScheduledIngestion, WeatherRecordBind, WeatherRecordUpsertQuery,
 };
+use weather_worker::{ScheduledProviderFailureEvidence, ScheduledRunFailure};
 
 use crate::{
     NativePostgresError, NativePostgresParameter as Parameter, NativePostgresPool,
     NativePostgresSession, NativePostgresType, OpenMeteoDatabaseBoundary, TaskFailure,
-    native_postgres_weather_rows as field,
+    WorkerScheduledCompletionError, native_postgres_weather_rows as field,
 };
 
 const ACQUIRE_SOURCE_SESSION_SQL: &str =
@@ -274,6 +276,35 @@ impl OpenMeteoDatabaseBoundary for NativePostgresPool {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| task_failure("abandon_expired_runs"))?;
         Ok(())
+    }
+
+    /// Preserve the original bounded statement-timeout failure after rollback.
+    fn complete_scheduled_ingestion(
+        &mut self,
+        input: &CompleteScheduledIngestion,
+        session: &mut Self::Session,
+    ) -> Result<(), WorkerScheduledCompletionError<NativePostgresError>> {
+        const STATEMENT_TIMEOUT: &str = "canceling statement due to statement timeout";
+        // recognize only the server's exact timeout, not every cancellation
+        weather_database::complete_scheduled_ingestion(input, session).map_err(|error| match &error
+        {
+            ScheduledIngestionExecutionError::Command(NativePostgresError::Database(driver))
+                if driver.as_db_error().is_some_and(|server| {
+                    server.code() == &SqlState::QUERY_CANCELED
+                        && server.message() == STATEMENT_TIMEOUT
+                }) =>
+            {
+                WorkerScheduledCompletionError::Classified(ScheduledRunFailure {
+                    task: task_failure("provider_unavailable"),
+                    evidence: Some(Box::new(ScheduledProviderFailureEvidence {
+                        classification: IngestionErrorClassification::Retryable,
+                        message: STATEMENT_TIMEOUT.to_owned(),
+                        http_status: None,
+                    })),
+                })
+            }
+            _ => WorkerScheduledCompletionError::Transaction(error),
+        })
     }
 
     /// Prove advisory unlock before returning the connection to the native pool.

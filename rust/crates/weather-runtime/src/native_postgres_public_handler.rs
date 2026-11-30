@@ -6,17 +6,20 @@ use std::{
     rc::Rc,
     sync::{Arc, Mutex},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, TryAcquireError};
 use weather_api::{
-    InactiveForecastServiceRuntime, WeatherServiceBoundaries, WeatherServiceRainFallbackDiagnostic,
+    AdmittedPrivateRouteAuthority, InactiveForecastServiceRuntime, PrivateServiceListenerOwner,
+    WeatherServiceBoundaries, WeatherServiceRainFallbackDiagnostic,
 };
+use weather_contracts::JsonValue;
 use weather_database::ProcessMigrationArtifactFilesystem;
 
 use crate::{
     ApiProcessMigrationSource, FilesystemWeatherServiceExternal, NativeApiTimeValues,
     NativeHttpBody, NativePostgresPool, NativePublicApiHttpRequest, NativePublicApiIngressError,
     NativeRuntimeMaterial, NativeWeatherServiceWireEncoder, NativeWirePrimitives,
-    PreparedPublicWeatherApi, WeatherApiProcessClock, system_worker_health_milliseconds,
+    PreparedPublicWeatherApi, WeatherApiProcessClock, native_json::encode_ordered_json,
+    system_worker_health_milliseconds,
 };
 
 const PUBLIC_REQUEST_WORKERS: usize = 10;
@@ -93,8 +96,11 @@ impl NativePublicRequestWorker {
             forecast_observation: time,
             version: None,
         };
-        request.serve_with_rain_diagnostics(
+        request.serve_api_listener(
             &mut self.application,
+            AdmittedPrivateRouteAuthority::admitted(
+                PrivateServiceListenerOwner::ForecastObservationProjection,
+            ),
             &mut self.clock,
             &boundaries,
             &mut self.encoder,
@@ -105,9 +111,25 @@ impl NativePublicRequestWorker {
 
 /// Record the existing bounded public rain fallback diagnostic without emitting provider content.
 fn report_rain_diagnostic(diagnostic: WeatherServiceRainFallbackDiagnostic) -> Result<(), ()> {
-    let line = serde_json::json!({ "event": diagnostic.event, "errorCode": diagnostic.error_code, "errorName": diagnostic.error_name, "method": diagnostic.method, "operation": diagnostic.operation, "status": diagnostic.status });
     use std::io::Write as _;
-    writeln!(std::io::stderr().lock(), "{line}").map_err(|_| ())
+    let line = rain_fallback_diagnostic(diagnostic).ok_or(())?;
+    std::io::stderr().lock().write_all(&line).map_err(|_| ())
+}
+
+/// Preserve the Node diagnostic field order, with operation appended after status.
+fn rain_fallback_diagnostic(diagnostic: WeatherServiceRainFallbackDiagnostic) -> Option<Vec<u8>> {
+    // encode text with the same JavaScript-compatible primitive as the other diagnostics
+    let text = |value: &str| JsonValue::String(value.encode_utf16().collect());
+    // keep each field in insertion order
+    let field = |key: &str, value| (key.encode_utf16().collect(), value);
+    encode_ordered_json(&JsonValue::Object(vec![
+        field("errorCode", text(diagnostic.error_code)),
+        field("errorName", text(diagnostic.error_name)),
+        field("event", text(diagnostic.event)),
+        field("method", text(diagnostic.method)),
+        field("status", JsonValue::Number(f64::from(diagnostic.status))),
+        field("operation", text(diagnostic.operation)),
+    ]))
 }
 
 /// Reuse bounded native request workers and let Hyper poll unrelated connections during SQL waits.
@@ -146,10 +168,21 @@ impl NativePostgresPublicHandler {
             Ok(request) => request,
             Err(error) => return error.response(head),
         };
-        // wait asynchronously for a bounded lane instead of blocking the accept/connection driver
-        let permit = match Arc::clone(&self.permits).acquire_owned().await {
+        // use the original worker path immediately while capacity is available
+        let permit = match Arc::clone(&self.permits).try_acquire_owned() {
             Ok(permit) => permit,
-            Err(_) => return NativePublicApiIngressError.response(head),
+            Err(TryAcquireError::Closed) => return NativePublicApiIngressError.response(head),
+            Err(TryAcquireError::NoPermits) => {
+                // unmatched routes do not depend on a data lane
+                if let Some(response) = request.unmatched_response() {
+                    return response;
+                }
+                // keep real work in the same asynchronously bounded queue
+                match Arc::clone(&self.permits).acquire_owned().await {
+                    Ok(permit) => permit,
+                    Err(_) => return NativePublicApiIngressError.response(head),
+                }
+            }
         };
         let mut worker = match self.idle.lock() {
             Ok(mut idle) => idle.pop().unwrap_or_else(|| {
@@ -178,5 +211,27 @@ impl NativePostgresPublicHandler {
             .permits
             .acquire_many(PUBLIC_REQUEST_WORKERS as u32)
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WeatherServiceRainFallbackDiagnostic, rain_fallback_diagnostic};
+
+    // match the original Node sink through the final newline
+    #[test]
+    fn rain_fallback_diagnostic_preserves_node_field_order() {
+        let diagnostic = WeatherServiceRainFallbackDiagnostic {
+            error_code: "rain_sidecar_read_failed",
+            error_name: "UnknownError",
+            event: "rain_adjustment_fallback",
+            method: "GET",
+            operation: "sidecar_read",
+            status: 200,
+        };
+        assert_eq!(
+            rain_fallback_diagnostic(diagnostic).as_deref().unwrap(),
+            b"{\"errorCode\":\"rain_sidecar_read_failed\",\"errorName\":\"UnknownError\",\"event\":\"rain_adjustment_fallback\",\"method\":\"GET\",\"status\":200,\"operation\":\"sidecar_read\"}\n",
+        );
     }
 }

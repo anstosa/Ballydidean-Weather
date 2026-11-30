@@ -1,8 +1,13 @@
 //! Coordinate one finite scheduler tick through native restart state and forecast settlement.
 
 use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
+use crate::EdgeForecastCaptureActivation;
 use crate::forecast_response_capture::{
     AdmittedForecastScheduleCapture, ForecastCaptureChannel, ForecastEvidenceOutcome,
     ForecastScheduleSettlement,
@@ -104,7 +109,19 @@ pub struct NativeForecastScheduler {
     storage: Option<NativeForecastSchedulerStateStore>,
     admission: Option<ForecastSchedulerAdmission>,
     state: ForecastSchedulerState,
+    capture_activation: NativeForecastCaptureActivation,
     polling: bool,
+}
+
+/// Share only the scheduler's current channel-bound capture status with the public edge.
+#[derive(Clone, Default)]
+pub struct NativeForecastCaptureActivation(Arc<AtomicBool>);
+
+impl EdgeForecastCaptureActivation for NativeForecastCaptureActivation {
+    /// Read the in-memory scheduler status without joining its background work.
+    fn channel_bound_active(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 impl NativeForecastScheduler {
@@ -125,6 +142,7 @@ impl NativeForecastScheduler {
             storage: NativeForecastSchedulerStateStore::initialize(root).ok(),
             admission: None,
             state: ForecastSchedulerState::empty(),
+            capture_activation: NativeForecastCaptureActivation::default(),
             polling: false,
         };
         let recovered = value.recover(ports.codec, ports.clock, ports.slots, ports.filesystem);
@@ -133,10 +151,10 @@ impl NativeForecastScheduler {
             value.storage = None;
             value.admission = None;
             value.state = ForecastSchedulerState {
-                activation: "state_unavailable".to_owned(),
                 updated_at: ports.clock.canonical_now(),
                 ..ForecastSchedulerState::empty()
             };
+            value.set_activation("state_unavailable");
         }
 
         value
@@ -145,6 +163,19 @@ impl NativeForecastScheduler {
     /// Borrow the exact retained health projection without cloning its history.
     pub const fn status(&self) -> &ForecastSchedulerState {
         &self.state
+    }
+
+    /// Retain a read-only status view for forecast preparation.
+    pub fn capture_activation(&self) -> NativeForecastCaptureActivation {
+        self.capture_activation.clone()
+    }
+
+    /// Publish the status at the same in-memory transition that precedes persistence.
+    fn set_activation(&mut self, status: &str) {
+        self.state.activation = status.to_owned();
+        self.capture_activation
+            .0
+            .store(status == "active", Ordering::Relaxed);
     }
 
     /// Enter polling only after active initialization; caller owns the immediate and recurring ticks.
@@ -208,7 +239,7 @@ impl NativeForecastScheduler {
             if matches!(admission, ForecastSchedulerAdmission::CaptureEnded(_))
                 && self.state.activation != "capture_ended"
             {
-                self.state.activation = admission.reason().to_owned();
+                self.set_activation(admission.reason());
                 self.note_checked(now_at);
                 self.write(ports.codec)?;
                 self.stop_polling();
@@ -302,7 +333,7 @@ impl NativeForecastScheduler {
             filesystem,
             codec,
         );
-        self.state.activation = admission.reason().to_owned();
+        self.set_activation(admission.reason());
         self.state.updated_at = Some(clock.canonical_now().ok_or(Error::Clock)?);
         self.admission = Some(admission);
         self.write(codec)
@@ -328,7 +359,7 @@ impl NativeForecastScheduler {
                 // preserve the source catch path if the successful attempt cannot be persisted
                 if require_history(self.state.attempts.len(), 1).is_ok() {
                     self.state.attempts.push(attempt.clone());
-                    self.state.activation = "active".to_owned();
+                    self.set_activation("active");
                     self.note_checked(now_at.clone());
                     // return only after the durable write completes
                     if self.write(codec).is_ok() {

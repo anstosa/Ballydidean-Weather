@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -59,7 +59,7 @@ const options = {
       error.code = "injected_failure";
       throw error;
     }
-    return { status: "created" };
+    return { status: triggerMode };
   },
 };
 
@@ -85,7 +85,16 @@ try {
   const currentStateUtf8 = await readFile(join(root, "scheduler", "current.json"), "utf8");
   const previousStateUtf8 = await readFile(join(root, "scheduler", "previous.json"), "utf8");
 
+  // retain a normal evidence commit whose optional archive could not open
+  const outageRoot = join(root, "archive-outage");
+  await mkdir(outageRoot, { mode: 0o700 });
+  nowAt = "2026-10-09T00:40:00.000Z";
+  triggerMode = "archive_unavailable";
+  const outage = await new AdjustmentEvidenceScheduler({ ...options, root: outageRoot }).initialize();
+  const archiveOutage = stage(await outage.runDue(), outage);
+
   process.stdout.write(`${JSON.stringify({
+    archiveOutage,
     contractVersion: "weather-forecast-scheduler-node-oracle/v1",
     currentStateUtf8,
     failedTrigger,

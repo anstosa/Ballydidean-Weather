@@ -13,6 +13,7 @@ Fixed fixture contract:
   source archive  <root>/source-fixture.dump.age (<= 1.25 GiB)
   archive digest  <root>/source-fixture.dump.age.sha256
   actual receipt  <root>/.storage-admission.json (operator captures stdout)
+  reset preflight <root>/.worker-current-reset-admission.json
   restore handoff <root>/.restore-handoff.json
   restore secrets <root>/.restore-secrets-<16 lowercase hex>
 
@@ -41,8 +42,22 @@ import re
 import stat
 import subprocess
 import sys
+import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+
+# execute the exact adjacent retention helper bytes without bytecode artifacts
+def load_retention_extension():
+    path = Path(__file__).resolve().with_name('native-benchmark-retention-extension.py')
+    raw = path.read_bytes()
+    module = types.ModuleType('native_benchmark_storage_retention_extension')
+    module.__file__ = str(path)
+    exec(compile(raw, str(path), 'exec'), module.__dict__)  # noqa: S102 - fixed adjacent source
+    return module, hashlib.sha256(raw).hexdigest()
+
+
+retention_extension, RETENTION_HELPER_SHA256 = load_retention_extension()
 
 GIB = 1024 ** 3
 MAX_ADDITIONAL_BYTES = 20 * GIB
@@ -66,9 +81,35 @@ APPROVAL_KEYS = {
 }
 OUTER_FIXED_NAMES = {
     '.fixture-marker.json', '.approved-cap.json', '.storage-admission.json',
+    '.worker-current-reset-admission.json',
     '.restore-handoff.json', '.restore-failure.json',
     'source-fixture.dump.age', 'source-fixture.dump.age.sha256',
     'fixture.ext4', 'mnt',
+    '.worker-current-restore-required.json',
+}
+RESET_ADMISSION_NAME = '.worker-current-reset-admission.json'
+WORKER_RESTORE_GUARD_NAME = '.worker-current-restore-required.json'
+RESTORE_HANDOFF_NAME = '.restore-handoff.json'
+RESTORE_HISTORY_PATTERN = re.compile(
+    r'\.worker-current-restore-([0-9a-f]{64})-'
+    r'(guard|prior-handoff|prior-admission|reset-admission|reset-intent|reset-complete|'
+    r'restore-intent|restored-handoff|verified-storage|completion|failure)\.json',
+)
+MAX_RESTORE_HISTORY_CYCLES = 512
+MAX_RESTORE_HISTORY_MEMBERS = 5632
+WORKER_RESTORE_GUARD_KEYS = {
+    'contractVersion', 'fixtureId', 'fixtureRoot', 'lifecycleId',
+    'restoreHandoffSha256', 'volumeName', 'createdAt', 'nativeEligible',
+    'officialTarget',
+}
+RESTORE_HANDOFF_KEYS = {
+    'schemaVersion', 'kind', 'fixtureId', 'fixtureRoot', 'volumeName',
+    'volumeDevice', 'databaseName', 'imageId', 'imageRepoDigest',
+    'archiveSha256', 'sourceArchiveCiphertextSha256', 'markerSha256',
+    'admissionReceiptSha256', 'approvedCapSha256', 'approvedCapExpiresAt',
+    'expectationSha256', 'expectedLedgerSha256', 'actualLedgerSha256',
+    'counts', 'sampleHash', 'serverVersionNum', 'configSha256',
+    'credentialDirectory', 'credentialManifestSha256', 'completedAt',
 }
 RESTORE_SECRET_NAMES = {
     'weather_admin_password', 'weather_owner_password', 'weather_api_password',
@@ -129,7 +170,7 @@ def validate_marker(marker, contract):
 
 
 # validate the approved cap
-def validate_approval(approval, contract, plan, now):
+def validate_approval(approval, contract, plan, now, retention_identity=None):
     # reject schema expansion
     if not isinstance(approval, dict) or set(approval) != APPROVAL_KEYS:
         raise RuntimeError('Approved-cap receipt has an unexpected schema')
@@ -166,8 +207,20 @@ def validate_approval(approval, contract, plan, now):
     # enforce exact retention
     if expires_at - approved_at != timedelta(seconds=RETENTION_SECONDS):
         raise RuntimeError('Approved-cap receipt must expire exactly 24 hours after approval')
+    effective_expires_at = expires_at
+    # extend only an existing actual fixture bound to both immutable digests
+    if retention_identity is not None:
+        marker_sha256, approval_sha256 = retention_identity
+        effective_expires_at = retention_extension.effective_retention_expiry(
+            contract['fixtureId'],
+            Path(contract['fixtureRoot']),
+            marker_sha256,
+            approval_sha256,
+            approved_at,
+            expires_at,
+        )
     # require current approval
-    if now < approved_at or now >= expires_at:
+    if now < approved_at or now >= effective_expires_at:
         raise RuntimeError('Approved-cap receipt is not currently valid')
 
 
@@ -339,6 +392,8 @@ def allocated_tree_bytes(output, root):
 # validate the outer tree
 def validate_outer_tree(root, mountpoint, owner_uid=0):
     entries = []
+    history_cycles = set()
+    history_members = 0
     root_device = os.lstat(root).st_dev
 
     # inspect one literal entry
@@ -390,13 +445,34 @@ def validate_outer_tree(root, mountpoint, owner_uid=0):
     # inspect every direct child
     for child in sorted(root.iterdir(), key=lambda value: value.name):
         credential_directory = RESTORE_SECRET_DIRECTORY_PATTERN.fullmatch(child.name) is not None
+        history_match = RESTORE_HISTORY_PATTERN.fullmatch(child.name)
         # require one allowlisted name
-        if child.name not in OUTER_FIXED_NAMES and not credential_directory:
+        if (child.name not in OUTER_FIXED_NAMES and not credential_directory and
+                history_match is None):
             raise RuntimeError(f'Unexpected fixture-root entry: {child.name}')
+        # require reset evidence to stay flat and private
+        if child.name == RESET_ADMISSION_NAME or history_match is not None:
+            metadata = os.lstat(child)
+            # reject links, directories, aliases, and broad evidence
+            if (not stat.S_ISREG(metadata.st_mode) or
+                    stat.S_IMODE(metadata.st_mode) != 0o600 or
+                    metadata.st_uid != owner_uid or metadata.st_nlink != 1 or
+                    child.resolve(strict=True) != child):
+                raise RuntimeError(
+                    f'Unexpected non-private reset-history file: {child.name}',
+                )
+        # account for bounded flat restore history
+        if history_match is not None:
+            history_cycles.add(history_match.group(1))
+            history_members += 1
         inspect(child, child if credential_directory else None)
         # require the complete credential set
         if credential_directory and {value.name for value in child.iterdir()} != RESTORE_SECRET_NAMES:
             raise RuntimeError('Fixture credential directory members differ')
+    # reject unbounded retained restore evidence
+    if (len(history_cycles) > MAX_RESTORE_HISTORY_CYCLES or
+            history_members > MAX_RESTORE_HISTORY_MEMBERS):
+        raise RuntimeError('Fixture restore history exceeds its bounded inventory')
     encoded = json.dumps(entries, sort_keys=True, separators=(',', ':')).encode('utf-8')
     return {
         'entryCount': len(entries),
@@ -604,6 +680,89 @@ def collect_actual(contract, plan, common):
     }
 
 
+# collect fixed consumed-worker reset authority
+def collect_reset_authority(contract, actual):
+    root = Path(contract['fixtureRoot'])
+    guard_path = root / WORKER_RESTORE_GUARD_NAME
+    handoff_path = root / RESTORE_HANDOFF_NAME
+    guard, guard_sha256 = read_private_json(guard_path)
+    handoff, handoff_sha256 = read_private_json(handoff_path)
+    return {
+        **actual,
+        'workerRestoreGuard': guard,
+        'workerRestoreGuardPath': str(guard_path),
+        'workerRestoreGuardSha256': guard_sha256,
+        'priorRestoreHandoff': handoff,
+        'priorRestoreHandoffPath': str(handoff_path),
+        'priorRestoreHandoffSha256': handoff_sha256,
+    }
+
+
+# validate fixed consumed-worker reset authority
+def validate_reset_authority(contract, observation):
+    root = Path(contract['fixtureRoot'])
+    guard_path = str(root / WORKER_RESTORE_GUARD_NAME)
+    handoff_path = str(root / RESTORE_HANDOFF_NAME)
+    guard = observation.get('workerRestoreGuard')
+    handoff = observation.get('priorRestoreHandoff')
+    guard_sha256 = observation.get('workerRestoreGuardSha256')
+    handoff_sha256 = observation.get('priorRestoreHandoffSha256')
+    # require the two fixed private inputs and raw digests
+    if (observation.get('workerRestoreGuardPath') != guard_path or
+            observation.get('priorRestoreHandoffPath') != handoff_path or
+            not isinstance(guard_sha256, str) or
+            re.fullmatch(r'[0-9a-f]{64}', guard_sha256) is None or
+            not isinstance(handoff_sha256, str) or
+            re.fullmatch(r'[0-9a-f]{64}', handoff_sha256) is None):
+        raise RuntimeError('Consumed-worker reset authority paths or digests differ')
+    # reject guard schema drift
+    if not isinstance(guard, dict) or set(guard) != WORKER_RESTORE_GUARD_KEYS:
+        raise RuntimeError('Consumed-worker restore guard has an unexpected schema')
+    expected_guard = {
+        'contractVersion': 'weather-native-worker-current-restore-required/v1',
+        'fixtureId': contract['fixtureId'],
+        'fixtureRoot': contract['fixtureRoot'],
+        'nativeEligible': False,
+        'officialTarget': None,
+    }
+    # bind the fixed guard values
+    for key, value in expected_guard.items():
+        # reject any identity mismatch
+        if guard.get(key) != value:
+            raise RuntimeError(f'Consumed-worker restore guard does not bind {key}')
+    lifecycle_pattern = re.compile(re.escape(contract['fixtureId']) + r':[0-9a-f]{32}')
+    volume_pattern = re.compile(re.escape(contract['volumeNamespacePrefix']) + r'slot-0[1-5]')
+    # require one exact fixture lifecycle and owned volume
+    if (not isinstance(guard.get('lifecycleId'), str) or
+            lifecycle_pattern.fullmatch(guard['lifecycleId']) is None or
+            not isinstance(guard.get('volumeName'), str) or
+            volume_pattern.fullmatch(guard['volumeName']) is None or
+            guard.get('restoreHandoffSha256') != handoff_sha256):
+        raise RuntimeError('Consumed-worker restore guard identity differs')
+    created_at = guard.get('createdAt')
+    try:
+        parsed_created_at = datetime.fromisoformat(created_at)
+    except (TypeError, ValueError) as error:
+        raise RuntimeError('Consumed-worker restore guard timestamp is invalid') from error
+    # require an explicit utc creation time
+    if parsed_created_at.tzinfo is None or parsed_created_at.utcoffset() != timedelta(0):
+        raise RuntimeError('Consumed-worker restore guard timestamp is not UTC')
+    # reject prior handoff schema drift
+    if not isinstance(handoff, dict) or set(handoff) != RESTORE_HANDOFF_KEYS:
+        raise RuntimeError('Prior restore handoff has an unexpected schema')
+    # bind the exact prior fixture and volume selected by the guard
+    if (handoff.get('schemaVersion') != 1 or
+            handoff.get('kind') != 'weather-native-rust-rewrite-restore' or
+            handoff.get('fixtureId') != contract['fixtureId'] or
+            handoff.get('fixtureRoot') != contract['fixtureRoot'] or
+            handoff.get('volumeName') != guard['volumeName']):
+        raise RuntimeError('Prior restore handoff identity differs from the restore guard')
+    return {
+        'workerRestoreGuardSha256': guard_sha256,
+        'priorRestoreHandoffSha256': handoff_sha256,
+    }
+
+
 # validate the native host
 def validate_host(observation, approval):
     # require native arm64 linux
@@ -775,7 +934,15 @@ def evaluate(phase, contract, plan, observation, now=None):
     captured_at = now or datetime.now(timezone.utc)
     normalized = validate_plan(plan)
     validate_marker(observation.get('marker'), contract)
-    validate_approval(observation.get('approval'), contract, normalized, captured_at)
+    retention_identity = None
+    # only existing actual admission phases may consume extension authority
+    if phase in ('admit', 'admit-reset'):
+        retention_identity = (
+            observation.get('markerSha256'), observation.get('approvalSha256'),
+        )
+    validate_approval(
+        observation.get('approval'), contract, normalized, captured_at, retention_identity,
+    )
     validate_host(observation, observation['approval'])
     accounting = storage_accounting(normalized, observation)
     receipt = base_receipt(contract, normalized, observation, accounting, phase, captured_at)
@@ -794,8 +961,8 @@ def evaluate(phase, contract, plan, observation, now=None):
             'admitted': False,
         }
     # reject unknown phases
-    if phase != 'admit':
-        raise ValueError('Phase must be estimate or admit')
+    if phase not in ('admit', 'admit-reset'):
+        raise ValueError('Phase must be estimate, admit, or admit-reset')
     allocated = accounting['backingAllocatedBytes']
     logical = accounting['backingLogicalBytes']
     inner = observation.get('innerSpace')
@@ -827,6 +994,9 @@ def evaluate(phase, contract, plan, observation, now=None):
     inner_total = exact_integer(inner.get('totalBytes'), 'innerTotalBytes')
     inner_available = exact_integer(inner.get('availableBytes'), 'innerAvailableBytes')
     actual_peak = accounting['conservativeAdditionalPeakBytes']
+    reset_preflight = phase == 'admit-reset'
+    reset_authority = validate_reset_authority(contract, observation) if reset_preflight else {}
+    inner_threshold = INNER_RESERVE_BYTES if reset_preflight else normalized['innerRequiredBytes']
     admitted = (
         identity_ok and
         inner_available <= inner_total <= logical and
@@ -836,11 +1006,11 @@ def evaluate(phase, contract, plan, observation, now=None):
         allocated >= logical and
         actual_peak <= MAX_ADDITIONAL_BYTES and
         observation['rootSpace']['availableBytes'] >= accounting['rootAdmissionRequiredBytes'] and
-        inner_available >= normalized['innerRequiredBytes']
+        inner_available >= inner_threshold
     )
-    return {
+    actual_receipt = {
         **receipt,
-        'phase': 'actual-admission',
+        'phase': 'consumed-worker-reset-preflight' if reset_preflight else 'actual-admission',
         'fixtureFilesystem': mounted,
         'loopBinding': loop,
         'backingLogicalBytes': logical,
@@ -851,8 +1021,17 @@ def evaluate(phase, contract, plan, observation, now=None):
         'estimatePassed': None,
         'actualAdmissionRequired': False,
         'allocationAuthorized': False,
-        'fixtureUseAuthorized': admitted,
+        'fixtureUseAuthorized': False if reset_preflight else admitted,
         'admitted': admitted,
+    }
+    # preserve the ordinary actual admission schema exactly
+    if not reset_preflight:
+        return actual_receipt
+    return {
+        **actual_receipt,
+        'admissionReceiptPath': str(Path(contract['fixtureRoot']) / RESET_ADMISSION_NAME),
+        **reset_authority,
+        'resetPreflightOnly': True,
     }
 
 
@@ -862,7 +1041,7 @@ def parse_args(argv=None):
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument('phase', choices=('estimate', 'admit'))
+    parser.add_argument('phase', choices=('estimate', 'admit', 'admit-reset'))
     parser.add_argument('--fixture-id', required=True)
     parser.add_argument('--copy-bytes', required=True, type=int)
     parser.add_argument('--backing-bytes', required=True, type=int)
@@ -880,7 +1059,14 @@ def main(argv=None):
         'otherPeakBytes': args.other_peak_bytes,
     }
     common = collect_common(contract, plan)
-    observation = collect_actual(contract, plan, common) if args.phase == 'admit' else common
+    # collect mounted evidence for both actual phases
+    if args.phase in ('admit', 'admit-reset'):
+        observation = collect_actual(contract, plan, common)
+    else:
+        observation = common
+    # bind the fixed prior worker state only for reset preflight
+    if args.phase == 'admit-reset':
+        observation = collect_reset_authority(contract, observation)
     receipt = evaluate(args.phase, contract, plan, observation)
     print(json.dumps(receipt, sort_keys=True, indent=2), flush=True)
     # handle estimate outcome
@@ -890,7 +1076,7 @@ def main(argv=None):
             return 0
         print('PREALLOCATION ESTIMATE DENIED: do not allocate the benchmark fixture.', file=sys.stderr)
         return 2
-    # accept only actual admission
+    # accept only actual admission or reset preflight
     if receipt['admitted']:
         return 0
     print('NATIVE BENCHMARK STORAGE ADMISSION DENIED: do not copy or start the fixture.', file=sys.stderr)

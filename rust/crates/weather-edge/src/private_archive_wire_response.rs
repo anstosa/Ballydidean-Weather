@@ -42,10 +42,17 @@ pub trait PrivateArchiveWireReceiptEncoder {
 impl<P: ArchiveWirePrimitives> PrivateArchiveWireReceiptEncoder for ArchiveWireCodec<P> {
     type Error = ();
 
-    /// serialize the closed listener receipt variants
+    /// Serialize the first fixed-gauge receipt in producer order and retain canonical replay.
     fn encode_receipt(&mut self, receipt: &PrivateArchiveReceipt) -> Result<Vec<u8>, Self::Error> {
-        // use canonical order consistently since node's new and retained receipts can differ in order
-        self.encode(&archive_receipt_value(receipt)).ok_or(())
+        let value = archive_receipt_value(receipt);
+        // replay is canonical but the first Node receipt appends its digest
+        if matches!(
+            receipt,
+            PrivateArchiveReceipt::RainFixedGaugeTargetGapRecorded { fresh: true, .. }
+        ) {
+            return self.primitives().encode_ordered_json(&value).ok_or(());
+        }
+        self.encode(&value).ok_or(())
     }
 }
 
@@ -60,12 +67,15 @@ pub fn archive_receipt_value(receipt: &PrivateArchiveReceipt) -> JsonValue {
             &receipt.state_sha256,
             Some(&receipt.gap_sha256),
         ),
-        PrivateArchiveReceipt::RainFixedGaugeTargetGapRecorded(receipt) => fixed_gauge_gap_value(
-            &receipt.gapAt,
-            &receipt.gapSha256,
-            &receipt.logicalHourAt,
-            &receipt.logicalKeySha256,
-        ),
+        PrivateArchiveReceipt::RainFixedGaugeTargetGapRecorded { receipt, fresh } => {
+            fixed_gauge_gap_value(
+                &receipt.gapAt,
+                &receipt.gapSha256,
+                &receipt.logicalHourAt,
+                &receipt.logicalKeySha256,
+                *fresh,
+            )
+        }
         PrivateArchiveReceipt::RainFixedGaugeTargetGapStatus(status) => {
             fixed_gauge_status_value(status)
         }
@@ -93,9 +103,15 @@ pub fn archive_receipt_value(receipt: &PrivateArchiveReceipt) -> JsonValue {
     }
 }
 
-/// Reuse one fixed-gauge disposition mapping for both returned contract forms.
-fn fixed_gauge_gap_value(gap_at: &str, digest: &str, hour: &str, key: &str) -> JsonValue {
-    JsonValue::Object(vec![
+/// Match the predecessor's fresh digest suffix without changing durable replay order.
+fn fixed_gauge_gap_value(
+    gap_at: &str,
+    digest: &str,
+    hour: &str,
+    key: &str,
+    fresh: bool,
+) -> JsonValue {
+    let mut fields = Vec::from([
         member(
             "contractVersion",
             string(RainFixedGaugeTargetGapReceiptContractVersionLiteral::WIRE_VALUE),
@@ -112,7 +128,12 @@ fn fixed_gauge_gap_value(gap_at: &str, digest: &str, hour: &str, key: &str) -> J
             "reason",
             string(RainFixedGaugeTargetGapInputReasonLiteral::WIRE_VALUE),
         ),
-    ])
+    ]);
+    // the predecessor appends the hash after first publication
+    if fresh {
+        fields[2..].rotate_left(1);
+    }
+    JsonValue::Object(fields)
 }
 
 /// Materialize the generated status discriminant without adding a synthetic gap.
@@ -140,6 +161,7 @@ fn fixed_gauge_status_value(status: &RainFixedGaugeTargetGapStatus) -> JsonValue
                     &present.gap.gapSha256,
                     &present.gap.logicalHourAt,
                     &present.gap.logicalKeySha256,
+                    false,
                 ),
             ),
             member(

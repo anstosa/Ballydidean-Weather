@@ -9,12 +9,12 @@ use crate::edge_wire_json_responses::{
     materialize_viewer_context,
 };
 use crate::{
-    EdgeForecastCaptureAdmission, EdgeForecastTerminalObserver, ForecastAdjustmentScorecardBody,
-    ForecastEvidenceWindow, ForecastRecordedProductBody, ForecastResponseEvidenceStore,
-    PublicServingApplicationBody, PublicServingHeaderProfile, WeatherEdgeDispatchBoundary,
-    WeatherEdgeDispatchOutcome, WeatherEdgeDispatchPortSet, WeatherEdgeDispatchRequest,
-    WidgetForecastApplicationBody, XweatherMapProxyBody, XweatherTileBody, XweatherTileCacheStatus,
-    dispatch_edge_reply,
+    EdgeForecastCaptureActivation, EdgeForecastCaptureAdmission, EdgeForecastTerminalObserver,
+    ForecastAdjustmentScorecardBody, ForecastEvidenceWindow, ForecastRecordedProductBody,
+    ForecastResponseEvidenceStore, PublicServingApplicationBody, PublicServingHeaderProfile,
+    WeatherEdgeDispatchBoundary, WeatherEdgeDispatchOutcome, WeatherEdgeDispatchPortSet,
+    WeatherEdgeDispatchRequest, WidgetForecastApplicationBody, XweatherMapProxyBody,
+    XweatherTileBody, XweatherTileCacheStatus, dispatch_edge_reply,
 };
 
 const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
@@ -234,7 +234,7 @@ pub type EdgeWireDispatchOutcome<Reply> = Result<Reply, WeatherEdgeDispatchBound
 pub fn handle_edge_wire_request<Ports, Store, Encoder>(
     request: WeatherEdgeDispatchRequest<'_>,
     ports: Ports,
-    capture: EdgeForecastCaptureAdmission,
+    capture: EdgeForecastCaptureAdmission<impl EdgeForecastCaptureActivation>,
     normalize_window: impl FnOnce(&str) -> Option<ForecastEvidenceWindow>,
     store: &mut Store,
     encoder: &mut Encoder,

@@ -79,10 +79,11 @@ pub fn adjustment_maintenance_response_value(
         AdjustmentMaintenanceResponseBody::RainControlStateStage(receipt) => archive_receipt_value(
             &PrivateArchiveReceipt::RainControlStateStaged(receipt.clone()),
         ),
-        AdjustmentMaintenanceResponseBody::RainFixedGaugeTargetGap(receipt) => {
-            archive_receipt_value(&PrivateArchiveReceipt::RainFixedGaugeTargetGapRecorded(
-                receipt.clone(),
-            ))
+        AdjustmentMaintenanceResponseBody::RainFixedGaugeTargetGap { receipt, fresh } => {
+            archive_receipt_value(&PrivateArchiveReceipt::RainFixedGaugeTargetGapRecorded {
+                receipt: receipt.clone(),
+                fresh: *fresh,
+            })
         }
         AdjustmentMaintenanceResponseBody::RainFixedGaugeTargetGapStatus(status) => {
             archive_receipt_value(&PrivateArchiveReceipt::RainFixedGaugeTargetGapStatus(
@@ -97,22 +98,8 @@ pub fn adjustment_maintenance_response_value(
 
 /// Preserve the database projection's member order and explicit nullable occupancy fields.
 fn schedule_slot_value(slot: &AdjustmentShadowRegistrationSlot) -> JsonValue {
+    // Node stringifies these fixed jsonb fields in PostgreSQL's emitted order
     object([
-        (
-            "contractVersion",
-            text(AdjustmentShadowRegistrationSlotContractVersionLiteral::WIRE_VALUE),
-        ),
-        ("epochWitnessSha256", text(&slot.epochWitnessSha256)),
-        (
-            "family",
-            enum_text(slot.family, AdjustmentShadowFamily::WIRE_VALUES),
-        ),
-        ("horizonEndAt", text(&slot.horizonEndAt)),
-        (
-            "registrationSha256",
-            nullable(&slot.registrationSha256, |value| text(value)),
-        ),
-        ("scheduleContractSha256", text(&slot.scheduleContractSha256)),
         (
             "state",
             enum_text(
@@ -121,9 +108,24 @@ fn schedule_slot_value(slot: &AdjustmentShadowRegistrationSlot) -> JsonValue {
             ),
         ),
         (
+            "family",
+            enum_text(slot.family, AdjustmentShadowFamily::WIRE_VALUES),
+        ),
+        (
             "terminalAt",
             nullable(&slot.terminalAt, |value| text(value)),
         ),
+        ("horizonEndAt", text(&slot.horizonEndAt)),
+        (
+            "contractVersion",
+            text(AdjustmentShadowRegistrationSlotContractVersionLiteral::WIRE_VALUE),
+        ),
+        ("epochWitnessSha256", text(&slot.epochWitnessSha256)),
+        (
+            "registrationSha256",
+            nullable(&slot.registrationSha256, |value| text(value)),
+        ),
+        ("scheduleContractSha256", text(&slot.scheduleContractSha256)),
     ])
 }
 
@@ -148,5 +150,42 @@ const fn maintenance_error_code(error: AdjustmentMaintenanceErrorCode) -> &'stat
         AdjustmentMaintenanceErrorCode::NotFound => "not_found",
         AdjustmentMaintenanceErrorCode::RevisionSpoolFull => "revision_spool_full",
         AdjustmentMaintenanceErrorCode::ShadowRejected => "shadow_rejected",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NativeWirePrimitives;
+    use weather_contracts::Nullable;
+
+    /// Match the predecessor's JSON.stringify bytes for an ordinary PostgreSQL slot.
+    #[test]
+    fn schedule_slot_wire_preserves_postgres_member_order() {
+        let body = AdjustmentMaintenanceResponseBody::ScheduleSlots(vec![
+            AdjustmentShadowRegistrationSlot {
+                contractVersion: AdjustmentShadowRegistrationSlotContractVersionLiteral,
+                epochWitnessSha256: "a".repeat(64),
+                family: AdjustmentShadowFamily::Temperature,
+                horizonEndAt: "2029-08-27T07:00:00.000Z".to_owned(),
+                registrationSha256: Nullable::Null,
+                scheduleContractSha256: "b".repeat(64),
+                state: AdjustmentShadowRegistrationSlotStateEnum::Free,
+                terminalAt: Nullable::Null,
+            },
+        ]);
+        let expected = format!(
+            concat!(
+                "[{{\"state\":\"free\",\"family\":\"temperature\",\"terminalAt\":null,",
+                "\"horizonEndAt\":\"2029-08-27T07:00:00.000Z\",",
+                "\"contractVersion\":\"adjustment-shadow-registration-slot/v3\",",
+                "\"epochWitnessSha256\":\"{}\",\"registrationSha256\":null,",
+                "\"scheduleContractSha256\":\"{}\"}}]"
+            ),
+            "a".repeat(64),
+            "b".repeat(64),
+        );
+        let mut encoder = NativeAdjustmentMaintenanceWireEncoder::new(NativeWirePrimitives);
+        assert_eq!(encoder.encode(&body).unwrap(), expected.as_bytes());
     }
 }

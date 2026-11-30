@@ -363,12 +363,14 @@ impl ScheduledRunFailureCommandPort for FixtureSession {
                 FinalizeFailedIngestionBind::BigintText("run-tempest".to_owned()),
                 FinalizeFailedIngestionBind::BigintText(SOURCE_ID.to_owned()),
                 FinalizeFailedIngestionBind::Count(3),
-                FinalizeFailedIngestionBind::NullableJson(None),
+                FinalizeFailedIngestionBind::NullableJson(Some(SerializedJson::admitted(
+                    r#"{"http_status":503}"#.to_owned(),
+                ))),
                 FinalizeFailedIngestionBind::Classification(
                     IngestionErrorClassification::Retryable,
                 ),
                 FinalizeFailedIngestionBind::Text("provider_server_error".to_owned()),
-                FinalizeFailedIngestionBind::Text("provider_server_error".to_owned()),
+                FinalizeFailedIngestionBind::Text("still unavailable".to_owned()),
             ]
         );
         self.trace.borrow_mut().push("failure-finalize".to_owned());
@@ -1044,7 +1046,7 @@ struct RejectOther;
 
 impl<Repository> WorkerScheduledSourceDispatcher<Repository> for RejectOther {
     /// reject accidental fallback routing for the exact Tempest source.
-    fn run_source<C: FnMut() -> i64>(
+    fn run_source_before_success<C: FnMut() -> i64>(
         &mut self,
         _repository: &mut Repository,
         _source: &WorkerDueSource,
