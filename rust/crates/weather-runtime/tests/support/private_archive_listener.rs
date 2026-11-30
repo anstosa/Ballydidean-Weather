@@ -55,13 +55,15 @@ fn private_listener_gap_routes_match_original_node() {
         );
         assert_eq!(response.headers.cache_control, "no-store");
         let expected = fs::read(fixture.0.join(format!("{name}.response.json"))).unwrap();
-        let value = NodePrimitives.decode_json(&expected).unwrap();
-        // node's first and retry responses may order keys differently; identities and values are exact
-        assert_eq!(
-            response.body.as_bytes(),
-            NodePrimitives.encode_sorted_json(&value).unwrap(),
-            "{name}"
-        );
+        // gauge receipts now preserve Node's exact first-write, replay, and status bytes
+        let expected = if name.starts_with("gauge-") {
+            expected
+        } else {
+            // shadow and revision receipts still use the canonical wire encoder
+            let value = NodePrimitives.decode_json(&expected).unwrap();
+            NodePrimitives.encode_sorted_json(&value).unwrap()
+        };
+        assert_eq!(response.body.as_bytes(), expected, "{name}");
     }
     // verify byte-identical retained dispositions independently of the wire result
     for directory in [
