@@ -45,6 +45,14 @@ test("native publication proves selected images before publishing", () => {
   assert.match(workflow, /--provenance=true --push/u);
 });
 
+// keep publication as strict as CI for both Docker encodings of absent fields
+test("native publication treats omitted and null image options as absent", () => {
+  // reject populated fields even when Docker omits other optional keys
+  for (const field of ["Entrypoint", "Healthcheck", "ExposedPorts", "Volumes"]) {
+    assert.ok(workflow.includes(`assert.equal(image.Config.${field} ?? null, null);`), field);
+  }
+});
+
 // bind the immutable published configurations to canonical extracted material and its source commit
 test("native publication artifact closes config material and source identities", () => {
   assert.match(workflow, /remote_config.*local_config/su);
