@@ -1015,6 +1015,48 @@ fn pair_cancellation_failure(attempts: u8) -> ProviderFailure {
     }
 }
 
+/// Validate an absolute outbound URL and exclude user-info credentials.
+fn validate_url(url: &Url) -> Result<(), NativeOutboundHttpError> {
+    // admit only targets supported by the selected connector
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(NativeOutboundHttpError::InvalidRequest);
+    }
+    Ok(())
+}
+
+/// Recognize one status followed by Fetch redirect mode.
+const fn redirect_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+/// Compare the scheme, host, and effective port of two URLs.
+fn same_origin(left: &Url, right: &Url) -> bool {
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
+/// Parse one honest content length while ignoring absent or malformed values like Fetch.
+fn declared_body_bytes(headers: &HeaderMap) -> Option<u64> {
+    headers.get(CONTENT_LENGTH)?.to_str().ok()?.parse().ok()
+}
+
+/// Bound one Hyper client failure without retaining request target material.
+fn transport_error(error: impl Display) -> NativeOutboundHttpError {
+    NativeOutboundHttpError::Transport(error.to_string())
+}
+
 #[cfg(test)]
 mod paired_cancellation {
     use super::*;
@@ -1059,46 +1101,4 @@ mod paired_cancellation {
             Err(ProviderSleepError::Failure(pair_cancellation_failure(2)))
         );
     }
-}
-
-/// Validate an absolute outbound URL and exclude user-info credentials.
-fn validate_url(url: &Url) -> Result<(), NativeOutboundHttpError> {
-    // admit only targets supported by the selected connector
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return Err(NativeOutboundHttpError::InvalidRequest);
-    }
-    Ok(())
-}
-
-/// Recognize one status followed by Fetch redirect mode.
-const fn redirect_status(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::MOVED_PERMANENTLY
-            | StatusCode::FOUND
-            | StatusCode::SEE_OTHER
-            | StatusCode::TEMPORARY_REDIRECT
-            | StatusCode::PERMANENT_REDIRECT
-    )
-}
-
-/// Compare the scheme, host, and effective port of two URLs.
-fn same_origin(left: &Url, right: &Url) -> bool {
-    left.scheme() == right.scheme()
-        && left.host_str() == right.host_str()
-        && left.port_or_known_default() == right.port_or_known_default()
-}
-
-/// Parse one honest content length while ignoring absent or malformed values like Fetch.
-fn declared_body_bytes(headers: &HeaderMap) -> Option<u64> {
-    headers.get(CONTENT_LENGTH)?.to_str().ok()?.parse().ok()
-}
-
-/// Bound one Hyper client failure without retaining request target material.
-fn transport_error(error: impl Display) -> NativeOutboundHttpError {
-    NativeOutboundHttpError::Transport(error.to_string())
 }
