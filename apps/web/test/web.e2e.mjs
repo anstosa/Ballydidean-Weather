@@ -8681,7 +8681,7 @@ test("forecast charts share one touch-controlled crosshair", { timeout: 60_000 }
         "air-quality": [0, 100],
         clouds: [0, 100],
         pressure: [-6, 6],
-        "rain-rate": [0, 25.4],
+        "rain-rate": [0, 7.62],
         temperature: [-1.1111111111, 26.6666666667],
         tide: [-0.3048, 3.6576],
         "uv-index": [0, 4],

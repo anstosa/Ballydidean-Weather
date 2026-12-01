@@ -3636,7 +3636,7 @@ test("dashboard separates current conditions from the historical logs route", (c
   assert.match(forecastHtml, /data-forecast-light="day"/u);
   assert.match(forecastHtml, /data-forecast-chart="temperature"[\s\S]*?data-forecast-min="-1\.1111111111"[\s\S]*?data-forecast-max="26\.6666666667"/u);
   assert.match(forecastHtml, /data-forecast-chart="wind"[\s\S]*?data-forecast-min="0"[\s\S]*?data-forecast-max="22\.3519999995"/u);
-  assert.match(forecastHtml, /data-forecast-chart="rain-rate"[\s\S]*?data-forecast-min="0"[\s\S]*?data-forecast-max="25\.4"/u);
+  assert.match(forecastHtml, /data-forecast-chart="rain-rate"[\s\S]*?data-forecast-min="0"[\s\S]*?data-forecast-max="7\.62"/u);
   assert.match(forecastHtml, /data-forecast-chart="clouds"[\s\S]*?data-forecast-format="cloudCover"[\s\S]*?data-forecast-min="0"[\s\S]*?data-forecast-max="100"/u);
   assert.match(forecastHtml, /data-forecast-chart="uv-index"[\s\S]*?data-forecast-min="0"[\s\S]*?data-forecast-max="4"/u);
   assert.match(forecastHtml, /data-forecast-chart="tide"[\s\S]*?data-forecast-min="-0\.3048"[\s\S]*?data-forecast-max="3\.6576"/u);
@@ -4232,6 +4232,39 @@ test("forecast pressure context fills only the opening windows from one retained
       assert.deepEqual(fallback.data, forecast);
     }
   }
+});
+
+// verify rain colors and the capped plot without capping the selected measurement
+test("forecast rain uses NWS bands and caps only the plotted height", () => {
+  const rates = [null, 0, 2.54, 2.55, 7.62, 12.7];
+  const forecast = rates.map(
+    // create one hour at or across each intensity cutoff
+    (rate, index) => ({
+      ...forecastRecord,
+      id: String(201 + index),
+      metrics: { ...forecastRecord.metrics, precipitationMm: null, precipitationRateMmPerHour: rate },
+      validAt: `2026-08-21T${String(18 + index)}:00:00.000Z`,
+    }),
+  );
+  const state = { ...forecastState(forecast, null), current: [{ ...record, validAt: forecast.at(-1).validAt }] };
+  const rain = forecastChartHtml(renderWeatherDashboard(state, "forecast"), "rain-rate");
+  assert.match(rain, /forecast-chart-scale-maximum">0\.3 in\/h</u);
+  assert.match(rain, /forecast-chart-scale-minimum">0 in\/h</u);
+  assert.deepEqual(forecastChartSeries(rain, "rain-rate"), [{ label: "Rate", values: rates }]);
+  assert.match(rain, /data-forecast-value="0">0\.5 in\/h</u);
+  assert.match(rain, /480\.00,52\.00 600\.00,52\.00 720\.00,52\.00/u);
+  const colors = [...rain.matchAll(/stop-color="([^"]+)"/gu)].map(
+    // retain the rendered stop at each forecast hour and right boundary
+    (match) => match[1],
+  );
+  assert.deepEqual(colors, [
+    "rgb(136, 136, 130)", "rgb(84, 84, 80)", "rgb(105, 133, 155)",
+    "rgb(56, 120, 197)", "rgb(56, 120, 197)", "rgb(124, 81, 116)", "rgb(124, 81, 116)",
+  ]);
+
+  const metricState = { ...state, units: { ...state.units, precipitation: "millimeters" } };
+  const metricRain = forecastChartHtml(renderWeatherDashboard(metricState, "forecast"), "rain-rate");
+  assert.match(metricRain, /forecast-chart-scale-maximum">7\.62 mm\/h</u);
 });
 
 // keep unavailable rolling windows as visible breaks in the pressure chart

@@ -7449,7 +7449,7 @@ function buildForecastCharts(
         // dry zeros and past-only corrections never color the rain icon
         (reading, index) => adjustmentValuesDiffer(reading, rawRain[index] ?? null),
       ),
-      domain: { maximum: 25.4, minimum: 0 },
+      domain: FIXED_FORECAST_DOMAINS.rainRate,
       format: "precipitationRate",
       icon: "rainy",
       key: "rain-rate",
@@ -7645,8 +7645,12 @@ const HISTORICAL_FORECAST_DOMAINS = {
   airQuality: { maximum: 100, minimum: 0 },
 } as const;
 
+// convert the nws 0.10 and 0.30 inch per hour cutoffs to millimeters per hour
+const NWS_RAIN_RATE_MAXIMUM = { light: 2.54, moderate: 7.62 } as const;
+
 // retain the requested consumer chart scales in canonical units
 const FIXED_FORECAST_DOMAINS = {
+  rainRate: { maximum: NWS_RAIN_RATE_MAXIMUM.moderate, minimum: 0 },
   tide: { maximum: 3.6576, minimum: -0.3048 },
   uvIndex: { maximum: 4, minimum: 0 },
 } as const;
@@ -7681,7 +7685,7 @@ function forecastLineGradientId(chartKey: string, seriesIndex: number): string {
   return `forecast-line-${chartKey}-${String(seriesIndex)}`;
 }
 
-// match each plotted value to its current-condition color
+// match each plotted value to its metric-specific color
 function forecastLineColor(
   format: ForecastChartFormat,
   value: number | null,
@@ -7695,7 +7699,7 @@ function forecastLineColor(
     case "windSpeed":
       return windBand(value, value).color;
     case "precipitationRate":
-      return rainBand(value).color;
+      return forecastRainLineColor(value);
     case "airQuality":
       return airQualityBand(value).color;
     case "uvIndex":
@@ -7717,6 +7721,26 @@ function forecastLineColor(
       return value >= previous ? "rgb(56, 120, 197)" : "rgb(124, 81, 116)";
     }
   }
+}
+
+// color forecast rain by nws intensity before clamping the plotted height
+function forecastRainLineColor(value: number | null): string {
+  // keep missing or invalid rates distinct from dry hours
+  if (value === null || !Number.isFinite(value) || value < 0) {
+    return unavailableBand("").color;
+  }
+
+  // retain a neutral baseline for dry hours
+  if (value === 0) {
+    return "rgb(84, 84, 80)";
+  }
+
+  // distinguish light rain from the stronger blue used for moderate rain
+  if (value <= NWS_RAIN_RATE_MAXIMUM.light) {
+    return "rgb(105, 133, 155)";
+  }
+
+  return value <= NWS_RAIN_RATE_MAXIMUM.moderate ? "rgb(56, 120, 197)" : "rgb(124, 81, 116)";
 }
 
 // render one shared forecast time axis
@@ -7943,7 +7967,10 @@ function formatForecastChartAxisValue(
   format: ForecastChartFormat,
   units: UnitPreferences,
 ): string {
-  const measurement = formatForecastChartValue(value, format, units);
+  // retain the exact converted rain cutoff on the metric axis
+  const measurement = format === "precipitationRate"
+    ? formatPrecipitationRate(value, units, 2)
+    : formatForecastChartValue(value, format, units);
   return compactMeasurement(measurement) ?? "—";
 }
 
@@ -14779,8 +14806,9 @@ function formatPrecipitationAccumulation(
 function formatPrecipitationRate(
   value: number | null,
   units: UnitPreferences,
+  maximumFractionDigits?: number,
 ): FormattedMeasurement {
-  const measurement = formatMeasurement(value, "precipitation", units);
+  const measurement = formatMeasurement(value, "precipitation", units, maximumFractionDigits);
   return {
     unit: measurement.unit.length === 0 ? "" : `${measurement.unit}/h`,
     value: measurement.value,
