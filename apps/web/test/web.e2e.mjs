@@ -9004,7 +9004,8 @@ test("forecast skeletons expose every chart label on the reserved cards", { time
 
   try {
     browser = await launchBrowser();
-    const page = await createFixturePage(browser, { viewport: { height: 844, width: 390 } });
+    // isolate held forecast requests from automatic hosted-update reloads
+    const page = await createFixturePage(browser, { serviceWorkers: "block", viewport: { height: 844, width: 390 } });
     let releaseForecastReads;
     const forecastReadsReleased = new Promise(
       // expose one deterministic forecast gate

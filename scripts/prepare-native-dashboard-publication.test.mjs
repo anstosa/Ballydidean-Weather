@@ -136,7 +136,7 @@ function requestFixture(targetRelease = TARGET_RELEASE, targetCommit = TARGET_CO
 // bind the dashboard fixture to the reviewed rain-rate inventory refresh
 function rainInventoryRequest(
   targetRelease = "2026.12.01-1",
-  targetCommit = "f4a1fe129a95db5d5633bb2a4798d084d6824d45",
+  targetCommit = "9518ce533757eb4654e520769740a991667709bc",
 ) {
   const request = requestFixture(targetRelease, targetCommit);
   request.coreRelease = request.sourceRelease = "2026.11.30-2";

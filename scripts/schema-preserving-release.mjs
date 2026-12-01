@@ -42,7 +42,7 @@ const RAIN_DASHBOARD_INVENTORY_TRANSITION = Object.freeze({
   coreRelease: "2026.11.30-2",
   path: "config/backend-runtime-inventory.json",
   sourceSha256: "29ce35922f128f68bd2bb958667e4a7cc52430148ee2cb8778275eb5d7cc36fa",
-  targetCommit: "f4a1fe129a95db5d5633bb2a4798d084d6824d45",
+  targetCommit: "9518ce533757eb4654e520769740a991667709bc",
   targetRelease: "2026.12.01-1",
   targetSha256: "5869735946d551fdddb89eb58f2c08e3c021669ea60e97736c5fa391acce8e0a",
 });
