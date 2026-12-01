@@ -35,6 +35,17 @@ export const APP_QUERY_TRANSITION = Object.freeze({
   sourceSha256: "073b2308f7deb663a0bdefefc75930dedaa1b4abc6bc40b4fda04524b1cb600c",
   targetSha256: "2715e7641fde21303ffcbf47a0cdf0157cc9f32f11211b8a66bad11f1e7aee59",
 });
+// authorize only the reviewed forecast chart inventory refresh on the retained native core
+const RAIN_DASHBOARD_INVENTORY_TRANSITION = Object.freeze({
+  coreCommit: "c765fd81364cd71f81a7c6f6c3d39f387278acb0",
+  corePublicationSha256: "30f026d8c9b4764a8cf36599ed7cf08c7867b8c51e310852d26cfea11c2d6ae4",
+  coreRelease: "2026.11.30-2",
+  path: "config/backend-runtime-inventory.json",
+  sourceSha256: "29ce35922f128f68bd2bb958667e4a7cc52430148ee2cb8778275eb5d7cc36fa",
+  targetCommit: "f4a1fe129a95db5d5633bb2a4798d084d6824d45",
+  targetRelease: "2026.12.01-1",
+  targetSha256: "5869735946d551fdddb89eb58f2c08e3c021669ea60e97736c5fa391acce8e0a",
+});
 export const RUNTIME_GENERATION_CONTRACT_VERSION = "weather-runtime-generation/v1";
 export const RUNTIME_GENERATION_NODE = "node-v1";
 export const RUNTIME_GENERATION_RUST = "rust-v1";
@@ -258,6 +269,12 @@ export function validateProtectedTrees(sourceTree, targetTree, contractVersion =
   if (contractVersion !== CONTRACT_VERSION && contractVersion !== LEGACY_CONTRACT_VERSION) {
     fail("contractVersion is invalid");
   }
+  return compareProtectedTrees(sourceTree, targetTree,
+    contractVersion === CONTRACT_VERSION ? APP_QUERY_TRANSITION : undefined);
+}
+
+// compare exact protected membership and allow only the selected byte transition
+function compareProtectedTrees(sourceTree, targetTree, transition) {
   validateTree(sourceTree, "sourceTree");
   validateTree(targetTree, "targetTree");
   // reject membership drift
@@ -268,17 +285,17 @@ export function validateProtectedTrees(sourceTree, targetTree, contractVersion =
   for (let index = 0; index < sourceTree.length; index += 1) {
     const source = sourceTree[index];
     const target = targetTree[index];
-    const reviewedQuery = contractVersion === CONTRACT_VERSION
-      && source.path === APP_QUERY_TRANSITION.path
-      && target.path === APP_QUERY_TRANSITION.path
-      && source.sha256 === APP_QUERY_TRANSITION.sourceSha256
-      && target.sha256 === APP_QUERY_TRANSITION.targetSha256;
+    const reviewedTransition = transition !== undefined
+      && source.path === transition.path
+      && target.path === transition.path
+      && source.sha256 === transition.sourceSha256
+      && target.sha256 === transition.targetSha256;
     // reject membership drift and every unreviewed byte change
     if (
-      sourceTree[index].path !== targetTree[index].path
-      || (sourceTree[index].sha256 !== targetTree[index].sha256 && !reviewedQuery)
+      source.path !== target.path
+      || (source.sha256 !== target.sha256 && !reviewedTransition)
     ) {
-      fail(`protected tree drifted at ${sourceTree[index].path}`);
+      fail(`protected tree drifted at ${source.path}`);
     }
   }
   return true;
@@ -705,11 +722,20 @@ export function validateNativeDashboardPublication(
     value.targetCommit, value.targetRelease);
   validateWorkflow(value.publish, { keys: PUBLISH_KEYS, label: "publish", name: "Publish production images" },
     value.targetCommit, value.targetRelease);
-  // retain independent workflow evidence and byte-identical protected core membership
+  // retain independent workflow evidence and exact protected core membership
   if (value.check.databaseId === value.publish.databaseId) {
     fail("native dashboard workflow runs must differ");
   }
-  validateProtectedTrees(value.coreTree, value.targetTree, LEGACY_CONTRACT_VERSION);
+  const rainInventory = RAIN_DASHBOARD_INVENTORY_TRANSITION;
+  // scope the inventory exception to the reviewed first override on this exact core
+  const transition = value.coreRelease === rainInventory.coreRelease
+    && value.coreCommit === rainInventory.coreCommit
+    && value.corePublicationSha256 === rainInventory.corePublicationSha256
+    && value.sourceRelease === rainInventory.coreRelease
+    && value.targetCommit === rainInventory.targetCommit
+    && value.targetRelease === rainInventory.targetRelease
+    ? rainInventory : undefined;
+  compareProtectedTrees(value.coreTree, value.targetTree, transition);
   return value;
 }
 

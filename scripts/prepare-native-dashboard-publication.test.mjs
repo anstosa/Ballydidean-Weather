@@ -14,7 +14,11 @@ import {
   prepareNativeDashboardPublication,
   validateNativeDashboardPublication,
 } from "./prepare-native-dashboard-publication.mjs";
-import { nativeCanonicalSha256 } from "./schema-preserving-release.mjs";
+import {
+  LEGACY_CONTRACT_VERSION,
+  nativeCanonicalSha256,
+  validateProtectedTrees,
+} from "./schema-preserving-release.mjs";
 
 const SCRIPT = new URL("./prepare-native-dashboard-publication.mjs", import.meta.url).pathname;
 const INSTALLED_VALIDATOR = new URL("./schema-preserving-release.mjs", import.meta.url).pathname;
@@ -28,9 +32,9 @@ const CORE_RELEASE = "2099.01.01-1";
 const TARGET_RELEASE = "2099.01.01-2";
 
 // build one independently inspected native image-material fixture
-function inspectedMaterial() {
+function inspectedMaterial(targetCommit) {
   const input = JSON.parse(readFileSync(MATERIAL_FIXTURE, "utf8"));
-  input.source.commit = TARGET_COMMIT;
+  input.source.commit = targetCommit;
   const material = buildRustRuntimeImageMaterial(input);
   material.artifactClass = RUNTIME_IMAGE_MATERIAL_INSPECTION_CLASS;
   material.inspection = {
@@ -58,14 +62,14 @@ function protectedTree() {
 }
 
 // build one complete web-only native publication request
-function requestFixture() {
-  const imageMaterial = inspectedMaterial();
+function requestFixture(targetRelease = TARGET_RELEASE, targetCommit = TARGET_COMMIT) {
+  const imageMaterial = inspectedMaterial(targetCommit);
   const releaseEvidence = {
     check: {
       conclusion: "success",
       databaseId: 301,
       event: "push",
-      headSha: TARGET_COMMIT,
+      headSha: targetCommit,
       name: "Check",
       status: "completed",
       url: "https://github.com/anstosa/Ballydidean-Weather/actions/runs/301",
@@ -75,16 +79,16 @@ function requestFixture() {
       conclusion: "success",
       databaseId: 302,
       event: "push",
-      headBranch: TARGET_RELEASE,
-      headSha: TARGET_COMMIT,
+      headBranch: targetRelease,
+      headSha: targetCommit,
       name: "Publish production images",
       status: "completed",
       url: "https://github.com/anstosa/Ballydidean-Weather/actions/runs/302",
     },
     serverImage: `ghcr.io/anstosa/weather-server@sha256:${"d".repeat(64)}`,
     serverImageId: `sha256:${"e".repeat(64)}`,
-    targetCommit: TARGET_COMMIT,
-    targetRelease: TARGET_RELEASE,
+    targetCommit,
+    targetRelease,
     validatorSha256: "f".repeat(64),
     webImage: `ghcr.io/anstosa/weather-web@sha256:${"1".repeat(64)}`,
     webImageId: `sha256:${"2".repeat(64)}`,
@@ -108,8 +112,8 @@ function requestFixture() {
         reference: releaseEvidence.webImage,
       },
     ],
-    release: TARGET_RELEASE,
-    sourceCommit: TARGET_COMMIT,
+    release: targetRelease,
+    sourceCommit: targetCommit,
   };
   const coreTree = protectedTree();
   return {
@@ -127,6 +131,22 @@ function requestFixture() {
     sourceWebImageId: `sha256:${"5".repeat(64)}`,
     targetTree: structuredClone(coreTree),
   };
+}
+
+// bind the dashboard fixture to the reviewed rain-rate inventory refresh
+function rainInventoryRequest(
+  targetRelease = "2026.12.01-1",
+  targetCommit = "f4a1fe129a95db5d5633bb2a4798d084d6824d45",
+) {
+  const request = requestFixture(targetRelease, targetCommit);
+  request.coreRelease = request.sourceRelease = "2026.11.30-2";
+  request.coreCommit = request.sourceCommit = "c765fd81364cd71f81a7c6f6c3d39f387278acb0";
+  request.corePublicationSha256 = request.sourcePublicationSha256 =
+    "30f026d8c9b4764a8cf36599ed7cf08c7867b8c51e310852d26cfea11c2d6ae4";
+  const path = "config/backend-runtime-inventory.json";
+  request.coreTree.splice(1, 0, { path, sha256: "29ce35922f128f68bd2bb958667e4a7cc52430148ee2cb8778275eb5d7cc36fa" });
+  request.targetTree.splice(1, 0, { path, sha256: "5869735946d551fdddb89eb58f2c08e3c021669ea60e97736c5fa391acce8e0a" });
+  return request;
 }
 
 // write one private bounded request for the command interface
@@ -157,9 +177,9 @@ test("prepares one exact native dashboard publication", () => {
   );
 });
 
-// prove the actual CLI emits and reads the admitted publication deterministically
-test("CLI prepares validates and projects one dashboard publication", () => {
-  const request = requestFixture();
+// prove the installed cli admits the exact reviewed inventory refresh
+test("CLI prepares validates and projects the rain-rate dashboard publication", () => {
+  const request = rainInventoryRequest();
   const directory = mkdtempSync(join(tmpdir(), "native-dashboard-publication-"));
   try {
     const requestPath = privateJson(directory, request);
@@ -172,9 +192,9 @@ test("CLI prepares validates and projects one dashboard publication", () => {
       INSTALLED_VALIDATOR,
       "validate-dashboard-publication",
       publicationPath,
-      TARGET_RELEASE,
-      CORE_RELEASE,
-      CORE_RELEASE,
+      request.releaseEvidence.targetRelease,
+      request.coreRelease,
+      request.sourceRelease,
     ], { encoding: "utf8" });
     assert.equal(validated.status, 0, validated.stderr);
     const field = spawnSync(process.execPath, [
@@ -205,4 +225,33 @@ test("rejects protected tree and independent image drift", () => {
     () => prepareNativeDashboardPublication(imageDrift),
     /publishedImages\[1\] differs/u,
   );
+});
+
+// admit only the exact approved inventory delta in the dashboard lane
+test("admits the rain-rate inventory refresh only for its bound dashboard release", () => {
+  const request = rainInventoryRequest();
+  assert.equal(prepareNativeDashboardPublication(request).targetRelease, "2026.12.01-1");
+  assert.throws(
+    () => validateProtectedTrees(request.coreTree, request.targetTree, LEGACY_CONTRACT_VERSION),
+    /protected tree drifted at config\/backend-runtime-inventory\.json/u,
+  );
+
+  // refuse arbitrary old or new inventory bytes and unrelated protected changes
+  for (const [tree, index] of [["coreTree", 1], ["targetTree", 1], ["targetTree", 2]]) {
+    const forged = rainInventoryRequest();
+    forged[tree][index].sha256 = "9".repeat(64);
+    assert.throws(() => prepareNativeDashboardPublication(forged), /protected tree drifted/u);
+  }
+
+  const differentCore = rainInventoryRequest();
+  differentCore.coreCommit = differentCore.sourceCommit = CORE_COMMIT;
+  assert.throws(() => prepareNativeDashboardPublication(differentCore), /protected tree drifted/u);
+  const differentPublication = rainInventoryRequest();
+  differentPublication.corePublicationSha256 = differentPublication.sourcePublicationSha256 = "9".repeat(64);
+  assert.throws(() => prepareNativeDashboardPublication(differentPublication), /protected tree drifted/u);
+  const differentSource = rainInventoryRequest();
+  differentSource.sourceRelease = "2026.11.30-3";
+  assert.throws(() => prepareNativeDashboardPublication(differentSource), /protected tree drifted/u);
+  assert.throws(() => prepareNativeDashboardPublication(rainInventoryRequest("2026.12.01-2")), /protected tree drifted/u);
+  assert.throws(() => prepareNativeDashboardPublication(rainInventoryRequest("2026.12.01-1", TARGET_COMMIT)), /protected tree drifted/u);
 });
