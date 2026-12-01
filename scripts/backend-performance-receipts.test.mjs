@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, renameSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
-import { chmod, chown, link, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { constants, mkdirSync, renameSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import fs, { chmod, chown, link, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -4100,14 +4101,69 @@ test("synthetic append rejects custody tampering holes and races", async (testCo
     }
   });
 
-  await testContext.test("concurrent append", async () => {
+  // race the actual exclusive receipt create rather than a partial sidecar read
+  await testContext.test("concurrent append", async (appendTest) => {
     const rootDir = await privateRoot();
+    const liveStatus = join(rootDir, "live-status");
+    const receiptDirectory = join(liveStatus, "receipts");
+    const beforeSidecars = Promise.withResolvers();
+    const sidecarsReady = Promise.withResolvers();
+    const beforeReceipt = Promise.withResolvers();
+    let firstSidecarName;
+    let sidecarWriters = 0;
+    let receiptWriters = 0;
 
     try {
-      const results = await Promise.allSettled([
-        appendPhase(rootDir, "baseline", Date.parse("2026-11-13T18:00:00.000Z")),
-        appendPhase(rootDir, "baseline", Date.parse("2026-11-13T18:00:00.000Z")),
-      ]);
+      await mkdir(liveStatus, { mode: 0o700 });
+      await mkdir(join(liveStatus, "artifacts"), { mode: 0o700 });
+      await mkdir(receiptDirectory, { mode: 0o700 });
+      const realOpen = fs.open;
+      appendTest.mock.method(fs, "open",
+        // gate only the ordering of real exclusive filesystem opens
+        async (path, flags, mode) => {
+          const exclusive = constants.O_CREAT | constants.O_EXCL;
+          // let reads and directory admission run as usual
+          if (typeof flags === "number" && (flags & exclusive) === exclusive) {
+            const name = path.split("/").at(-1);
+            // admit both writers on the empty chain before writing any sidecar
+            if (name.endsWith(".bin")) {
+              firstSidecarName ??= name;
+              // let one writer finish the common sidecars before the other verifies them
+              if (name === firstSidecarName) {
+                sidecarWriters += 1;
+                // release the first writer only after the second reaches the same boundary
+                if (sidecarWriters === 1) {
+                  await beforeSidecars.promise;
+                } else {
+                  beforeSidecars.resolve();
+                  await sidecarsReady.promise;
+                }
+              }
+            } else if (name === "000000-baseline.json") {
+              // with sidecars closed, race both writers on the same receipt filename
+              receiptWriters += 1;
+              // keep the first exclusive open pending until the second is ready
+              if (receiptWriters === 1) {
+                sidecarsReady.resolve();
+                await beforeReceipt.promise;
+              } else {
+                beforeReceipt.resolve();
+              }
+            }
+          }
+          return realOpen(path, flags, mode);
+        },
+      );
+      syncBuiltinESMExports();
+      // release every waiter even if a writer settles before reaching its gate
+      const append = () => appendPhase(rootDir, "baseline", Date.parse("2026-11-13T18:00:00.000Z")).finally(() => {
+        beforeSidecars.resolve();
+        sidecarsReady.resolve();
+        beforeReceipt.resolve();
+      });
+      const results = await Promise.allSettled([append(), append()]);
+      assert.equal(sidecarWriters, 2);
+      assert.equal(receiptWriters, 2);
       assert.equal(results.filter(
         // count the one create-once winner
         (result) => result.status === "fulfilled",
@@ -4116,8 +4172,54 @@ test("synthetic append rejects custody tampering holes and races", async (testCo
         // select the losing writer
         (result) => result.status === "rejected",
       );
-      assert.ok(["chain.member", "write.exists"].includes(rejected.reason.code));
+      assert.equal(rejected.reason.code, "write.exists");
+      assert.deepEqual(await readdir(receiptDirectory), ["000000-baseline.json"]);
+      assert.deepEqual(await receipts.validateSyntheticHistoricalCustodyChain({ rootDir }), { canonicalEligible: false, ok: true });
     } finally {
+      appendTest.mock.restoreAll();
+      syncBuiltinESMExports();
+      await rm(rootDir, { force: true, recursive: true });
+    }
+  });
+
+  // reject a competing append that sees sidecars before their receipt exists
+  await testContext.test("concurrent append rejects unpublished sidecars", async (appendTest) => {
+    const rootDir = await privateRoot();
+    const readyToPublish = Promise.withResolvers();
+    const finishPublication = Promise.withResolvers();
+    let winner;
+
+    try {
+      const realOpen = fs.open;
+      appendTest.mock.method(fs, "open",
+        // pause only the real baseline receipt publication
+        async (path, flags, mode) => {
+          // leave the sidecar writes and every read on the real filesystem
+          if (path.endsWith("/000000-baseline.json") && typeof flags === "number" && (flags & constants.O_EXCL) !== 0) {
+            readyToPublish.resolve();
+            await finishPublication.promise;
+          }
+          return realOpen(path, flags, mode);
+        },
+      );
+      syncBuiltinESMExports();
+      const start = Date.parse("2026-11-13T18:00:00.000Z");
+      winner = appendPhase(rootDir, "baseline", start);
+      await Promise.race([
+        readyToPublish.promise,
+        // fail rather than waiting for a gate the writer never reached
+        winner.then(() => assert.fail("the first append published before the gate")),
+      ]);
+      await assertRejectCode(() => appendPhase(rootDir, "baseline", start), "chain.member");
+      finishPublication.resolve();
+      const receipt = await winner;
+      assert.match(receipt.path, /\/receipts\/000000-baseline\.json$/u);
+      assert.deepEqual(await receipts.validateSyntheticHistoricalCustodyChain({ rootDir }), { canonicalEligible: false, ok: true });
+    } finally {
+      finishPublication.resolve();
+      await Promise.allSettled([winner]);
+      appendTest.mock.restoreAll();
+      syncBuiltinESMExports();
       await rm(rootDir, { force: true, recursive: true });
     }
   });
