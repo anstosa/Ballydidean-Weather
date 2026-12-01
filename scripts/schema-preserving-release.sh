@@ -113,7 +113,26 @@ sp_load() {
   sp_private "$receipt"
   [[ "$(sp_field "$receipt" bundleSha256)" == "$expected" ]] ||
     die "installed auxiliary bundle differs"
-  sp_installation "$receipt"
+  sp_installation "$receipt" || return
+  sp_use_dashboard_compose_compat "${1-}"
+}
+
+# remove this shim when the retained dashboard controller no longer resends the base file
+sp_use_dashboard_compose_compat() {
+  [[ "$1" == --dashboard-override || "$1" == --inherited-dashboard-lock ]] || return 0
+
+  # preserve the pinned common helper's environment and argument order
+  compose() {
+    local env_file=${WEATHER_ENV_FILE:-$(default_env_file)}
+    local project_name=${WEATHER_COMPOSE_PROJECT_NAME:-weather}
+    require_file "$env_file"
+    # remove only the duplicate in the retained dashboard invocation
+    if [[ ${1-} == -f && ${2-} == "$compose_file" &&
+      ${3-} == -f && ${4-} == "$state_dir"/.native-dashboard-compose.??????.yaml ]]; then
+      shift 2
+    fi
+    docker compose --project-name "$project_name" --env-file "$env_file" -f "$compose_file" "$@"
+  }
 }
 
 # bind the effective boot recovery path to the installed auxiliary receipt
