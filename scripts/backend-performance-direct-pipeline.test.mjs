@@ -37,5 +37,9 @@ test("runs reviewed source operations through five baselines to one target", asy
     // require one positive strict target
     (target) => target.threshold > 0 && target.strictImprovement > 0,
   ), true);
+  assert.equal(result.metricTargets.every(
+    // retain five distinct input latencies in each derived target
+    (target) => new Set(target.baselineValues).size === 5,
+  ), true);
   assert.match(result.targetReceiptSha256, /^[a-f0-9]{64}$/);
 });

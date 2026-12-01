@@ -17,6 +17,17 @@ import { buildBackendPerformanceFunctionalSchedule } from
 
 const REFERENCE_TIME = "2026-11-23T12:00:00.000Z";
 
+// vary synthetic latencies across attempts and runs without measuring runner jitter
+function fixtureMonotonicClock(runIndex) {
+  let samples = 0;
+  // emit one ordered start and finish pair per real fixture request
+  return () => {
+    const attempt = Math.floor(samples / 2);
+    const elapsed = samples++ % 2 === 0 ? 0 : 5_000_000 + runIndex * 100_000 + attempt % 7 * 10_000;
+    return BigInt(attempt * 10_000_000 + elapsed);
+  };
+}
+
 // select forty warm attempts for both source operations
 function selectedAttemptIds() {
   const selected = [];
@@ -239,6 +250,7 @@ export async function runBackendPerformanceDirectPipelineCheck() {
         evaluatorAdapters: {
           beginResourceInterval: beginDisposableResourceInterval,
           classifyResponse: classifyFixtureResponse,
+          monotonicNow: fixtureMonotonicClock(index),
         },
       });
       await writeBackendPerformanceDirectBaseline(directory, collected.baseline);
