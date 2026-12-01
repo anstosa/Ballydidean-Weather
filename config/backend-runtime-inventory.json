@@ -16206,7 +16206,7 @@
       "installedPaths": [
         "/opt/weather/current/scripts/schema-preserving-release.mjs"
       ],
-      "sourceDigest": "05150c03dd2b5892f1b4247e9c8254b33a441a525c7ab19a4883b239d234bc80",
+      "sourceDigest": "9cdb05d72b9095695d05b8d69a899876fc8bcdc165a005e7247da9e90a3cb12a",
       "parents": [
         {
           "type": "import",
@@ -16236,7 +16236,7 @@
       ],
       "command": null,
       "probe": null,
-      "entryDigest": "51c9ae6c3ff47f7af815d916c6c70583639837cefe4e2ae21c8fbe94fbf2e948",
+      "entryDigest": "06e67609babadbcec84bf4edac3d2bc77d75f68d7bd91f35184b33d990542ec0",
       "owner": "performance-evidence",
       "parityTest": "node --test scripts/backend-performance-receipts.test.mjs scripts/database-page-performance.test.mjs",
       "accountingScope": "release-control:performance-evidence",
@@ -29682,7 +29682,7 @@
       "kind": "private-command",
       "sourcePath": "scripts/schema-preserving-release.sh",
       "installedPaths": [],
-      "sourceDigest": "f9ad3e95e461e8f5243aad51a53fec38376331228f5b3f840815797413268861",
+      "sourceDigest": "ba527432f58232390b4a428d31312566f707523e21ec0adfe5e7ceddf3dcc799",
       "parents": [],
       "classification": "release-control",
       "runtime": "shell",
@@ -29691,9 +29691,9 @@
         "python",
         "rust"
       ],
-      "command": "observations:31:sha256:10f5bf03db2d33516ff7681c5dd89ac9f2d9035a9e7cdda81e1a26dc4d50755b",
+      "command": "observations:32:sha256:ba288751bd680f159e94ddc70c021775d83cdfa5dfd3345832b1c9399c0575a1",
       "probe": null,
-      "entryDigest": "6680ad6585ef27283fe29ed64fe54415167659428fd01a5228cc67d67bb24039",
+      "entryDigest": "920ade9dc3d7a77f1ce64dc71e7716be7f137947da50d95a54b961b4ce70f8f3",
       "owner": "release-operations",
       "parityTest": "npm run test:deploy",
       "accountingScope": "release-control:static-source",
@@ -29729,7 +29729,7 @@
       "kind": "runtime-generation-command",
       "sourcePath": "scripts/schema-preserving-release.mjs",
       "installedPaths": [],
-      "sourceDigest": "05150c03dd2b5892f1b4247e9c8254b33a441a525c7ab19a4883b239d234bc80",
+      "sourceDigest": "9cdb05d72b9095695d05b8d69a899876fc8bcdc165a005e7247da9e90a3cb12a",
       "parents": [
         {
           "type": "invocation",
@@ -29744,7 +29744,7 @@
       ],
       "command": "[\"/opt/weather/bin/weather-api\"]",
       "probe": null,
-      "entryDigest": "9d6edc574532fecebc8f677718a66f264af4fcc63c264475aaf4d85997682839",
+      "entryDigest": "1cf1ca8d0dd2286eb75596ed57423bb0106d6db5caf17aa7ff8f3593184773b3",
       "owner": "api",
       "parityTest": "npm run test:rust:oracle",
       "accountingScope": "release-control:static-source",
@@ -29780,7 +29780,7 @@
       "kind": "runtime-generation-command",
       "sourcePath": "scripts/schema-preserving-release.mjs",
       "installedPaths": [],
-      "sourceDigest": "05150c03dd2b5892f1b4247e9c8254b33a441a525c7ab19a4883b239d234bc80",
+      "sourceDigest": "9cdb05d72b9095695d05b8d69a899876fc8bcdc165a005e7247da9e90a3cb12a",
       "parents": [
         {
           "type": "invocation",
@@ -29795,7 +29795,7 @@
       ],
       "command": "[\"/opt/weather/bin/weather-migrate\"]",
       "probe": null,
-      "entryDigest": "98793b2d4d0ee5416f39d0c352175adacb20b0ab4b4cb20ca43a612692d43438",
+      "entryDigest": "27f1f66436f45e037f539022f3ac85505bf8618516ada3d9489a5c50d043f930",
       "owner": "database",
       "parityTest": "npm run test:rust:oracle",
       "accountingScope": "release-control:static-source",
@@ -29831,7 +29831,7 @@
       "kind": "runtime-generation-command",
       "sourcePath": "scripts/schema-preserving-release.mjs",
       "installedPaths": [],
-      "sourceDigest": "05150c03dd2b5892f1b4247e9c8254b33a441a525c7ab19a4883b239d234bc80",
+      "sourceDigest": "9cdb05d72b9095695d05b8d69a899876fc8bcdc165a005e7247da9e90a3cb12a",
       "parents": [
         {
           "type": "invocation",
@@ -29846,7 +29846,7 @@
       ],
       "command": "[\"/opt/weather/bin/weather-web\"]",
       "probe": null,
-      "entryDigest": "0a360f200a59a9f16028b0d4ca47ea8a51a52a6d6385ebf6314b5556e1a17424",
+      "entryDigest": "c2fe9bc5b95e7d404ff07e4b24c730a061f0ea7c00b3910f8b07efbf734be05a",
       "owner": "web",
       "parityTest": "npm run test:rust:oracle",
       "accountingScope": "release-control:static-source",
@@ -29882,7 +29882,7 @@
       "kind": "runtime-generation-command",
       "sourcePath": "scripts/schema-preserving-release.mjs",
       "installedPaths": [],
-      "sourceDigest": "05150c03dd2b5892f1b4247e9c8254b33a441a525c7ab19a4883b239d234bc80",
+      "sourceDigest": "9cdb05d72b9095695d05b8d69a899876fc8bcdc165a005e7247da9e90a3cb12a",
       "parents": [
         {
           "type": "invocation",
@@ -29897,7 +29897,7 @@
       ],
       "command": "[\"/opt/weather/bin/weather-worker\"]",
       "probe": null,
-      "entryDigest": "be19eebece1589adaa87fcc4d678b05f1ca49b0b399a2b0ffad537be10cc1e4e",
+      "entryDigest": "82c8a4e0741b22af693c2253446fbb276797e34e68c7cd016dab2c4ba51569df",
       "owner": "worker",
       "parityTest": "npm run test:rust:oracle",
       "accountingScope": "release-control:static-source",
@@ -29933,7 +29933,7 @@
       "kind": "runtime-generation-probe",
       "sourcePath": "scripts/schema-preserving-release.mjs",
       "installedPaths": [],
-      "sourceDigest": "05150c03dd2b5892f1b4247e9c8254b33a441a525c7ab19a4883b239d234bc80",
+      "sourceDigest": "9cdb05d72b9095695d05b8d69a899876fc8bcdc165a005e7247da9e90a3cb12a",
       "parents": [
         {
           "type": "invocation",
@@ -29948,7 +29948,7 @@
       ],
       "command": null,
       "probe": "[\"CMD\",\"/opt/weather/bin/weather-api-health\",\"api\"]",
-      "entryDigest": "45005144180c690582e72c4a49b309ecdb8db89ec65b57aa152cfa59b2bf8724",
+      "entryDigest": "ba2413297dd11fb7b2edd4ebd02325a739971c0189fc87b7c7c6e9d4cf01b7f1",
       "owner": "api",
       "parityTest": "npm run test:rust:oracle",
       "accountingScope": "release-control:static-source",
@@ -29984,7 +29984,7 @@
       "kind": "runtime-generation-probe",
       "sourcePath": "scripts/schema-preserving-release.mjs",
       "installedPaths": [],
-      "sourceDigest": "05150c03dd2b5892f1b4247e9c8254b33a441a525c7ab19a4883b239d234bc80",
+      "sourceDigest": "9cdb05d72b9095695d05b8d69a899876fc8bcdc165a005e7247da9e90a3cb12a",
       "parents": [
         {
           "type": "invocation",
@@ -29999,7 +29999,7 @@
       ],
       "command": null,
       "probe": "[\"CMD\",\"/opt/weather/bin/weather-web-health\",\"web\"]",
-      "entryDigest": "22d359615d51fbb4f33fc6f2bd30a089bb14a26719d4cec9f8cd6739a7da5bb8",
+      "entryDigest": "fc54eda3c248e21c8eb773865503116d1b5968853fad96b20b5420ca8ae9174e",
       "owner": "web",
       "parityTest": "npm run test:rust:oracle",
       "accountingScope": "release-control:static-source",
@@ -30035,7 +30035,7 @@
       "kind": "runtime-generation-probe",
       "sourcePath": "scripts/schema-preserving-release.mjs",
       "installedPaths": [],
-      "sourceDigest": "05150c03dd2b5892f1b4247e9c8254b33a441a525c7ab19a4883b239d234bc80",
+      "sourceDigest": "9cdb05d72b9095695d05b8d69a899876fc8bcdc165a005e7247da9e90a3cb12a",
       "parents": [
         {
           "type": "invocation",
@@ -30050,7 +30050,7 @@
       ],
       "command": null,
       "probe": "[\"CMD\",\"/opt/weather/bin/weather-worker-health\"]",
-      "entryDigest": "9315fc38f612487ec0454d2c4f2d9dfc816362ff33292658ca8fdf5781af5351",
+      "entryDigest": "87f8583bfa2cea2a9ecab84a4a71ccadda518d0ce779c84a6047193553b47d5e",
       "owner": "worker",
       "parityTest": "npm run test:rust:oracle",
       "accountingScope": "release-control:static-source",

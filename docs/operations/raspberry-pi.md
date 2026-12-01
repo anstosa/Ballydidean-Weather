@@ -177,6 +177,32 @@ rewrite core metadata or manually swap the web container. Once the override
 markers are removed, the immutable `2026.10.09-2`/`2026.10.09-3` handoff remains
 available through its original reviewed operations.
 
+### Native Forecast rain chart release
+
+The native dashboard lane uses the same `dashboard-release TARGET CORE SOURCE`
+command. For `2026.12.01-1`, both core and source are `2026.11.30-2`. The
+publication validator authorizes only the exact inventory digest transition for
+the reviewed Forecast chart commit, bound to these releases and the retained
+core publication. The ordinary native descendant and family lanes do not gain
+that authority.
+
+Rotate the auxiliary operator through the guarded `--upgrade` procedure below
+before attempting the override. Its reviewed checkout is separate from the
+dashboard image commit: the runtime inventory also hashes the validator itself.
+After successful exact-commit Check and image publication, use
+`scripts/prepare-native-dashboard-publication.mjs` from the operator checkout
+with the workflow and image evidence for the dashboard commit, actual core and
+source identities, and complete protected trees computed from their Git bytes.
+
+Validate the prepared document with the installed bundle's
+`validate-dashboard-publication FILE TARGET CORE SOURCE` command. Create the
+private root-owned directory
+`/opt/weather/operators/native-dashboard-publications/by-release/TARGET`
+atomically, with root-owned mode-0600 `publication.json` and `publication.sha256`
+inside. The checksum is a single `sha256sum` line naming `publication.json`.
+Never overwrite an existing publication. The dashboard controller checks these
+bytes again, admits capacity, and switches only the web service.
+
 ## Schema-preserving application releases
 
 The revised schema-23 release `2026.11.03-3` uses the dedicated

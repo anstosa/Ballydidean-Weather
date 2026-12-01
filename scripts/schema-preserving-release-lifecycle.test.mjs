@@ -86,6 +86,53 @@ test("runtime authenticates the entire control bundle before sourcing common", a
   }
 });
 
+// keep the retained dashboard's duplicate base fix isolated from other calls
+test("dashboard compose compatibility removes only the exact repeated base argument", async () => {
+  const context = await fixture();
+  const base = join(context.root, "compose.yaml");
+  const overlay = join(context.state, ".native-dashboard-compose.Abc123.yaml");
+  const environment = join(context.releases, "fixture.web.env");
+  const script = String.raw`
+set -euo pipefail
+compose_file=$3
+state_dir=$4
+WEATHER_ENV_FILE=$5
+WEATHER_COMPOSE_PROJECT_NAME=weather
+compose() { printf '%s\n' original "$@"; }
+require_file() { [[ "$1" == "$WEATHER_ENV_FILE" && -f "$1" ]]; }
+docker() { printf '%s\n' "$@"; }
+sp_use_dashboard_compose_compat "$2"
+shift 5
+compose "$@"
+`;
+  try {
+    await writeFile(environment, "WEATHER_RELEASE=fixture\n", { mode: 0o600 });
+    const command = ["ps", "-q", "web"];
+    const retained = ["-f", base, "-f", overlay, ...command];
+    const prefix = ["compose", "--project-name", "weather", "--env-file", environment, "-f", base];
+    const cases = [
+      ["--dashboard-override", retained, [...prefix, "-f", overlay, ...command]],
+      ["--inherited-dashboard-lock", retained, [...prefix, "-f", overlay, ...command]],
+      ["--dashboard-override", ["-f", overlay, ...command], [...prefix, "-f", overlay, ...command]],
+      ["--dashboard-override", command, [...prefix, ...command]],
+      ["--dashboard-override", ["-f", base, "-f", overlay + ".other", ...command], [...prefix, "-f", base, "-f", overlay + ".other", ...command]],
+      ["--dashboard-override", ["-f", overlay, "-f", base, ...command], [...prefix, "-f", overlay, "-f", base, ...command]],
+      ...["", "--inherited-family-lock", "--committed-dashboard-context", "--system-recovery"].map(
+        // leave every non-dashboard lock mode on the original helper
+        (mode) => [mode, retained, ["original", ...retained]],
+      ),
+    ];
+    // verify the full docker argument vector for each mode and input
+    for (const [mode, args, expected] of cases) {
+      const result = runBash(context, script, [mode, base, context.state, environment, ...args]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(result.stdout.trimEnd().split("\n"), expected, JSON.stringify([mode, args]));
+    }
+  } finally {
+    await rm(context.root, { force: true, recursive: true });
+  }
+});
+
 // provide safe boundaries and fatal sentinels for every mutation class
 const guards = String.raw`
 log=$2
