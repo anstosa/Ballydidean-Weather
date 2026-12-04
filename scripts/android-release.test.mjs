@@ -89,13 +89,13 @@ test("Wear tags select only the wear form factor", async (t) => {
   const { env } = await fixture(t, {
     GITHUB_REF_TYPE: "tag",
     GITHUB_REF_NAME: "android-wear-v0.2.0",
-    REQUESTED_VERSION_NAME: "",
+    REQUESTED_VERSION_NAME: ""
   });
   const result = prepare(env);
   assert.equal(result.status, 0, result.stderr);
   assert.match(
     await readFile(env.GITHUB_OUTPUT, "utf8"),
-    /name=0\.2\.0\nform_factor=wear\n$/u,
+    /name=0\.2\.0\nform_factor=wear\n$/u
   );
   const mobileMismatch = prepare({ ...env, REQUESTED_RELEASE_FORM_FACTOR: "mobile" });
   assert.notEqual(mobileMismatch.status, 0);
@@ -103,7 +103,7 @@ test("Wear tags select only the wear form factor", async (t) => {
   const phoneWearMismatch = prepare({
     ...env,
     GITHUB_REF_NAME: "android-v0.2.0",
-    REQUESTED_RELEASE_FORM_FACTOR: "wear",
+    REQUESTED_RELEASE_FORM_FACTOR: "wear"
   });
   assert.notEqual(phoneWearMismatch.status, 0);
   assert.match(phoneWearMismatch.stderr, /form factor does not match/u);
@@ -124,17 +124,17 @@ test("Play preflight rejects unsafe local inputs before publisher access", () =>
     PATH: process.env.PATH,
     PLAY_SERVICE_ACCOUNT_FILE: "/missing/private-key.json",
     RELEASE_FORM_FACTOR: "wear",
-    VERSION_CODE: "262850159",
+    VERSION_CODE: "262850159"
   };
   for (const [override, pattern] of [
     [{ RELEASE_FORM_FACTOR: "desktop" }, /must be mobile or wear/u],
     [{ VERSION_CODE: "" }, /positive decimal/u],
     [{ VERSION_CODE: "8+1" }, /positive decimal/u],
-    [{ VERSION_CODE: "2100000001" }, /Play limit/u],
+    [{ VERSION_CODE: "2100000001" }, /Play limit/u]
   ]) {
     const result = spawnSync(process.execPath, [playPreflight], {
       encoding: "utf8",
-      env: { ...base, ...override },
+      env: { ...base, ...override }
     });
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, pattern);
@@ -342,4 +342,12 @@ test("Check workflow validates both phone and Wear artifacts", async () => {
   assert.match(workflow, /TEST-wearLarge\.xml/u);
   assert.match(workflow, /wear\/build\/outputs\/bundle/u);
   assert.match(wearRunner, /android\.experimental\.testOptions\.managedDevices\.maxConcurrentDevices=1/u);
+});
+
+// keep jvm tile helpers from overriding the real device instrumentation platform
+test("Wear device tests exclude Robolectric-only tile helpers", async () => {
+  const build = await readFile(new URL("../mobile/android/wear/build.gradle.kts", import.meta.url), "utf8");
+  const deviceDependencies = build.split("\n").filter((line) => line.includes("androidTestImplementation"));
+  assert.match(build, /testImplementation\("androidx\.wear\.tiles:tiles-testing:/u);
+  assert.doesNotMatch(deviceDependencies.join("\n"), /robolectric|tiles-testing/u);
 });

@@ -183,7 +183,6 @@ dependencies {
     testImplementation("androidx.work:work-testing:2.11.2")
     testImplementation("androidx.wear.tiles:tiles-testing:1.6.2")
     androidTestImplementation("androidx.test:runner:1.7.0")
-    androidTestImplementation("androidx.wear.tiles:tiles-testing:1.6.2")
     androidTestImplementation("androidx.test:rules:1.7.0")
     androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0")
     androidTestImplementation(platform("androidx.compose:compose-bom:2026.09.00"))
