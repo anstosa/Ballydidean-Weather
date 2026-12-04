@@ -83,6 +83,10 @@ test("native platform paths preserve the mandatory linux baseline", () => {
     ...baselineOnly,
     nativeAndroid: true,
   });
+  assert.deepEqual(classifyPaths(["mobile/android/wear/src/main/ForecastActivity.kt"]), {
+    ...baselineOnly,
+    nativeAndroid: true,
+  });
   assert.deepEqual(classifyPaths(["mobile/ios/WeatherApp/App.swift"]), {
     ...allGates,
     nativeRustArm64: false,

@@ -158,6 +158,7 @@ android {
 }
 
 dependencies {
+    implementation(project(":forecast-core"))
     implementation("androidx.work:work-runtime:2.11.2")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.7.0")

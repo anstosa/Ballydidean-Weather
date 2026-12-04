@@ -21,7 +21,7 @@ enum class ForecastStatus {
 
 data class ForecastSource(
     val runAt: Instant?,
-    val receivedAt: Instant,
+    val receivedAt: Instant
 )
 
 data class ForecastField(
@@ -31,7 +31,7 @@ data class ForecastField(
     val reason: String,
     val selected: Double?,
     val selectedSource: ForecastSource?,
-    val selectedUntil: Instant?,
+    val selectedUntil: Instant?
 )
 
 data class ForecastHour(
@@ -40,7 +40,7 @@ data class ForecastHour(
     val temperatureC: ForecastField,
     val rainMmPerHour: ForecastField,
     val cloudCoverPercent: ForecastField? = null,
-    val windSpeedMps: ForecastField? = null,
+    val windSpeedMps: ForecastField? = null
 )
 
 data class ForecastCalendar(
@@ -49,7 +49,7 @@ data class ForecastCalendar(
     val dayEnd: Instant,
     val cutoff: Instant,
     val sunset: Instant?,
-    val overnightEnd: Instant? = null,
+    val overnightEnd: Instant? = null
 )
 
 data class WidgetForecastSnapshot(
@@ -57,7 +57,7 @@ data class WidgetForecastSnapshot(
     val receivedAt: Instant,
     val calendar: ForecastCalendar,
     val hours: List<ForecastHour>,
-    val status: ForecastStatus,
+    val status: ForecastStatus
 )
 
 object WidgetForecastDecoder {
@@ -151,7 +151,7 @@ object WidgetForecastDecoder {
         generatedAt: Instant,
         calendar: ForecastCalendar,
         index: Int,
-        hasConditions: Boolean,
+        hasConditions: Boolean
     ): ForecastHour {
         val baseKeys = setOf("end", "rainMmPerHour", "start", "temperatureC")
         // keep both versioned hourly contracts closed
@@ -173,7 +173,7 @@ object WidgetForecastDecoder {
             decodeField(objectValue.values.getValue("temperatureC"), generatedAt, -100.0, 70.0, "temperature"),
             decodeField(objectValue.values.getValue("rainMmPerHour"), generatedAt, 0.0, 2000.0, "rain"),
             cloud,
-            wind,
+            wind
         )
     }
 
@@ -183,7 +183,7 @@ object WidgetForecastDecoder {
         generatedAt: Instant,
         minimum: Double,
         maximum: Double,
-        label: String,
+        label: String
     ): ForecastField {
         val objectValue = value.closedObject(fieldKeys, label)
         val mode = mode(objectValue.string("mode"))
@@ -277,7 +277,7 @@ object WidgetForecastDecoder {
     }
 
     // derive the public aggregate mode
-    internal fun summarize(modes: List<ForecastMode>): ForecastStatus {
+    fun summarize(modes: List<ForecastMode>): ForecastStatus {
         val unique = modes.toSet()
         // preserve one homogeneous mode
         if (unique.size == 1) {

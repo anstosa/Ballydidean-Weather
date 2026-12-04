@@ -1,0 +1,186 @@
+package farm.ballydidean.weather.wear
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import androidx.test.core.app.ActivityScenario
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.UiObject2
+import androidx.test.uiautomator.Until
+import farm.ballydidean.weather.wear.data.WearAttempt
+import farm.ballydidean.weather.wear.data.WearAttemptOutcome
+import farm.ballydidean.weather.wear.data.WearPreferences
+import farm.ballydidean.weather.wear.data.WearStorage
+import farm.ballydidean.weather.widget.TemperatureUnit
+import java.io.File
+import java.io.FileOutputStream
+import java.time.Duration
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatterBuilder
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class WearJourneyInstrumentationTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context = instrumentation.targetContext
+    private val device = UiDevice.getInstance(instrumentation)
+
+    // reset private watch state before every rendered journey
+    @Before
+    fun resetState() {
+        WearStorage(context).clear()
+        WearPreferences.setUnit(context, TemperatureUnit.FAHRENHEIT)
+        context.getSharedPreferences(DEBUG_CLOCK_FILE, Context.MODE_PRIVATE).edit().clear().commit()
+        device.pressHome()
+    }
+
+    // remove deterministic state without touching shared phone storage
+    @After
+    fun cleanState() {
+        WearStorage(context).clear()
+        context.getSharedPreferences(DEBUG_CLOCK_FILE, Context.MODE_PRIVATE).edit().clear().commit()
+    }
+
+    // launch the installed watch activity and touch-scroll through the complete forecast
+    @Test
+    fun forecastJourneyShowsOvernightAndPersistsUnits() {
+        assertInstalledWatchComponents()
+        seedForecast()
+        launchForecast().use {
+            assertTrue("Forecast heading was not rendered", device.wait(Until.hasObject(By.text("Forecast")), UI_TIMEOUT_MILLIS))
+            assertTrue("Farm status was not rendered", device.wait(Until.hasObject(By.text("Ballydidean Farm")), UI_TIMEOUT_MILLIS))
+            captureScreenshot("normal")
+
+            val overnight = touchScrollTo(By.descContains("Overnight"))
+            assertTrue("Overnight row was not visible after touch scroll", overnight.visibleBounds.height() > 0)
+            captureScreenshot("overnight")
+
+            val units = touchScrollTo(By.text("Units: °F"))
+            units.click()
+            assertTrue("Celsius unit was not rendered", device.wait(Until.hasObject(By.text("Units: °C")), UI_TIMEOUT_MILLIS))
+            assertEquals(TemperatureUnit.CELSIUS, WearPreferences.unit(context))
+        }
+
+        launchForecast().use {
+            touchScrollTo(By.text("Units: °C"))
+            assertEquals(TemperatureUnit.CELSIUS, WearPreferences.unit(context))
+        }
+    }
+
+    // keep the native forecast useful before any successful standalone fetch
+    @Test
+    fun unavailableJourneyRemainsReachable() {
+        launchForecast().use {
+            assertTrue("Forecast heading was not rendered", device.wait(Until.hasObject(By.text("Forecast")), UI_TIMEOUT_MILLIS))
+            assertTrue(
+                "Unavailable weather was not rendered",
+                device.wait(Until.hasObject(By.descContains("Weather unavailable")), UI_TIMEOUT_MILLIS)
+            )
+            captureScreenshot("unavailable")
+            touchScrollTo(By.text("Units: °F"))
+        }
+    }
+
+    // verify the installed tile and launcher components before exercising navigation
+    private fun assertInstalledWatchComponents() {
+        assertTrue(context.packageManager.hasSystemFeature(PackageManager.FEATURE_WATCH))
+        val activity = context.packageManager.getActivityInfo(ComponentName(context, ForecastActivity::class.java), 0)
+        assertTrue(activity.exported)
+        val service = context.packageManager.getServiceInfo(ComponentName(context, WeatherTileService::class.java), 0)
+        assertTrue(service.exported)
+        assertEquals("com.google.android.wearable.permission.BIND_TILE_PROVIDER", service.permission)
+    }
+
+    // start the same exported activity named by the tile launch action
+    private fun launchForecast(): ActivityScenario<ForecastActivity> {
+        val component = ComponentName(context, ForecastActivity::class.java)
+        val intent = Intent.makeMainActivity(component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return ActivityScenario.launch(intent)
+    }
+
+    // perform real touch gestures until one accessibility node is visible
+    private fun touchScrollTo(selector: androidx.test.uiautomator.BySelector): UiObject2 {
+        // bound gesture retries on both managed watch sizes
+        repeat(MAX_SCROLLS) {
+            val found = device.findObject(selector)
+            // stop as soon as the requested row is composed and visible
+            if (found != null) {
+                return found
+            }
+            val width = device.displayWidth
+            val height = device.displayHeight
+            device.swipe(width / 2, height * 3 / 4, width / 2, height / 4, SWIPE_STEPS)
+            device.waitForIdle()
+        }
+        return checkNotNull(device.findObject(selector)) { "Unable to reach $selector after $MAX_SCROLLS touch gestures" }
+    }
+
+    // write one exact cache and bind successful evidence to those bytes
+    private fun seedForecast() {
+        val bytes = canonicalV3Fixture().toByteArray(Charsets.UTF_8)
+        val storage = WearStorage(context)
+        val identity = checkNotNull(storage.writeSnapshot(bytes))
+        assertTrue(storage.writeAttempt(WearAttempt(FIXTURE_NOW, WearAttemptOutcome.SUCCESS, identity)))
+        context.getSharedPreferences(DEBUG_CLOCK_FILE, Context.MODE_PRIVATE)
+            .edit()
+            .putString(DEBUG_CLOCK_KEY, FIXTURE_NOW.toString())
+            .commit()
+    }
+
+    // retain screenshots in private test evidence and gradle managed-device output
+    private fun captureScreenshot(name: String) {
+        val bitmap = instrumentation.uiAutomation.takeScreenshot()
+        val privateDirectory = File(context.filesDir, "wear-instrumentation-evidence")
+        val managedRoot = checkNotNull(context.externalMediaDirs.firstOrNull())
+        val managedDirectory = File(managedRoot, "additional_test_output")
+        // write identical evidence to both required retention roots
+        for (directory in listOf(privateDirectory, managedDirectory)) {
+            assertTrue(directory.mkdirs() || directory.isDirectory)
+            FileOutputStream(File(directory, "$name.png")).use { output ->
+                assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+            }
+        }
+        bitmap.recycle()
+    }
+
+    // construct the canonical closed v3 site forecast used by watch semantics
+    private fun canonicalV3Fixture(): String {
+        val date = LocalDate.parse("2026-09-12")
+        val start = date.atStartOfDay(SITE_ZONE).toInstant()
+        val dayEnd = date.plusDays(1).atStartOfDay(SITE_ZONE).toInstant()
+        val overnightEnd = date.plusDays(1).atTime(7, 0).atZone(SITE_ZONE).toInstant()
+        val cutoff = date.atTime(20, 0).atZone(SITE_ZONE).toInstant()
+        val clock = INSTANT_FORMAT.format(FIXTURE_NOW)
+        val hours = (0 until Duration.between(start, overnightEnd).toHours()).joinToString(",") { hour ->
+            val from = INSTANT_FORMAT.format(start.plusSeconds(hour * 3_600))
+            val to = INSTANT_FORMAT.format(start.plusSeconds((hour + 1) * 3_600))
+            """{"start":"$from","end":"$to","temperatureC":${rawField(15, clock)},"rainMmPerHour":${rawField(0, clock)},"cloudCoverPercent":${rawField(0, clock)},"windSpeedMps":${rawField(1, clock)}}"""
+        }
+        return """{"schemaVersion":"weather-widget/v3","generatedAt":"$clock","receivedAt":"$clock","calendar":{"date":"$date","dayStart":"${INSTANT_FORMAT.format(start)}","dayEnd":"${INSTANT_FORMAT.format(dayEnd)}","cutoff":"${INSTANT_FORMAT.format(cutoff)}","sunset":null,"overnightEnd":"${INSTANT_FORMAT.format(overnightEnd)}"},"hours":[$hours],"status":"raw","attribution":{"label":"Open-Meteo · CC BY 4.0","licenseUrl":"https://creativecommons.org/licenses/by/4.0/","providerUrl":"https://open-meteo.com/"},"site":{"latitude":47.950429954185445,"longitude":-122.42797012608193,"name":"Ballydidean","slug":"ballydidean","timezone":"America/Los_Angeles"}}"""
+    }
+
+    // encode one raw field with generation-bound source evidence
+    private fun rawField(value: Int, clock: String): String {
+        return """{"mode":"raw","raw":$value,"rawSource":{"runAt":"$clock","receivedAt":"$clock"},"reason":"raw_forecast","selected":$value,"selectedSource":null,"selectedUntil":null}"""
+    }
+
+    companion object {
+        private const val DEBUG_CLOCK_FILE = "weather-wear-debug"
+        private const val DEBUG_CLOCK_KEY = "now"
+        private const val UI_TIMEOUT_MILLIS = 15_000L
+        private const val MAX_SCROLLS = 18
+        private const val SWIPE_STEPS = 24
+        private val SITE_ZONE = ZoneId.of("America/Los_Angeles")
+        private val FIXTURE_NOW = Instant.parse("2026-09-12T19:00:00Z")
+        private val INSTANT_FORMAT = DateTimeFormatterBuilder().appendInstant(3).toFormatter()
+    }
+}

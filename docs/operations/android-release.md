@@ -3,8 +3,10 @@
 The **Android internal release** workflow at
 `.github/workflows/publish-android.yml` adapts Ferry FYI's Android publisher for
 Weather. It builds `farm.ballydidean.weather` from `mobile/android`, retains a
-signed APK and Android App Bundle for 30 days, and publishes only the AAB to
-Google Play **internal testing**, with release status `completed`.
+signed APK and Android App Bundle for 30 days, and publishes only the selected
+form factor's AAB to Google Play internal testing with status `completed`.
+Phone releases use the mobile `internal` track. Wear OS releases use the
+dedicated form-factor track `wear:qa`; they never fall back to the phone track.
 
 It does not publish to production, submit iOS builds, or deploy the website.
 Weather is a native hosted shell, not Capacitor: no Ferry web build, Auth0,
@@ -27,7 +29,12 @@ and widget changes still use this Android release workflow.
    new app. The upload action cannot create a Play app record. A draft-only app
    also needs its Play setup completed before this workflow's `completed`
    internal release can succeed.
-5. Add these **repository Actions secrets** in
+5. Before the first Wear release, add the Wear OS form factor to the existing
+   Play listing, accept its declarations, provide the required Wear screenshots,
+   confirm the internal tester audience, and ensure the API exposes the exact
+   `wear:qa` track. The publisher deliberately fails rather than uploading a
+   watch bundle to mobile `internal` when this one-time setup is incomplete.
+6. Add these **repository Actions secrets** in
    [Weather's Actions secret settings](https://github.com/anstosa/weather/settings/secrets/actions):
 
    | Secret | Value |
@@ -58,16 +65,25 @@ Push the intended source branch and wait for its exact-commit **Check** to pass,
 including selected native gates. Signing or uploading a different commit is
 not authorized by another commit's successful check.
 
-Choose the Android version name explicitly: `MAJOR.MINOR[.PATCH][-SUFFIX]`,
-for example `0.1.0` or `0.1.0-beta.1`. Do not infer or silently bump a version
+Choose the Android version name and form factor explicitly:
+`MAJOR.MINOR[.PATCH][-SUFFIX]` plus either `mobile` or `wear`; version examples
+include `0.1.0` and `0.1.0-beta.1`. Do not infer or silently bump a version
 when releasing on someone else's behalf.
+
+The approved first Wear milestone is version name **0.2.0**, derived from the
+latest observed published Android version **0.1.2**. Recheck the current Play
+baseline immediately before publishing. If a newer version is present, apply
+the same user-approved next-minor rule and record the calculation rather than
+publishing the stale `0.2.0` assumption.
 
 Once the workflow is present on the default branch, open
 [Weather Actions](https://github.com/anstosa/weather/actions), choose **Android
-internal release**, select the reviewed branch/tag, and enter that version.
+internal release**, select the reviewed branch/tag, and enter that version and
+form factor.
 Alternatively, after confirming the exact version and source, push an immutable
-tag `android-vVERSION` pointing to the already-validated commit. Do not move or
-reuse published tags. Date-based web release tags do not trigger this workflow.
+tag: `android-vVERSION` is phone-only and `android-wear-vVERSION` is Wear-only.
+The parsers reject cross-form-factor tag/input mismatches. Do not move or reuse
+published tags. Date-based web release tags do not trigger this workflow.
 
 To publish another internal build with the same explicitly chosen version name,
 use a new immutable tag `android-vVERSION+build.YYYYMMDDTHHMMSSZ`, using the
@@ -77,6 +93,8 @@ the suffix distinguishes the source tag, not the app version. The workflow
 generates a fresh numeric version code as usual. Never move the original
 `android-v0.1.0` tag, and wait for the new exact-commit **Check** before pushing
 the new build tag. This tag path also works before the workflow reaches `main`.
+Use the corresponding `android-wear-vVERSION+build.YYYYMMDDTHHMMSSZ` form for a
+repeated Wear build.
 
 Numeric version codes now use the publisher's `GITHUB_RUN_NUMBER` counter,
 not a timestamp. Workflow run **6** published code **262850157**. Run **7**
@@ -105,6 +123,23 @@ failed. Do not rerun old releases after newer codes have been published. Release
 jobs are serialized, but GitHub does not guarantee queue order; an out-of-order
 older code can be rejected by Play rather than replacing a newer release.
 
+Version codes are shared by phone and Wear artifacts in the same Play listing.
+Each workflow run allocates one code for exactly one form factor; this workflow
+does not publish a paired phone bundle during a Wear release. Before either
+form factor is published, record the computed code, every code visible on phone
+and Wear tracks, repository tag/publisher history, and any App Bundle Explorer
+or operator evidence for manual uploads. This is the highest **observed** code,
+not proof that every retired historical upload was enumerated. Require the new
+code to exceed all observed codes. Play's edit acceptance is the final reuse
+check; if it rejects an uploaded code, start a new workflow rather than retrying
+that run or silently changing the allocator.
+
+After restoring its temporary service account, the workflow creates a temporary
+Play edit, requires the selected exact track (`internal` or `wear:qa`), compares
+the computed code with every code referenced by visible tracks, and deletes the
+edit before building. This is an early fail-closed check, not a substitute for
+App Bundle Explorer/operator evidence about retired or manual uploads.
+
 The generator rejects missing or malformed counters, runs at or below **7**,
 and codes above Play's **2100000000** limit. It does not query Play or allocate
 codes for uploads made outside this workflow. Before renaming/recreating the
@@ -115,11 +150,15 @@ the release code or reuse an already uploaded code. See
 and [GitHub workflow counters](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#github-context).
 
 The workflow checks the Gradle wrapper and brand assets, builds unit tests and
-Release lint, then builds both signed Release artifacts. It verifies Weather's
+Release lint, then builds the selected form factor's signed Release artifacts.
+The phone lane builds `:app`; the Wear lane builds only the separate `:wear`
+APK/AAB after retaining phone and shared-core regression tests. It verifies Weather's
 package, requested version, non-debuggable manifest, release isolation and
-signatures before retaining or uploading them. The uploader is pinned to the
-same `r0adkll/upload-google-play` v1.1.3 commit used by Ferry, with
-`track: internal`; it is not Internal App Sharing.
+signatures before retaining or uploading them. Wear inspection additionally
+requires watch hardware, standalone mode, Tile/activity declarations, direct
+HTTPS, and the absence of phone/app-widget/location/Data Layer components. The
+uploader is pinned to the same `r0adkll/upload-google-play` v1.1.3 commit used by
+Ferry; it is not Internal App Sharing.
 
 Signing values are passed through environment variables. The decoded keystore
 and Play service-account JSON are written under the runner's private temporary
@@ -133,11 +172,18 @@ state. Ordinary builds without these environment variables remain unsigned.
 
 ```bash
 node --test scripts/android-release.test.mjs
+node --check mobile/android/scripts/play-release-preflight.mjs
 shellcheck -x mobile/android/scripts/android-version-code.sh \
   mobile/android/scripts/prepare-release.sh \
-  mobile/android/scripts/verify-store-artifacts.sh
-actionlint .github/workflows/publish-android.yml
+  mobile/android/scripts/verify-store-artifacts.sh \
+  mobile/android/scripts/verify-wear-release-artifact.sh \
+  mobile/android/scripts/verify-wear-store-artifacts.sh \
+  mobile/android/scripts/run-wear-tests.sh
 ```
+
+Workflow contract validation is covered by `scripts/android-release.test.mjs`
+and the exact-commit **Check** workflow. Do not install an unpinned `actionlint`
+binary implicitly for this release path.
 
 An authorized signed build additionally sets the four `ANDROID_UPLOAD_*`
 environment variables (`FILE`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`)

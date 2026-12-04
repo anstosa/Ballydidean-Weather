@@ -7,6 +7,7 @@ import test from "node:test";
 
 const preparation = new URL("../mobile/android/scripts/prepare-release.sh", import.meta.url).pathname;
 const codeScript = new URL("../mobile/android/scripts/android-version-code.sh", import.meta.url).pathname;
+const playPreflight = new URL("../mobile/android/scripts/play-release-preflight.mjs", import.meta.url).pathname;
 const requiredSecrets = [
   "ANDROID_UPLOAD_KEYSTORE_BASE64",
   "ANDROID_UPLOAD_KEYSTORE_PASSWORD",
@@ -53,7 +54,7 @@ test("Android release preparation retains the requested version and private cred
   const result = prepare(env);
   assert.equal(result.status, 0, result.stderr);
   const key = join(root, "weather-android-signing", "upload.jks");
-  assert.equal(await readFile(env.GITHUB_OUTPUT, "utf8"), "code=262850158\nname=1.2.3-beta.1\n");
+  assert.equal(await readFile(env.GITHUB_OUTPUT, "utf8"), "code=262850158\nname=1.2.3-beta.1\nform_factor=mobile\n");
   const account = join(root, "weather-android-signing", "play-service-account.json");
   assert.equal(await readFile(env.GITHUB_ENV, "utf8"), `ANDROID_UPLOAD_KEYSTORE_FILE=${key}\nPLAY_SERVICE_ACCOUNT_FILE=${account}\n`);
   assert.equal(await readFile(key, "utf8"), "fixture-key-not-a-keystore");
@@ -74,13 +75,71 @@ test("Android tag releases preserve the exact requested version", async (t) => {
   });
   const result = prepare(env);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(await readFile(env.GITHUB_OUTPUT, "utf8"), /name=2\.4\n$/u);
+  assert.match(await readFile(env.GITHUB_OUTPUT, "utf8"), /name=2\.4\nform_factor=mobile\n$/u);
   const mismatched = prepare({ ...env, REQUESTED_VERSION_NAME: "2.5" });
   assert.notEqual(mismatched.status, 0);
   assert.match(mismatched.stderr, /does not match/u);
   const unrelated = prepare({ ...env, GITHUB_REF_NAME: "2026.09.23-6" });
   assert.notEqual(unrelated.status, 0);
   assert.match(unrelated.stderr, /android-vVERSION/u);
+});
+
+// keep wear releases disjoint from the existing phone tag lane
+test("Wear tags select only the wear form factor", async (t) => {
+  const { env } = await fixture(t, {
+    GITHUB_REF_TYPE: "tag",
+    GITHUB_REF_NAME: "android-wear-v0.2.0",
+    REQUESTED_VERSION_NAME: "",
+  });
+  const result = prepare(env);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(
+    await readFile(env.GITHUB_OUTPUT, "utf8"),
+    /name=0\.2\.0\nform_factor=wear\n$/u,
+  );
+  const mobileMismatch = prepare({ ...env, REQUESTED_RELEASE_FORM_FACTOR: "mobile" });
+  assert.notEqual(mobileMismatch.status, 0);
+  assert.match(mobileMismatch.stderr, /form factor does not match/u);
+  const phoneWearMismatch = prepare({
+    ...env,
+    GITHUB_REF_NAME: "android-v0.2.0",
+    REQUESTED_RELEASE_FORM_FACTOR: "wear",
+  });
+  assert.notEqual(phoneWearMismatch.status, 0);
+  assert.match(phoneWearMismatch.stderr, /form factor does not match/u);
+});
+
+// reject unknown manual lanes before restoring release credentials
+test("Manual Android releases accept only mobile or wear", async (t) => {
+  const { root, env } = await fixture(t, { REQUESTED_RELEASE_FORM_FACTOR: "desktop" });
+  const result = prepare(env);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /must be mobile or wear/u);
+  await assert.rejects(access(join(root, "weather-android-signing")));
+});
+
+// validate the play preflight boundary before it can read a private key or use network
+test("Play preflight rejects unsafe local inputs before publisher access", () => {
+  const base = {
+    PATH: process.env.PATH,
+    PLAY_SERVICE_ACCOUNT_FILE: "/missing/private-key.json",
+    RELEASE_FORM_FACTOR: "wear",
+    VERSION_CODE: "262850159",
+  };
+  for (const [override, pattern] of [
+    [{ RELEASE_FORM_FACTOR: "desktop" }, /must be mobile or wear/u],
+    [{ VERSION_CODE: "" }, /positive decimal/u],
+    [{ VERSION_CODE: "8+1" }, /positive decimal/u],
+    [{ VERSION_CODE: "2100000001" }, /Play limit/u],
+  ]) {
+    const result = spawnSync(process.execPath, [playPreflight], {
+      encoding: "utf8",
+      env: { ...base, ...override },
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, pattern);
+    assert.doesNotMatch(result.stderr, /private-key/u);
+  }
 });
 
 // give repeated internal builds distinct tags without changing the app version
@@ -94,7 +153,7 @@ test("Android build tags retain the explicitly chosen version name", async (t) =
     });
     const result = prepare(env);
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(await readFile(env.GITHUB_OUTPUT, "utf8"), `code=262850158\nname=${version}\n`);
+    assert.equal(await readFile(env.GITHUB_OUTPUT, "utf8"), `code=262850158\nname=${version}\nform_factor=mobile\n`);
   }
   const { env } = await fixture(t, {
     GITHUB_REF_TYPE: "tag",
@@ -102,7 +161,7 @@ test("Android build tags retain the explicitly chosen version name", async (t) =
     REQUESTED_VERSION_NAME: "",
   });
   assert.equal(prepare(env).status, 0);
-  assert.match(await readFile(env.GITHUB_OUTPUT, "utf8"), /name=0\.1\.0\n$/u);
+  assert.match(await readFile(env.GITHUB_OUTPUT, "utf8"), /name=0\.1\.0\nform_factor=mobile\n$/u);
   const mismatched = prepare({ ...env, REQUESTED_VERSION_NAME: "0.1.1" });
   assert.notEqual(mismatched.status, 0);
   assert.match(mismatched.stderr, /does not match/u);
@@ -230,8 +289,9 @@ test("Android release preparation validates its counter before restoring credent
 // bind publishing to Weather's exact validated commit and bounded artifacts
 test("Android workflow targets only Weather internal testing after artifact verification", async () => {
   const workflow = await readFile(new URL("../.github/workflows/publish-android.yml", import.meta.url), "utf8");
-  assert.match(workflow, /workflow_dispatch:[\s\S]*version_name:/u);
+  assert.match(workflow, /workflow_dispatch:[\s\S]*form_factor:[\s\S]*version_name:/u);
   assert.match(workflow, /'android-v\*'/u);
+  assert.match(workflow, /'android-wear-v\*'/u);
   assert.match(workflow, /ref: \$\{\{ github\.sha \}\}/u);
   assert.match(workflow, /CI_CHECK_MODE: release[\s\S]*CI_SHA: \$\{\{ github\.sha \}\}/u);
   assert.match(workflow, /cancel-in-progress: false/u);
@@ -239,15 +299,47 @@ test("Android workflow targets only Weather internal testing after artifact veri
   assert.match(workflow, /'platforms;android-37\.0' 'build-tools;36\.0\.0'/u);
   assert.match(workflow, /--no-configuration-cache/u);
   assert.match(workflow, /-PweatherRequireReleaseSigning=true/u);
+  assert.match(workflow, /steps\.version\.outputs\.form_factor == 'mobile'/u);
+  assert.match(workflow, /steps\.version\.outputs\.form_factor == 'wear'/u);
+  assert.match(workflow, /:wear:lintRelease :wear:assembleRelease :wear:bundleRelease/u);
+  assert.match(workflow, /verify-wear-store-artifacts\.sh/u);
+  assert.match(workflow, /play-release-preflight\.mjs/u);
+  assert.match(workflow, /continue-on-error: \$\{\{ steps\.version\.outputs\.form_factor == 'wear' \}\}/u);
+  assert.match(workflow, /Require Wear Play readiness[\s\S]*steps\.play-preflight\.outcome != 'success'/u);
+  assert.match(workflow, /mobile\/android\/wear\/build\/outputs\/bundle\/release\/wear-release\.aab/u);
   assert.match(workflow, /packageName: farm\.ballydidean\.weather/u);
   assert.match(workflow, /track: internal/u);
+  assert.match(workflow, /track: wear:qa/u);
   assert.match(workflow, /status: completed/u);
   assert.match(workflow, /serviceAccountJson: \$\{\{ env\.PLAY_SERVICE_ACCOUNT_FILE \}\}/u);
   assert.doesNotMatch(workflow, /serviceAccountJsonPlainText:/u);
   assert.match(workflow, /r0adkll\/upload-google-play@935ef9c68bb393a8e6116b1575626a7f5be3a7fb/u);
   assert.match(workflow, /if: always\(\)[\s\S]*rm -f .*weather-android-signing\/upload\.jks/u);
   assert.ok(workflow.indexOf("Require successful exact-commit Check") < workflow.indexOf("Prepare version"));
+  assert.ok(workflow.indexOf("Verify Play track and visible version codes") < workflow.indexOf("Build signed mobile"));
   assert.ok(workflow.indexOf("Verify signed release artifacts") < workflow.indexOf("Publish to Google Play"));
+  assert.ok(workflow.indexOf("Verify signed Wear release artifacts") < workflow.indexOf("Publish Wear to Google Play"));
+  assert.ok(workflow.indexOf("Retain verified Wear release artifacts") < workflow.indexOf("Require Wear Play readiness"));
+  assert.ok(workflow.indexOf("Require Wear Play readiness") < workflow.indexOf("Publish Wear to Google Play"));
+  assert.doesNotMatch(workflow, /track: wear:internal/u);
   assert.doesNotMatch(workflow, /fyi\.ferry|AUTH0|FIREBASE|yarn|cap sync|keystore\.properties|secrets: inherit/u);
-  assert.doesNotMatch(workflow, /pull_request|track: production|continue-on-error|cache: gradle/u);
+  assert.doesNotMatch(workflow, /pull_request|track: production|continue-on-error: true|cache: gradle/u);
+});
+
+// retain watch compilation device and artifact evidence in the exact commit gate
+test("Check workflow validates both phone and Wear artifacts", async () => {
+  const workflow = await readFile(new URL("../.github/workflows/check.yml", import.meta.url), "utf8");
+  const wearRunner = await readFile(new URL("../mobile/android/scripts/run-wear-tests.sh", import.meta.url), "utf8");
+  assert.match(workflow, /system-images;android-33;android-wear;x86_64/u);
+  assert.match(workflow, /:forecast-core:testDebugUnitTest/u);
+  assert.match(workflow, /:wear:testDebugUnitTest/u);
+  assert.match(workflow, /:wear:lintDebug/u);
+  assert.match(workflow, /:wear:lintRelease/u);
+  assert.match(workflow, /:wear:bundleRelease/u);
+  assert.match(workflow, /run-wear-tests\.sh/u);
+  assert.match(workflow, /verify-wear-release-artifact\.sh/u);
+  assert.match(workflow, /TEST-wearSmall\.xml/u);
+  assert.match(workflow, /TEST-wearLarge\.xml/u);
+  assert.match(workflow, /wear\/build\/outputs\/bundle/u);
+  assert.match(wearRunner, /android\.experimental\.testOptions\.managedDevices\.maxConcurrentDevices=1/u);
 });

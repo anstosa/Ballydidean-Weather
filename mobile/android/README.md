@@ -1,10 +1,34 @@
-# Android Weather companion and widget
+# Android Weather phone and Wear OS companions
 
 This credential-free Android project contains the production hosted `WebView`
-shell and one native Ballydidean forecast `AppWidgetProvider`. The widget
+shell, one native Ballydidean forecast `AppWidgetProvider`, and a standalone
+Wear OS application. The phone widget
 strictly decodes `weather-widget/v3` (and legacy v1/v2 caches), renders current cached semantics, and
-refreshes through a cookie-free fixed public endpoint. It is not signed for or
-submitted to Google Play.
+refreshes through a cookie-free fixed public endpoint. Native releases are
+published only through the signed internal-testing workflow described in
+[`docs/operations/android-release.md`](../../docs/operations/android-release.md).
+
+## Wear OS boundary
+
+The `:wear` application uses the same production package/signing identity but
+is built and distributed as a separate watch AAB. Its Tile renders cached
+Ballydidean current-hour forecast semantics and keeps a bottom **Forecast**
+action available in every state. The watch forecast activity scrolls through
+the remaining hours before 20:00 and an explicit available/unavailable Overnight
+row, followed by visible Open-Meteo attribution. From 20:00 through 06:59 the
+Tile and activity use the anchored Overnight summary; expired or incomplete
+data is labeled unavailable rather than invented.
+
+The watch fetches the fixed public forecast endpoint directly over its available
+network. It does not require the phone, Data Layer, location, cookies, or login.
+Tile responses are cache-only; network and boundary refresh work is Wear-owned,
+coalesced, and canceled when the Tile is removed while last-good cache remains.
+Fahrenheit is the local default and the forecast activity can persist Celsius.
+
+Phone releases use immutable `android-vVERSION` tags and mobile `internal`.
+Wear releases use immutable `android-wear-vVERSION` tags and exact track
+`wear:qa`. The same publisher workflow and globally monotonic version-code
+counter serve one form factor per run; neither tag parser accepts the other.
 
 ## Hosted OTA updates
 
@@ -30,6 +54,7 @@ and other native changes still need an Android release. See
 - compile SDK 37.0, target SDK 36, minimum SDK 26
 - Android Build Tools 36.0.0
 - Android 36 AOSP x86_64 managed-device image
+- Android 33 Wear OS x86_64 small/large round managed-device images
 
 Load the repository-local defaults before Gradle commands:
 

@@ -34,6 +34,15 @@ LOGIN_PASSWORD = "fixture-password"
 LOGIN_MAX_AGE = 1800
 ALLOWED_HOSTS = {"127.0.0.1", "10.0.2.2"}
 MAX_FORM_BYTES = 8192
+WIDGET_FORECAST_ROUTE = "/api/v3/sites/ballydidean/widget-forecast"
+WIDGET_FORECAST_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "shared"
+    / "fixtures"
+    / "adjusted-standard"
+    / "snapshot.json"
+)
+WIDGET_FORECAST_BODY = WIDGET_FORECAST_PATH.read_bytes()
 PAGE_ROUTES = {
     "/": "home",
     "/forecast": "forecast",
@@ -128,7 +137,6 @@ def generate_authority(runtime: Path, prefix: str, common_name: str) -> dict[str
             [
                 "[req]",
                 "distinguished_name = distinguished_name",
-                "req_extensions = leaf_extensions",
                 "prompt = no",
                 "[distinguished_name]",
                 "CN = Weather Native HTTPS Fixture",
@@ -138,6 +146,7 @@ def generate_authority(runtime: Path, prefix: str, common_name: str) -> dict[str
                 "extendedKeyUsage = serverAuth",
                 "subjectAltName = @subject_alt_names",
                 "subjectKeyIdentifier = hash",
+                "authorityKeyIdentifier = keyid,issuer",
                 "[subject_alt_names]",
                 "IP.1 = 127.0.0.1",
                 "IP.2 = 10.0.2.2",
@@ -574,6 +583,10 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
         # keep query input outside the deterministic fixture contract
         if parsed.query:
             self.respond(HTTPStatus.BAD_REQUEST, b"query input is not supported\n", content_type="text/plain; charset=utf-8")
+            return
+        # serve one fixed checked-in public contract on either tls listener
+        if parsed.path == WIDGET_FORECAST_ROUTE:
+            self.respond(HTTPStatus.OK, WIDGET_FORECAST_BODY, content_type="application/json; charset=utf-8")
             return
         # restrict the negative listener to matched-host certificate testing
         if self.listener_name == "untrusted":

@@ -623,7 +623,7 @@ jobs:
     needs: change-selection
     if: needs.change-selection.outputs.native_android == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 90
     steps:
       - name: Check out exact selected commit
         uses: actions/checkout@v4
@@ -652,7 +652,8 @@ jobs:
             'platforms;android-36' \
             'platforms;android-37.0' \
             'build-tools;36.0.0' \
-            'system-images;android-36;default;x86_64'
+            'system-images;android-36;default;x86_64' \
+            'system-images;android-33;android-wear;x86_64'
           sudo chmod 0666 /dev/kvm
       - name: Verify wrapper and toolchain pins
         env:
@@ -671,11 +672,18 @@ jobs:
           set -euo pipefail
           source mobile/android/scripts/android-env.sh
           mobile/android/gradlew -p mobile/android --no-daemon \
+            :forecast-core:testDebugUnitTest \
             :app:testDebugUnitTest \
+            :wear:testDebugUnitTest \
             :app:lintDebug \
             :app:assembleDebug \
             :app:lintRelease \
-            :app:assembleRelease
+            :app:assembleRelease \
+            :wear:lintDebug \
+            :wear:assembleDebug \
+            :wear:lintRelease \
+            :wear:assembleRelease \
+            :wear:bundleRelease
       - name: Exercise the real Android HTTPS hosted shell
         env:
           RESULTS: ${{ runner.temp }}/weather-android
@@ -686,6 +694,16 @@ jobs:
             --evidence-dir "${RESULTS}/https-fixture" \
             -- mobile/android/scripts/run-hosted-shell-tests.sh \
             "${RESULTS}/android-webview"
+      - name: Exercise Wear on small and large round devices
+        env:
+          RESULTS: ${{ runner.temp }}/weather-android
+        shell: bash
+        run: |
+          set -euo pipefail
+          mobile/scripts/with-native-https-fixture.sh \
+            --evidence-dir "${RESULTS}/wear-https-fixture" \
+            -- mobile/android/scripts/run-wear-tests.sh \
+            "${RESULTS}/android-wear"
       - name: Verify unsigned Android Release isolation
         env:
           RESULTS: ${{ runner.temp }}/weather-android
@@ -694,15 +712,25 @@ jobs:
           set -euo pipefail
           source mobile/android/scripts/android-env.sh
           mobile/android/scripts/verify-release-artifact.sh | tee "${RESULTS}/release-scan.txt"
+          mobile/android/scripts/verify-wear-release-artifact.sh \
+            | tee "${RESULTS}/wear-release-scan.txt"
           test -f mobile/android/app/build/outputs/apk/debug/app-debug.apk
           test -f mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          test -f mobile/android/wear/build/outputs/apk/debug/wear-debug.apk
+          test -f mobile/android/wear/build/outputs/apk/release/wear-release-unsigned.apk
+          test -f mobile/android/wear/build/outputs/bundle/release/wear-release.aab
           sha256sum \
             mobile/android/app/build/outputs/apk/debug/app-debug.apk \
             mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk \
+            mobile/android/wear/build/outputs/apk/debug/wear-debug.apk \
+            mobile/android/wear/build/outputs/apk/release/wear-release-unsigned.apk \
+            mobile/android/wear/build/outputs/bundle/release/wear-release.aab \
             > "${RESULTS}/apk-sha256.txt"
           test -s \
             mobile/android/app/build/outputs/androidTest-results/managedDevice/debug/widgetPhone/TEST-widgetPhone.xml
           test -s "${RESULTS}/android-webview/TEST-widgetPhone.xml"
+          test -s "${RESULTS}/android-wear/TEST-wearSmall.xml"
+          test -s "${RESULTS}/android-wear/TEST-wearLarge.xml"
           test -d mobile/android/app/build/reports/androidTests/managedDevice
           python3 - "${RESULTS}/android-webview/TEST-widgetPhone.xml" <<'PY'
           import sys
@@ -727,6 +755,13 @@ jobs:
             mobile/android/app/build/outputs/managed_device_android_test_additional_output/**
             mobile/android/app/build/reports/**
             mobile/android/app/build/test-results/**
+            mobile/android/forecast-core/build/test-results/**
+            mobile/android/wear/build/outputs/apk/**
+            mobile/android/wear/build/outputs/bundle/**
+            mobile/android/wear/build/outputs/androidTest-results/**
+            mobile/android/wear/build/outputs/managed_device_android_test_additional_output/**
+            mobile/android/wear/build/reports/**
+            mobile/android/wear/build/test-results/**
           retention-days: 14
 
   check-complete:

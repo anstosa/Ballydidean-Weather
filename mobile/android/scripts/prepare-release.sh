@@ -4,15 +4,31 @@ umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 version_name="${REQUESTED_VERSION_NAME:-}"
+form_factor="${REQUESTED_RELEASE_FORM_FACTOR:-}"
 
-# bind tag builds to the exact android version without overriding a request
+# bind tag builds to one explicit form factor and version
 if [[ "${GITHUB_REF_TYPE:-}" == tag ]]; then
-  # reject unrelated web or ios release tags
-  if [[ "${GITHUB_REF_NAME:-}" != android-v* ]]; then
-    printf 'Android releases require an android-vVERSION tag\n' >&2
+  # distinguish phone and wear tags without ambiguous prefix matching
+  case "${GITHUB_REF_NAME:-}" in
+    android-wear-v*)
+      tag_form_factor=wear
+      tag_version="${GITHUB_REF_NAME#android-wear-v}"
+      ;;
+    android-v*)
+      tag_form_factor=mobile
+      tag_version="${GITHUB_REF_NAME#android-v}"
+      ;;
+    *)
+      printf 'Android releases require an android-vVERSION or android-wear-vVERSION tag\n' >&2
+      exit 1
+      ;;
+  esac
+  # reject a dispatch/tag disagreement before handling credentials
+  if [[ -n "${form_factor}" && "${form_factor}" != "${tag_form_factor}" ]]; then
+    printf 'requested form factor does not match the Android tag\n' >&2
     exit 1
   fi
-  tag_version="${GITHUB_REF_NAME#android-v}"
+  form_factor="${tag_form_factor}"
   # keep repeated internal builds immutable without changing their app version
   if [[ "${tag_version}" == *+* ]]; then
     # allow only a single timestamp-shaped build identity after the version
@@ -28,6 +44,13 @@ if [[ "${GITHUB_REF_TYPE:-}" == tag ]]; then
     exit 1
   fi
   version_name="${tag_version}"
+fi
+
+# keep manual releases explicit while retaining the existing phone default
+form_factor="${form_factor:-mobile}"
+if [[ "${form_factor}" != mobile && "${form_factor}" != wear ]]; then
+  printf 'release form factor must be mobile or wear\n' >&2
+  exit 1
 fi
 
 # keep version names single-line and safe for gradle and artifact identities
@@ -82,4 +105,5 @@ printf '%s' "${PLAY_SERVICE_ACCOUNT_JSON}" >"${account_file}"
 chmod 600 "${account_file}"
 printf 'ANDROID_UPLOAD_KEYSTORE_FILE=%s\n' "${key_file}" >>"${GITHUB_ENV}"
 printf 'PLAY_SERVICE_ACCOUNT_FILE=%s\n' "${account_file}" >>"${GITHUB_ENV}"
-printf 'code=%s\nname=%s\n' "${version_code}" "${version_name}" >>"${GITHUB_OUTPUT}"
+printf 'code=%s\nname=%s\nform_factor=%s\n' \
+  "${version_code}" "${version_name}" "${form_factor}" >>"${GITHUB_OUTPUT}"

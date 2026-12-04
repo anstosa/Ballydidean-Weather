@@ -4,8 +4,17 @@ on:
   push:
     tags:
       - 'android-v*'
+      - 'android-wear-v*'
   workflow_dispatch:
     inputs:
+      form_factor:
+        description: Android form factor to publish
+        required: true
+        default: mobile
+        type: choice
+        options:
+          - mobile
+          - wear
       version_name:
         description: Android version name, such as 0.1.0
         required: true
@@ -68,6 +77,7 @@ jobs:
         id: version
         env:
           REQUESTED_VERSION_NAME: ${{ inputs.version_name }}
+          REQUESTED_RELEASE_FORM_FACTOR: ${{ inputs.form_factor }}
           ANDROID_UPLOAD_KEYSTORE_BASE64: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 }}
           ANDROID_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_PASSWORD }}
           ANDROID_UPLOAD_KEY_ALIAS: ${{ secrets.ANDROID_UPLOAD_KEY_ALIAS }}
@@ -75,7 +85,17 @@ jobs:
           PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
         run: mobile/android/scripts/prepare-release.sh
 
-      - name: Build signed Weather release artifacts
+      - name: Verify Play track and visible version codes
+        id: play-preflight
+        # retain a verified wear build before reporting missing play readiness
+        continue-on-error: ${{ steps.version.outputs.form_factor == 'wear' }}
+        env:
+          RELEASE_FORM_FACTOR: ${{ steps.version.outputs.form_factor }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+        run: node mobile/android/scripts/play-release-preflight.mjs
+
+      - name: Build signed mobile Weather release artifacts
+        if: steps.version.outputs.form_factor == 'mobile'
         env:
           VERSION_CODE: ${{ steps.version.outputs.code }}
           VERSION_NAME: ${{ steps.version.outputs.name }}
@@ -89,9 +109,11 @@ jobs:
             -PweatherRequireReleaseSigning=true \
             -PVERSION_CODE="${VERSION_CODE}" \
             -PVERSION_NAME="${VERSION_NAME}" \
+            :forecast-core:testDebugUnitTest \
             :app:testDebugUnitTest :app:lintRelease :app:assembleRelease :app:bundleRelease
 
       - name: Verify signed release artifacts
+        if: steps.version.outputs.form_factor == 'mobile'
         env:
           VERSION_CODE: ${{ steps.version.outputs.code }}
           VERSION_NAME: ${{ steps.version.outputs.name }}
@@ -100,6 +122,7 @@ jobs:
         run: mobile/android/scripts/verify-store-artifacts.sh
 
       - name: Retain verified Android release artifacts
+        if: steps.version.outputs.form_factor == 'mobile'
         uses: actions/upload-artifact@v4
         with:
           name: ballydidean-weather-android-${{ steps.version.outputs.name }}-${{ steps.version.outputs.code }}
@@ -110,6 +133,7 @@ jobs:
           retention-days: 30
 
       - name: Publish to Google Play internal testing
+        if: steps.version.outputs.form_factor == 'mobile'
         # pin ferry fyi's v1.1.3 uploader before granting it play credentials
         uses: r0adkll/upload-google-play@935ef9c68bb393a8e6116b1575626a7f5be3a7fb
         with:
@@ -117,6 +141,64 @@ jobs:
           packageName: farm.ballydidean.weather
           releaseFiles: mobile/android/app/build/outputs/bundle/release/app-release.aab
           track: internal
+          releaseName: ${{ steps.version.outputs.name }}
+          status: completed
+
+      - name: Build signed Wear Weather release artifacts
+        if: steps.version.outputs.form_factor == 'wear'
+        env:
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          ANDROID_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_PASSWORD }}
+          ANDROID_UPLOAD_KEY_ALIAS: ${{ secrets.ANDROID_UPLOAD_KEY_ALIAS }}
+          ANDROID_UPLOAD_KEY_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # keep signing values out of the serialized gradle configuration cache
+          mobile/android/gradlew -p mobile/android --no-daemon --no-configuration-cache \
+            -PweatherRequireReleaseSigning=true \
+            -PVERSION_CODE="${VERSION_CODE}" \
+            -PVERSION_NAME="${VERSION_NAME}" \
+            :forecast-core:testDebugUnitTest \
+            :app:testDebugUnitTest :wear:testDebugUnitTest \
+            :wear:lintRelease :wear:assembleRelease :wear:bundleRelease
+
+      - name: Verify signed Wear release artifacts
+        if: steps.version.outputs.form_factor == 'wear'
+        env:
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          ANDROID_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_PASSWORD }}
+          ANDROID_UPLOAD_KEY_ALIAS: ${{ secrets.ANDROID_UPLOAD_KEY_ALIAS }}
+        run: mobile/android/scripts/verify-wear-store-artifacts.sh
+
+      - name: Retain verified Wear release artifacts
+        if: steps.version.outputs.form_factor == 'wear'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ballydidean-weather-wear-${{ steps.version.outputs.name }}-${{ steps.version.outputs.code }}
+          path: |
+            mobile/android/wear/build/outputs/bundle/release/wear-release.aab
+            mobile/android/wear/build/outputs/apk/release/wear-release.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Require Wear Play readiness
+        # fail closed after retaining installable evidence and before upload
+        if: steps.version.outputs.form_factor == 'wear' && steps.play-preflight.outcome != 'success'
+        run: |
+          printf 'Wear Play preflight failed; verified artifacts were retained and upload is blocked\n' >&2
+          exit 1
+
+      - name: Publish Wear to Google Play internal testing
+        if: steps.version.outputs.form_factor == 'wear'
+        # the dedicated wear track must already exist in the weather play listing
+        uses: r0adkll/upload-google-play@935ef9c68bb393a8e6116b1575626a7f5be3a7fb
+        with:
+          serviceAccountJson: ${{ env.PLAY_SERVICE_ACCOUNT_FILE }}
+          packageName: farm.ballydidean.weather
+          releaseFiles: mobile/android/wear/build/outputs/bundle/release/wear-release.aab
+          track: wear:qa
           releaseName: ${{ steps.version.outputs.name }}
           status: completed
 

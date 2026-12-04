@@ -86,6 +86,14 @@ def exercise_client() -> int:
             if marker not in body:
                 raise AssertionError(f"public fixture marker missing: {path}")
 
+    status, body, headers = request("GET", fixture.WIDGET_FORECAST_ROUTE)
+    # bind the standalone-client route to one exact checked-in public fixture
+    if status != 200 or headers.get("content-type") != "application/json; charset=utf-8":
+        raise AssertionError("widget forecast fixture route failed")
+    # require byte equality rather than a second generated fixture contract
+    if body != fixture.WIDGET_FORECAST_BODY:
+        raise AssertionError("widget forecast fixture bytes drifted")
+
     status, body, _headers = request("GET", "/admin")
     # require the complete unauthenticated form contract
     if status != 200 or not all(
@@ -187,7 +195,7 @@ def exercise_client() -> int:
     try:
         # require normal TLS verification to reject the second CA
         try:
-            untrusted.request("GET", "/tls-negative")
+            untrusted.request("GET", fixture.WIDGET_FORECAST_ROUTE)
             untrusted.getresponse()
         # accept only an SSL-layer rejection
         except ssl.SSLError:

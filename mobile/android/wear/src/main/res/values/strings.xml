@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ballydídean Weather</string>
+    <string name="tile_name">Farm weather</string>
+    <string name="tile_description">Current farm forecast and weather through tonight</string>
+    <string name="forecast">Forecast</string>
+</resources>

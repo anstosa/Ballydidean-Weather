@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "BallydideanWeather"
-include(":app")
+include(":app", ":forecast-core", ":wear")

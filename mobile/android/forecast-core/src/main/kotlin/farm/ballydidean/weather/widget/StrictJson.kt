@@ -4,15 +4,15 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 
-internal sealed interface JsonValue
-internal data class JsonObject(val values: Map<String, JsonValue>) : JsonValue
-internal data class JsonArray(val values: List<JsonValue>) : JsonValue
-internal data class JsonString(val value: String) : JsonValue
-internal data class JsonNumber(val value: Double) : JsonValue
-internal data class JsonBoolean(val value: Boolean) : JsonValue
-internal data object JsonNull : JsonValue
+sealed interface JsonValue
+data class JsonObject(val values: Map<String, JsonValue>) : JsonValue
+data class JsonArray(val values: List<JsonValue>) : JsonValue
+data class JsonString(val value: String) : JsonValue
+data class JsonNumber(val value: Double) : JsonValue
+data class JsonBoolean(val value: Boolean) : JsonValue
+data object JsonNull : JsonValue
 
-internal object StrictJson {
+object StrictJson {
     // decode strict utf-8 and json
     fun parse(bytes: ByteArray): JsonValue {
         val decoder = StandardCharsets.UTF_8.newDecoder()
@@ -245,24 +245,24 @@ internal object StrictJson {
 }
 
 // require one exact closed object shape
-internal fun JsonValue.closedObject(keys: Set<String>, label: String): JsonObject {
+fun JsonValue.closedObject(keys: Set<String>, label: String): JsonObject {
     val objectValue = this as? JsonObject ?: throw IllegalArgumentException("$label must be an object")
     require(objectValue.values.keys == keys) { "$label has unexpected members" }
     return objectValue
 }
 
 // require one string member
-internal fun JsonObject.string(name: String): String =
+fun JsonObject.string(name: String): String =
     (values[name] as? JsonString)?.value ?: throw IllegalArgumentException("$name must be a string")
 
 // require one finite number member
-internal fun JsonObject.number(name: String): Double =
+fun JsonObject.number(name: String): Double =
     (values[name] as? JsonNumber)?.value ?: throw IllegalArgumentException("$name must be a number")
 
 // require one array member
-internal fun JsonObject.array(name: String): List<JsonValue> =
+fun JsonObject.array(name: String): List<JsonValue> =
     (values[name] as? JsonArray)?.values ?: throw IllegalArgumentException("$name must be an array")
 
 // require one object member
-internal fun JsonObject.objectValue(name: String): JsonObject =
+fun JsonObject.objectValue(name: String): JsonObject =
     values[name] as? JsonObject ?: throw IllegalArgumentException("$name must be an object")
