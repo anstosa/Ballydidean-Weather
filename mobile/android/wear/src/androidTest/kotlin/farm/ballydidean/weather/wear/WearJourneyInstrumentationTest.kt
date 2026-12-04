@@ -5,6 +5,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
@@ -27,9 +33,12 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 
 class WearJourneyInstrumentationTest {
+    @get:Rule
+    val compose = createEmptyComposeRule()
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
     private val device = UiDevice.getInstance(instrumentation)
@@ -88,6 +97,39 @@ class WearJourneyInstrumentationTest {
             captureScreenshot("unavailable")
             touchScrollTo(By.text("Units: °F"))
         }
+    }
+
+    // route real rotary encoder events into the native forecast list
+    @Test
+    fun rotaryInputAdvancesForecastWithoutTouchGestures() {
+        seedForecast()
+        launchForecast().use {
+            assertTrue(device.wait(Until.hasObject(By.text("Forecast")), UI_TIMEOUT_MILLIS))
+            assertTrue(device.wait(Until.hasObject(By.text("Ballydidean Farm")), UI_TIMEOUT_MILLIS))
+            compose.waitForIdle()
+            val before = forecastScrollPosition()
+            val properties = MotionEvent.PointerProperties().apply { id = 0 }
+            val coordinates = MotionEvent.PointerCoords().apply {
+                setAxisValue(MotionEvent.AXIS_SCROLL, -3f)
+            }
+            val now = SystemClock.uptimeMillis()
+            val event = MotionEvent.obtain(
+                now, now, MotionEvent.ACTION_SCROLL, 1, arrayOf(properties), arrayOf(coordinates),
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_ROTARY_ENCODER, 0
+            )
+            try {
+                assertTrue("Rotary input was not accepted", instrumentation.uiAutomation.injectInputEvent(event, true))
+            } finally {
+                event.recycle()
+            }
+            compose.waitUntil(UI_TIMEOUT_MILLIS) { forecastScrollPosition() > before }
+        }
+    }
+
+    // inspect actual scroll semantics rather than inferring movement from a screenshot
+    private fun forecastScrollPosition(): Float {
+        val node = compose.onAllNodes(hasScrollAction()).fetchSemanticsNodes().first()
+        return node.config[SemanticsProperties.VerticalScrollAxisRange].value()
     }
 
     // verify the installed tile and launcher components before exercising navigation

@@ -99,6 +99,8 @@ jobs:
         run: npm run verify:mobile-static
       - name: Verify the shared native HTTPS fixture
         run: python3 mobile/scripts/native_https_fixture_test.py
+      - name: Verify isolated Android emulator installation
+        run: python3 scripts/android-emulator-install.test.py
       - name: Verify native benchmark support contracts
         shell: bash
         run: |
@@ -643,17 +645,33 @@ jobs:
       - name: Install Android emulator runtime libraries
         run: sudo apt-get update && sudo apt-get install --yes libpulse0
       - name: Install pinned Android packages
+        env:
+          RESULTS: ${{ runner.temp }}/weather-android
         shell: bash
         run: |
           set -euo pipefail
-          sdkmanager --install \
-            'platform-tools' \
-            'emulator' \
-            'platforms;android-36' \
-            'platforms;android-37.0' \
-            'build-tools;36.0.0' \
-            'system-images;android-36;default;x86_64' \
-            'system-images;android-33;android-wear;x86_64'
+          mkdir -p "${RESULTS}"
+          # isolate emulator downloads so a corrupt archive cannot poison the next attempt
+          python3 mobile/android/scripts/install-ci-emulator.py 2>&1 | tee "${RESULTS}/emulator-install.txt"
+          # retry transient sdk transport failures without skipping any required package
+          for attempt in 1 2 3; do
+            # retain installer diagnostics even when sdk setup fails before compilation
+            if sdkmanager --install \
+              'platform-tools' \
+              'platforms;android-36' \
+              'platforms;android-37.0' \
+              'build-tools;36.0.0' \
+              'system-images;android-36;default;x86_64' \
+              'system-images;android-33;android-wear;x86_64' \
+              2>&1 | tee -a "${RESULTS}/sdk-install.txt"; then
+              break
+            fi
+            # fail closed after the final unsuccessful installation
+            if [[ "${attempt}" -eq 3 ]]; then
+              exit 1
+            fi
+            sleep 10
+          done
           sudo chmod 0666 /dev/kvm
       - name: Verify wrapper and toolchain pins
         env:
