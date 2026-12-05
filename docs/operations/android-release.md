@@ -6,7 +6,7 @@ Weather. It builds `farm.ballydidean.weather` from `mobile/android`, retains a
 signed APK and Android App Bundle for 30 days, and publishes only the selected
 form factor's AAB to Google Play internal testing with status `completed`.
 Phone releases use the mobile `internal` track. Wear OS releases use the
-dedicated form-factor track `wear:qa`; they never fall back to the phone track.
+dedicated form-factor track `wear:internal`; they never fall back to the phone track.
 
 It does not publish to production, submit iOS builds, or deploy the website.
 Weather is a native hosted shell, not Capacitor: no Ferry web build, Auth0,
@@ -30,12 +30,12 @@ and widget changes still use this Android release workflow.
    also needs its Play setup completed before this workflow's `completed`
    internal release can succeed.
 5. Add the Wear OS form factor to the existing Play listing and confirm the
-   internal tester audience. A missing `wear:qa` track is not by itself proof
-   that a manual first upload is required: the Wear publisher attempts that
-   exact track transactionally. It adds the reviewed screenshot only to listing
-   languages with no Wear screenshot. Google, not a local list guard, decides
-   whether the initial track update is accepted. Console declarations and Wear
-   review-policy acceptance remain separate operator actions.
+   internal tester audience. Use the app's authenticated track catalog rather
+   than constructing a track ID from generic documentation. For Weather the
+   actual internal track is **`wear:internal`**, already containing completed
+   build `262850161`. The publisher preserves existing Wear screenshots and
+   adds the reviewed screenshot only to listing languages without one. Console
+   declarations and review-policy acceptance remain separate operator actions.
 6. Add these **repository Actions secrets** in
    [Weather's Actions secret settings](https://github.com/anstosa/weather/settings/secrets/actions):
 
@@ -138,17 +138,29 @@ that run or silently changing the allocator.
 
 After restoring its temporary service account, the workflow creates a temporary
 Play edit, compares visible release codes and deletes the inspection edit before
-building. Phone releases still require `internal`. A missing Wear catalog entry
-is checked with an exact `wear:qa` GET: only a genuine 404 permits bootstrap;
-authorization errors and mismatched tracks fail closed. This inspection is not
-a substitute for App Bundle Explorer/operator evidence about retired uploads.
+building. Phone releases still require `internal`. Wear releases require
+`wear:internal` in the catalog and an exact GET confirming the same identity;
+missing tracks, authorization errors and mismatches fail closed. This inspection
+is not a substitute for operator evidence about retired uploads.
 
 The Wear publisher then opens one new edit, checks codes from all visible
 tracks, uploaded bundles and APKs, preserves existing screenshots, uploads the
-signed AAB, verifies Google's returned version code and SHA-1, and attempts
-only `wear:qa`. It verifies the exact completed release and validates the edit.
-Any rejection abandons the edit; it never creates a closed track or falls back
+signed AAB, verifies Google's returned version code and SHA-1, and updates
+only `wear:internal`. It verifies the exact completed release and validates the
+edit. Any rejection abandons the edit; it never creates a track or falls back
 to phone/internal/production. Upload and commit requests are never retried.
+
+### Track-identity incident evidence
+
+Google's generic track guide described `wear:qa`, but the authenticated catalog
+for `farm.ballydidean.weather` returned `wear:internal`. Read-only inspection
+run **47570393981** on 2026-12-05 confirmed completed Wear code **262850161**;
+phone `internal` and `production` contained **262850158**. No setup was missing.
+The earlier validation experiment **47569128395** uploaded and verified code
+**262850162**, then Google rejected `PUT wear:qa` with HTTP 404. That edit was
+deleted without committing. Do not infer missing enrollment from the wrong ID,
+probe guessed aliases, or reuse the attempted upload code. The fixed Wear ID
+is shared by preflight and publisher and is tested against phone-track fallback.
 
 For read-only diagnosis, dispatch `form_factor: wear` and `wear_mode: inspect`.
 This separate job runs its focused client/catalog tests and syntax checks before granting

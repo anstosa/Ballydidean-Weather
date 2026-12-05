@@ -5,13 +5,13 @@ import test from "node:test";
 import { publishWearRelease, writeReleaseSummary } from "../mobile/android/scripts/play-wear-publish.mjs";
 
 const PACKAGE_NAME = "farm.ballydidean.weather";
-const TRACK = "wear:qa";
+const TRACK = "wear:internal";
 const VERSION_CODE = 262850162;
 const VERSION_NAME = "0.2.0";
-const EDIT = "bootstrap-edit";
+const EDIT = "publication-edit";
 const READBACK_EDIT = "readback-edit";
-const TRACK_PATH = `edits/${EDIT}/tracks/wear%3Aqa`;
-const READBACK_TRACK_PATH = `edits/${READBACK_EDIT}/tracks/wear%3Aqa`;
+const TRACK_PATH = `edits/${EDIT}/tracks/wear%3Ainternal`;
+const READBACK_TRACK_PATH = `edits/${READBACK_EDIT}/tracks/wear%3Ainternal`;
 const COMMIT_PATH = `edits/${EDIT}:commit?changesNotSentForReview=true&changesInReviewBehavior=ERROR_IF_IN_REVIEW`;
 const bundle = Buffer.from("PK\u0003\u0004signed-wear-bundle", "binary");
 const screenshot = pngHeader(454, 454);
@@ -68,10 +68,15 @@ function completedTrack(code = VERSION_CODE) {
 // construct one configurable in-memory publisher transport
 function playFixture(overrides = {}) {
   const calls = [];
+  const initialTrack = {
+    track: TRACK,
+    releases: [{ name: VERSION_NAME, status: "completed", versionCodes: ["262850161"] }]
+  };
   const state = {
     createCount: 0,
     imageUploaded: false,
-    track: overrides.trackExists === false ? null : { track: TRACK, releases: [] },
+    // model absent and mismatched exact responses independently of catalog presence
+    track: overrides.trackExists === false ? null : (overrides.exactTrack ?? initialTrack),
     trackUpdated: false
   };
   const configuration = {
@@ -88,7 +93,10 @@ function playFixture(overrides = {}) {
     noListings: false,
     shaMismatch: false,
     trackExists: true,
-    tracks: [{ track: "internal", releases: [{ versionCodes: ["262850161"] }] }],
+    tracks: [
+      { track: "internal", releases: [{ versionCodes: ["262850160"] }] },
+      initialTrack
+    ],
     ...overrides
   };
 
@@ -150,7 +158,7 @@ function playFixture(overrides = {}) {
     }
     // update only the exact dedicated wear track
     if (path === TRACK_PATH && method === "PUT") {
-      // reject the one-time bootstrap when configured
+      // reject the authenticated update when configured
       if (configuration.failTrackUpdate) {
         throw new Error("track update rejected");
       }
@@ -206,10 +214,9 @@ function callsFor(calls, path, method) {
   return calls.filter((call) => call.path === path && (method === undefined || (call.options.method ?? "GET") === method));
 }
 
-test("Wear publisher bootstraps missing wear:qa in one verified edit", async () => {
-  const fixture = playFixture({ trackExists: false });
+test("Wear publisher updates authenticated wear:internal in one verified edit", async () => {
+  const fixture = playFixture({ trackExists: true });
   const receipt = await publish(fixture.client);
-  assert.equal(receipt.bootstrap, true);
   assert.equal(receipt.packageName, PACKAGE_NAME);
   assert.equal(receipt.screenshotUploads, 1);
   assert.equal(receipt.status, "completed");
@@ -240,10 +247,11 @@ test("Wear publisher bootstraps missing wear:qa in one verified edit", async () 
   assert.equal(callsFor(fixture.calls, `edits/${READBACK_EDIT}`, "DELETE").length, 1);
   assert.equal(callsFor(fixture.calls, `edits/${EDIT}`, "DELETE").length, 0);
   assert.equal(fixture.calls.some((call) => /(?:^|\/)(?:internal|production|tracks\/create)(?:$|\?)/u.test(call.path)), false);
+  assert.equal(fixture.calls.some((call) => call.path.includes("wear%3Aqa")), false);
 });
 
 test("Wear publisher validates and abandons the edit by default", async () => {
-  const fixture = playFixture({ trackExists: false });
+  const fixture = playFixture({ trackExists: true });
   const receipt = await publishWearRelease({
     bundle,
     client: fixture.client,
@@ -253,7 +261,6 @@ test("Wear publisher validates and abandons the edit by default", async () => {
   });
   assert.equal(receipt.status, "validated");
   assert.equal(receipt.committed, false);
-  assert.equal(receipt.bootstrap, true);
   assert.equal(callsFor(fixture.calls, `edits/${EDIT}:validate`, "POST").length, 1);
   assert.equal(callsFor(fixture.calls, COMMIT_PATH, "POST").length, 0);
   assert.equal(callsFor(fixture.calls, "edits", "POST").length, 1);
@@ -263,7 +270,6 @@ test("Wear publisher validates and abandons the edit by default", async () => {
 test("Wear publisher updates an existing track without replacing screenshots", async () => {
   const fixture = playFixture({ existingImages: true, trackExists: true });
   const receipt = await publish(fixture.client);
-  assert.equal(receipt.bootstrap, false);
   assert.equal(receipt.screenshotUploads, 0);
   assert.equal(fixture.calls.some((call) => call.options.contentType === "image/png"), false);
   assert.equal(callsFor(fixture.calls, TRACK_PATH, "PUT").length, 1);
@@ -290,7 +296,7 @@ test("Wear publisher rejects invalid inputs before creating an edit", async () =
 
 test("Wear publisher rejects duplicate codes from tracks bundles and apks", async () => {
   const cases = [
-    { tracks: [{ track: "internal", releases: [{ versionCodes: [String(VERSION_CODE)] }] }] },
+    { tracks: [{ track: TRACK, releases: [{ versionCodes: [String(VERSION_CODE)] }] }] },
     { bundles: [{ versionCode: VERSION_CODE }] },
     { apks: [{ versionCode: VERSION_CODE }] }
   ];
@@ -304,8 +310,37 @@ test("Wear publisher rejects duplicate codes from tracks bundles and apks", asyn
   }
 });
 
-test("Wear publisher deletes the edit when missing-track update is refused", async () => {
-  const fixture = playFixture({ failTrackUpdate: true, trackExists: false });
+test("Wear publisher requires wear:internal in the authenticated track catalog", async () => {
+  const fixture = playFixture({
+    tracks: [{ track: "internal", releases: [{ versionCodes: ["262850160"] }] }]
+  });
+  await assert.rejects(publish(fixture.client), /track|catalog|wear.*internal|unavailable|missing/u);
+  assert.equal(fixture.calls.some((call) => call.options.media !== undefined), false);
+  assert.equal(callsFor(fixture.calls, TRACK_PATH, "PUT").length, 0);
+  assert.equal(callsFor(fixture.calls, `edits/${EDIT}`, "DELETE").length, 1);
+});
+
+test("Wear publisher rejects a missing authenticated track before media upload", async () => {
+  const fixture = playFixture({ trackExists: false });
+  await assert.rejects(publish(fixture.client), /track|wear.*internal|unavailable|missing/u);
+  assert.equal(callsFor(fixture.calls, TRACK_PATH, "GET").length, 1);
+  assert.equal(fixture.calls.some((call) => call.options.media !== undefined), false);
+  assert.equal(callsFor(fixture.calls, TRACK_PATH, "PUT").length, 0);
+  assert.equal(callsFor(fixture.calls, `edits/${EDIT}`, "DELETE").length, 1);
+  assert.equal(callsFor(fixture.calls, COMMIT_PATH, "POST").length, 0);
+});
+
+// reject phone-track responses even when the watch catalog entry exists
+test("Wear publisher rejects a mismatched exact track before media upload", async () => {
+  const fixture = playFixture({ exactTrack: { track: "internal", releases: [] } });
+  await assert.rejects(publish(fixture.client), /did not confirm/u);
+  assert.equal(fixture.calls.some((call) => call.options.media !== undefined), false);
+  assert.equal(callsFor(fixture.calls, TRACK_PATH, "PUT").length, 0);
+  assert.equal(callsFor(fixture.calls, `edits/${EDIT}`, "DELETE").length, 1);
+});
+
+test("Wear publisher deletes the edit when authenticated track update is refused", async () => {
+  const fixture = playFixture({ failTrackUpdate: true, trackExists: true });
   await assert.rejects(publish(fixture.client), /track update rejected/u);
   assert.equal(callsFor(fixture.calls, TRACK_PATH, "PUT").length, 1);
   assert.equal(callsFor(fixture.calls, `edits/${EDIT}`, "DELETE").length, 1);

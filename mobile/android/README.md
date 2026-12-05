@@ -31,10 +31,10 @@ Fahrenheit is the local default and About Weather can persist Celsius.
 
 Phone releases use immutable `android-vVERSION` tags and mobile `internal`.
 Wear releases use immutable `android-wear-vVERSION` tags and exact track
-`wear:qa`. The same publisher workflow and globally monotonic version-code
+`wear:internal`, as returned by this app's authenticated Play track catalog. The same publisher workflow and globally monotonic version-code
 counter serve one form factor per run; neither tag parser accepts the other.
-Wear runs validate the API transaction without committing by default, including
-first-track bootstrap. Explicit `wear_mode: publish` requires confirming there
+Wear runs validate the API transaction without committing by default, without
+committing listing or release changes. Explicit `wear_mode: publish` requires confirming there
 are no unrelated Console-ready changes; see the release operations guide.
 
 ## Hosted OTA updates

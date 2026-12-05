@@ -3,9 +3,9 @@
 import { createHash } from "node:crypto";
 import { appendFile, readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { createPlayClient, packageName } from "./play-api-client.mjs";
+import { createPlayClient, packageName, wearInternalTrack } from "./play-api-client.mjs";
 
-const track = "wear:qa";
+const track = wearInternalTrack;
 const encodedTrack = encodeURIComponent(track);
 
 // reject malformed or exhausted version codes rather than silently ignoring evidence
@@ -121,6 +121,10 @@ async function highestUploadedCode(client, root) {
   const tracks = collection(await client.request(`${root}/tracks`), "tracks");
   const bundles = collection(await client.request(`${root}/bundles`), "bundles");
   const apks = collection(await client.request(`${root}/apks`), "apks");
+  // require the exact existing internal watch track before uploading any bytes
+  if (!tracks.some((item) => item?.track === track)) {
+    throw new Error("Play catalog does not contain the confirmed Wear internal track");
+  }
   let highest = 0;
   // include every form factor without modifying any of those tracks
   for (const item of tracks) {
@@ -147,7 +151,7 @@ async function highestUploadedCode(client, root) {
   return highest;
 }
 
-// bootstrap or update only wear internal testing within one validated transaction
+// update only the catalogued wear internal track within one validated transaction
 export async function publishWearRelease({ client, versionCode, versionName, bundle, screenshot, commit = false, onEvent = () => {} }) {
   // publication requires a deliberate operator decision about console-ready changes
   if (typeof commit !== "boolean") {
@@ -165,12 +169,11 @@ export async function publishWearRelease({ client, versionCode, versionName, bun
       throw new Error(`allocated version code ${versionCode} must exceed visible uploaded code ${highest}`);
     }
     const current = await client.request(`${root}/tracks/${encodedTrack}`, { allowNotFound: true });
-    // a missing dedicated track authorizes only the exact wear bootstrap attempt
-    if (current !== null && current?.track !== track) {
-      throw new Error("Play returned a different track for Wear internal testing");
+    // a missing or mismatched identity never authorizes another track
+    if (current?.track !== track) {
+      throw new Error("Play did not confirm the catalogued Wear internal track");
     }
-    const bootstrap = current === null;
-    onEvent({ stage, bootstrap, highestUploadedCode: highest, versionCode, track });
+    onEvent({ stage, highestUploadedCode: highest, versionCode, track });
     stage = "screenshots";
     onEvent({ stage });
     const screenshotUploads = await ensureScreenshots(client, root, bytes.screenshot);
@@ -183,7 +186,7 @@ export async function publishWearRelease({ client, versionCode, versionName, bun
       throw new Error("Play did not verify the exact uploaded Wear bundle");
     }
     stage = "update-track";
-    onEvent({ stage, track, bootstrap });
+    onEvent({ stage, track });
     const release = { name: versionName, status: "completed", versionCodes: [String(versionCode)] };
     const updated = await client.request(`${root}/tracks/${encodedTrack}`, {
       method: "PUT", body: { track, releases: [release] }
@@ -193,9 +196,9 @@ export async function publishWearRelease({ client, versionCode, versionName, bun
     stage = "validate";
     onEvent({ stage });
     await client.request(`${root}:validate`, { method: "POST" });
-    // prove bootstrap acceptance without submitting any console-ready changes
+    // prove upload acceptance without submitting any console-ready changes
     if (!commit) {
-      return { packageName, track, versionCode, versionName, status: "validated", bootstrap, screenshotUploads, committed: false };
+      return { packageName, track, versionCode, versionName, status: "validated", screenshotUploads, committed: false };
     }
     stage = "commit";
     onEvent({ stage });
@@ -211,7 +214,7 @@ export async function publishWearRelease({ client, versionCode, versionName, bun
       // close the separate readback edit after the committed edit has been consumed
       await client.request(readback, { method: "DELETE" });
     }
-    return { packageName, track, versionCode, versionName, status: "completed", bootstrap, screenshotUploads, committed: true, reviewSubmissionDeferred: true };
+    return { packageName, track, versionCode, versionName, status: "completed", screenshotUploads, committed: true, reviewSubmissionDeferred: true };
   } catch (error) {
     failure = new Error(`Wear publication failed at ${stage}${committed ? " after commit; do not reuse this version code" : "; do not retry an attempted upload with this version code"}: ${error.message}`);
     throw failure;

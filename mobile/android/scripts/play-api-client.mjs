@@ -3,6 +3,8 @@
 import { createSign } from "node:crypto";
 
 export const packageName = "farm.ballydidean.weather";
+// bind the watch lane to the exact identifier returned by this app's play catalog
+export const wearInternalTrack = "wear:internal";
 
 const oauthAudience = "https://oauth2.googleapis.com/token";
 const publisherOrigin = "https://androidpublisher.googleapis.com";

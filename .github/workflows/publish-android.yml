@@ -227,7 +227,7 @@ jobs:
 
       - name: Validate or publish Wear internal testing
         if: steps.version.outputs.form_factor == 'wear'
-        # validate bootstrap by default and commit only after console-scope confirmation
+        # validate the confirmed watch track and commit only after console-scope confirmation
         env:
           RELEASE_FORM_FACTOR: wear
           VERSION_CODE: ${{ steps.version.outputs.code }}

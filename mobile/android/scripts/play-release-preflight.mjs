@@ -2,7 +2,7 @@
 
 import { appendFile, readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { createPlayClient, packageName } from "./play-api-client.mjs";
+import { createPlayClient, packageName, wearInternalTrack } from "./play-api-client.mjs";
 
 // collect the greatest version code referenced by every visible track release
 function highestVisibleCode(tracks) {
@@ -49,12 +49,12 @@ function inputs(environment) {
   return {
     credentialPath,
     formFactor,
-    track: formFactor === "wear" ? "wear:qa" : "internal",
+    track: formFactor === "wear" ? wearInternalTrack : "internal",
     versionCode
   };
 }
 
-// inspect codes early while permitting only an exact wear bootstrap experiment
+// inspect codes against the authenticated catalog's exact internal track identity
 export async function inspectRelease(client, release) {
   const edit = await client.request("edits", { method: "POST", body: {} });
   // reject malformed edit identities before constructing another endpoint
@@ -69,23 +69,18 @@ export async function inspectRelease(client, release) {
     if (!Array.isArray(tracks)) {
       throw new Error("Play track listing returned an invalid collection");
     }
-    let trackAvailable = tracks.some((item) => item.track === release.track);
-    // distinguish an absent wear track from catalog or authorization failure
-    if (!trackAvailable && release.formFactor === "wear") {
-      const exact = await client.request(`${root}/tracks/${encodeURIComponent(release.track)}`, { allowNotFound: true });
-      // accept only the requested dedicated track from a successful exact lookup
-      if (exact !== null) {
-        // refuse a mismatched response instead of falling back to a phone track
-        if (exact.track !== release.track) {
-          throw new Error("Play returned a different dedicated Wear track");
-        }
-        tracks.push(exact);
-        trackAvailable = true;
-      }
-    }
-    // preserve the existing phone-lane requirement without inventing another track
-    if (!trackAvailable && release.formFactor !== "wear") {
+    const trackAvailable = tracks.some((item) => item.track === release.track);
+    // require the actual internal track rather than probing undocumented aliases
+    if (!trackAvailable) {
       throw new Error(`required Play track ${release.track} is unavailable`);
+    }
+    // verify the dedicated watch identity in the same inspection edit
+    if (release.formFactor === "wear") {
+      const exact = await client.request(`${root}/tracks/${encodeURIComponent(release.track)}`, { allowNotFound: true });
+      // catalog disagreement must not authorize a guess or another track
+      if (exact?.track !== release.track) {
+        throw new Error("Play did not confirm the catalogued dedicated Wear track");
+      }
     }
     const highestObservedCode = highestVisibleCode(tracks);
     // stop non-increasing codes before a signed artifact is built
@@ -99,7 +94,6 @@ export async function inspectRelease(client, release) {
       packageName,
       track: release.track,
       trackAvailable,
-      bootstrapRequired: !trackAvailable,
       versionCode: release.versionCode
     };
   } finally {
