@@ -94,7 +94,8 @@ fun WearForecastScreen(presentation: WearPresentation, changeUnit: () -> Unit) {
 @Composable
 private fun WearAboutScreen(presentation: WearPresentation, changeUnit: () -> Unit, close: () -> Unit) {
     val listState = rememberTransformingLazyColumnState()
-    ScreenScaffold(scrollState = listState, contentPadding = PaddingValues(horizontal = 20.dp, vertical = 36.dp)) { padding ->
+    // let the final back action scroll into the central round-screen touch area
+    ScreenScaffold(scrollState = listState, contentPadding = PaddingValues(start = 20.dp, top = 36.dp, end = 20.dp, bottom = 56.dp)) { padding ->
         TransformingLazyColumn(
             state = listState,
             contentPadding = padding,
