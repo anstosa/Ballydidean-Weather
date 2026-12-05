@@ -88,11 +88,72 @@ test("browser smoke names all exist and reject missing tests", async () => {
   assert.throws(() => validateSmokeNames(source, ["missing smoke test"]), /missing smoke test/u);
 });
 
-// reject a zero-test or skipped-only browser gate
-test("browser smoke requires four actual passing TAP tests", () => {
-  assert.doesNotThrow(() => assertSmokePassCount("1..22\n# pass 4\n# fail 0\n# skipped 18\n"));
-  assert.throws(() => assertSmokePassCount("1..22\n# pass 0\n# fail 0\n# skipped 22\n"), /expected 4 passing/u);
-  assert.throws(() => assertSmokePassCount("1..22\n# pass 3\n# fail 0\n# skipped 19\n"), /expected 4 passing/u);
-  assert.throws(() => assertSmokePassCount("1..22\n# pass 4\n# fail 1\n"), /expected 4 passing/u);
-  assert.throws(() => assertSmokePassCount("# pass 4\n# fail 0\n# pass 0\n# fail 0\n"), /expected 4 passing/u);
+// build the top-level TAP receipt emitted by the browser smoke runner
+function browserSmokeTap(outcomes, summary = { fail: 0, pass: outcomes.length + 1 }) {
+  const wrapper = [
+    "TAP version 13",
+    "1..0",
+    "# Subtest: apps/web/test/hosted-updates.e2e.mjs",
+    "ok 1 - apps/web/test/hosted-updates.e2e.mjs"
+  ];
+  // place required named results after the empty-file bookkeeping wrapper
+  const tests = outcomes.flatMap((outcome, index) => [
+    `# Subtest: ${outcome.name}`,
+    `${outcome.status ?? "ok"} ${index + 2} - ${outcome.name}${outcome.directive ?? ""}`
+  ]);
+
+  return [
+    ...wrapper,
+    ...tests,
+    `1..${outcomes.length + 1}`,
+    `# pass ${summary.pass}`,
+    `# fail ${summary.fail}`
+  ].join("\n");
+}
+
+// identify required results instead of counting an empty-file wrapper as a journey
+test("browser smoke accepts the wrapper plus every required named pass", () => {
+  const output = browserSmokeTap(smokeNames.map((name) => ({ name })));
+
+  assert.doesNotThrow(() => assertSmokePassCount(output));
+});
+
+// reject missing, failed, or skipped required browser journeys
+test("browser smoke rejects incomplete required named outcomes", () => {
+  const passing = smokeNames.map((name) => ({ name }));
+  const missing = browserSmokeTap(passing.slice(0, -1));
+  const failed = browserSmokeTap(
+    passing.map((outcome, index) => index === 1 ? { ...outcome, status: "not ok" } : outcome),
+    { fail: 0, pass: smokeNames.length + 1 }
+  );
+  const skipped = browserSmokeTap(
+    passing.map((outcome, index) => index === 2 ? { ...outcome, directive: " # SKIP fixture" } : outcome),
+    { fail: 0, pass: smokeNames.length }
+  );
+
+  assert.throws(() => assertSmokePassCount(missing), /expected passing browser smoke test/u);
+  assert.throws(() => assertSmokePassCount(failed), /expected passing browser smoke test/u);
+  assert.throws(() => assertSmokePassCount(skipped), /expected passing browser smoke test/u);
+});
+
+// reject duplicate required results while ignoring unrelated bookkeeping passes
+test("browser smoke rejects duplicate required names without rejecting extra bookkeeping", () => {
+  const passing = smokeNames.map((name) => ({ name }));
+  const withDuplicate = browserSmokeTap([...passing, passing[0]]);
+
+  assert.throws(() => assertSmokePassCount(withDuplicate), /expected passing browser smoke test/u);
+});
+
+// reject incomplete or contradictory TAP summaries
+test("browser smoke requires one zero-failure TAP summary", () => {
+  const passing = smokeNames.map((name) => ({ name }));
+  const missing = browserSmokeTap(passing).replace(/^# pass .*$/mu, "");
+  const failed = browserSmokeTap(passing, { fail: 1, pass: smokeNames.length + 1 });
+  const undercounted = browserSmokeTap(passing, { fail: 0, pass: smokeNames.length - 1 });
+  const repeated = `${browserSmokeTap(passing)}\n# pass 0\n# fail 0\n`;
+
+  assert.throws(() => assertSmokePassCount(missing), /expected 4 passing/u);
+  assert.throws(() => assertSmokePassCount(failed), /expected 4 passing/u);
+  assert.throws(() => assertSmokePassCount(undercounted), /expected 4 passing/u);
+  assert.throws(() => assertSmokePassCount(repeated), /expected 4 passing/u);
 });

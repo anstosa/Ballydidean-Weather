@@ -157,19 +157,34 @@ export function validateSmokeNames(source, names) {
   }
 }
 
-// require the four selected browser journeys to actually pass
+// require each selected browser journey to pass exactly once
 export function assertSmokePassCount(output) {
   const passes = [...output.matchAll(/^# pass (\d+)$/gmu)];
   const failures = [...output.matchAll(/^# fail (\d+)$/gmu)];
+  const passCount = Number(passes[0]?.[1]);
 
-  // reject skipped-only or incomplete TAP output
+  // require one complete successful TAP summary without relying on wrapper counts
   if (
     passes.length !== 1 ||
     failures.length !== 1 ||
-    passes[0]?.[1] !== String(smokeNames.length) ||
+    !Number.isSafeInteger(passCount) ||
+    passCount < smokeNames.length ||
     failures[0]?.[1] !== "0"
   ) {
     throw new Error(`expected ${smokeNames.length} passing browser smoke tests`);
+  }
+
+  // validate the outcome attached to every required top-level test name
+  for (const name of smokeNames) {
+    const escapedName = escapeRegularExpression(name);
+    const outcomes = [...output.matchAll(
+      new RegExp(`^(not )?ok \\d+ - ${escapedName}(?: # (.*))?$`, "gmu")
+    )];
+
+    // reject missing, failed, skipped, todo, or duplicate required tests
+    if (outcomes.length !== 1 || outcomes[0]?.[1] !== undefined || outcomes[0]?.[2] !== undefined) {
+      throw new Error(`expected passing browser smoke test: ${name}`);
+    }
   }
 }
 
