@@ -21,6 +21,8 @@ import androidx.wear.protolayout.types.layoutString
 
 // build the production tile surface for both the service and renderer-backed previews
 internal fun MaterialScope.weatherTileLayout(row: WearForecastRow, targetPackage: String): LayoutElement {
+    // retain whole condition words beside enlarged artwork on compact watches
+    val conditionTypography = if (deviceConfiguration.screenWidthDp < 224) Typography.BODY_SMALL else Typography.LABEL_SMALL
     val forecast = Clickable.Builder().setId("forecast").setOnClick(
         LaunchAction.Builder().setAndroidActivity(
             AndroidActivity.Builder()
@@ -43,7 +45,7 @@ internal fun MaterialScope.weatherTileLayout(row: WearForecastRow, targetPackage
             ).addContent(
                 Column.Builder().setWidth(expand())
                     .addContent(text(row.temperature.layoutString, typography = Typography.TITLE_LARGE))
-                    .addContent(text(row.description.layoutString, typography = Typography.LABEL_SMALL, maxLines = 3))
+                    .addContent(text(row.description.layoutString, typography = conditionTypography, maxLines = 3))
                     .build()
             ).build()
         },

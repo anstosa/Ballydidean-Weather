@@ -99,7 +99,7 @@ class WearJourneyInstrumentationTest {
                 stage("about celsius visible and persisted")
                 captureScreenshot("about")
                 assertAboutAttributionVisible()
-                tapComposeAction(BACK_TO_FORECAST)
+                tapComposeDescriptionAction(BACK_TO_FORECAST)
                 assertTrue("Forecast did not return from About", device.wait(Until.hasObject(By.text("Forecast")), UI_TIMEOUT_MILLIS))
                 awaitSeededForecast(SEEDED_CURRENT_ROW_CELSIUS)
 
@@ -247,7 +247,7 @@ class WearJourneyInstrumentationTest {
         touchScrollToComposeText(ABOUT_LICENSE)
         touchScrollToComposeText(ABOUT_LICENSE_URL)
         touchScrollToComposeText(ABOUT_NOTICE)
-        touchScrollToComposeText(BACK_TO_FORECAST)
+        compose.onNode(hasContentDescription(BACK_TO_FORECAST) and hasClickAction()).assertIsDisplayed()
     }
 
     // synchronize through compose and require the seeded current-hour row before gestures

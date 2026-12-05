@@ -94,37 +94,39 @@ fun WearForecastScreen(presentation: WearPresentation, changeUnit: () -> Unit) {
 @Composable
 private fun WearAboutScreen(presentation: WearPresentation, changeUnit: () -> Unit, close: () -> Unit) {
     val listState = rememberTransformingLazyColumnState()
-    // let the final back action scroll into the central round-screen touch area
-    ScreenScaffold(scrollState = listState, contentPadding = PaddingValues(start = 20.dp, top = 36.dp, end = 20.dp, bottom = 56.dp)) { padding ->
-        TransformingLazyColumn(
-            state = listState,
-            contentPadding = padding,
-            modifier = Modifier.fillMaxSize().background(watchBackground)
-        ) {
-            item(key = "about-heading") {
-                Text("About Weather", color = watchInk, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
-            }
-            item(key = "units") {
-                TextButton(onClick = changeUnit, modifier = Modifier.fillMaxWidth()) {
-                    Text("Units: ${presentation.unit.symbol}", color = watchInk)
+    ScreenScaffold(scrollState = listState, contentPadding = PaddingValues(start = 20.dp, top = 36.dp, end = 20.dp, bottom = 20.dp)) { padding ->
+        Column(modifier = Modifier.fillMaxSize().background(watchBackground).padding(padding)) {
+            // keep navigation outside transforming list-item hit regions
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                IconButton(
+                    onClick = close,
+                    modifier = Modifier.padding(start = 4.dp).size(40.dp)
+                        .background(watchInk.copy(alpha = 0.12f), CircleShape)
+                        .semantics { contentDescription = "Back to forecast" }
+                ) {
+                    Text("‹", color = watchInk, style = MaterialTheme.typography.titleLarge)
                 }
+                Text("About Weather", color = watchInk, style = MaterialTheme.typography.titleSmall, textAlign = TextAlign.Center, modifier = Modifier.weight(1f))
             }
-            // keep each notice independently scrollable within the circular screen
-            listOf(
-                "Weather data by Open-Meteo",
-                "open-meteo.com",
-                "CC BY 4.0",
-                "https://creativecommons.org/licenses/by/4.0/",
-                "Forecast values are selected and summarized by Ballydidean Weather."
-            ).forEachIndexed { index, notice ->
-                item(key = "attribution-$index") {
-                    Text(notice, color = watchInk, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp))
+            // let the final notice scroll above the lower circular edge
+            TransformingLazyColumn(state = listState, contentPadding = PaddingValues(bottom = 48.dp), modifier = Modifier.fillMaxWidth().weight(1f)) {
+                item(key = "units") {
+                    TextButton(onClick = changeUnit, modifier = Modifier.fillMaxWidth()) {
+                        Text("Units: ${presentation.unit.symbol}", color = watchInk)
+                    }
                 }
-            }
-            item(key = "back") {
-                TextButton(onClick = close, modifier = Modifier.fillMaxWidth()) {
-                    Text("Back to forecast", color = watchInk)
+                // keep each notice independently scrollable within the circular screen
+                listOf(
+                    "Weather data by Open-Meteo",
+                    "open-meteo.com",
+                    "CC BY 4.0",
+                    "https://creativecommons.org/licenses/by/4.0/",
+                    "Forecast values are selected and summarized by Ballydidean Weather."
+                ).forEachIndexed { index, notice ->
+                    item(key = "attribution-$index") {
+                        Text(notice, color = watchInk, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp))
+                    }
                 }
             }
         }

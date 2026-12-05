@@ -195,6 +195,10 @@ class WearTileRenderingInstrumentationTest {
 
     // retain identical png evidence in app-private and managed-device output roots
     private fun captureScreenshot(name: String) {
+        // accessibility nodes appear before renderer entry transitions finish drawing
+        device.waitForIdle()
+        Thread.sleep(RENDER_SETTLE_MILLIS)
+        instrumentation.waitForIdleSync()
         val bitmap = instrumentation.uiAutomation.takeScreenshot()
         val privateDirectory = File(context.filesDir, "wear-instrumentation-evidence")
         val fileName = "$name-${device.displayWidth}x${device.displayHeight}.png"
@@ -216,5 +220,6 @@ class WearTileRenderingInstrumentationTest {
         private const val LIFECYCLE_POLLS = 100
         private const val LIFECYCLE_POLL_MILLIS = 100L
         private const val ENLARGED_FONT_SCALE = 1.3f
+        private const val RENDER_SETTLE_MILLIS = 1_000L
     }
 }
