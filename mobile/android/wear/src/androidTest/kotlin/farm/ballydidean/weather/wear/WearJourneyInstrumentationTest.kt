@@ -131,6 +131,7 @@ class WearJourneyInstrumentationTest {
                 compose.onNodeWithText(CELSIUS_UNITS).assertIsDisplayed()
                 assertEquals(TemperatureUnit.CELSIUS, WearPreferences.unit(context))
                 assertTrue("System Back did not close About", device.pressBack())
+                settleForecastUi()
                 assertTrue("Forecast did not return from system Back", device.wait(Until.hasObject(By.text("Forecast")), UI_TIMEOUT_MILLIS))
                 awaitSeededForecast(SEEDED_CURRENT_ROW_CELSIUS)
                 stage("reopened about celsius visible and persisted")
@@ -285,7 +286,10 @@ class WearJourneyInstrumentationTest {
             stopAtScrollEnd = false
         )
         assertTrue("Compose action center was outside the safe watch viewport", isSafeTapCenter(center))
+        stage("physical tap: $label at $center")
         assertTrue("Compose action tap was not injected", device.click(center.x.roundToInt(), center.y.roundToInt()))
+        // drain compose input and its test clock before platform-only destination waits
+        settleForecastUi()
     }
 
     // center one unmerged text node with real gestures before asserting readability
