@@ -16,6 +16,7 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.test.core.app.ActivityScenario
@@ -212,28 +213,33 @@ class WearJourneyInstrumentationTest {
         // bound gesture retries on both managed watch sizes
         repeat(MAX_SCROLLS) {
             settleForecastUi()
-            var center = composeActionCenter(text)
+            var measurement = measureComposeAction(text)
             // recheck after settling so transforming-list motion cannot invalidate the tap
-            if (center != null && isSafeTapCenter(center)) {
+            if (measurement.ready) {
                 settleForecastUi()
-                center = composeActionCenter(text)
-                // stop only when the actual clickable center remains inside the round viewport
-                if (center != null && isSafeTapCenter(center)) {
-                    return center
+                measurement = measureComposeAction(text)
+                // stop only when visible nonempty bounds remain inside the round viewport
+                if (measurement.ready) {
+                    return checkNotNull(measurement.center)
                 }
             }
-            swipeTowardComposeAction(center)
+            swipeTowardComposeAction(measurement.center)
         }
         settleForecastUi()
-        val center = checkNotNull(composeActionCenter(text)) { "Unable to reach $text after $MAX_SCROLLS touch gestures" }
-        assertTrue("Compose action center was outside the safe watch viewport", isSafeTapCenter(center))
-        return center
+        val measurement = measureComposeAction(text)
+        assertTrue("Compose action was not visibly inside the safe watch viewport: $measurement", measurement.ready)
+        return checkNotNull(measurement.center)
     }
 
-    // read the merged clickable action center without accepting an absent lazy item
-    private fun composeActionCenter(text: String): Offset? {
-        return compose.onAllNodes(hasText(text) and hasClickAction())
-            .fetchSemanticsNodes().singleOrNull()?.boundsInRoot?.center
+    // measure visibility and nonempty geometry together for one merged clickable action
+    private fun measureComposeAction(text: String): ComposeActionMeasurement {
+        val matcher = hasText(text) and hasClickAction()
+        val bounds = compose.onAllNodes(matcher).fetchSemanticsNodes().singleOrNull()?.boundsInRoot
+        val center = bounds?.center
+        val nonemptyBounds = bounds != null && bounds.width > 0f && bounds.height > 0f
+        val displayed = bounds != null && compose.onNode(matcher).isDisplayed()
+        val ready = displayed && nonemptyBounds && center != null && isSafeTapCenter(center)
+        return ComposeActionMeasurement(center, displayed, nonemptyBounds, ready)
     }
 
     // keep taps away from clipped corners and off-screen transforming-list centers
@@ -262,6 +268,14 @@ class WearJourneyInstrumentationTest {
         device.waitForIdle()
         compose.waitForIdle()
     }
+
+    // retain action diagnostics without treating precomposed empty bounds as visible
+    private data class ComposeActionMeasurement(
+        val center: Offset?,
+        val displayed: Boolean,
+        val nonemptyBounds: Boolean,
+        val ready: Boolean
+    )
 
     // identify the last completed journey boundary in managed-device logs
     private fun stage(name: String) {
