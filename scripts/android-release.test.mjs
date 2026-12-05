@@ -367,6 +367,8 @@ test("Wear visual evidence uses platform storage and is required for success", a
     assert.ok(runner.includes(`"${name}"`), name);
   }
   assert.match(runner, /for device in \("wearSmall", "wearLarge"\)/u);
+  assert.match(runner, /build\/intermediates\/managed_device_android_test_additional_output\/debugAndroidTest/u);
+  assert.match(runner, /task_output="\$\{ADDITIONAL\}\/\$\{device\}DebugAndroidTest"/u);
   assert.match(runner, /receipt\.attrib\.get\("tests"\) != "8"/u);
   assert.match(runner, /len\(matches\) != 1 or matches\[0\]\.stat\(\)\.st_size == 0/u);
 });

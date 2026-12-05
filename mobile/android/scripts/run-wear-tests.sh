@@ -64,22 +64,25 @@ for device in wearSmall wearLarge; do
   fi
 done
 
-# retain screenshots and additional output without assuming test class names
-ADDITIONAL="${ROOT}/wear/build/outputs/managed_device_android_test_additional_output"
-if [[ -d "${ADDITIONAL}" ]]; then
-  mkdir -p "${EVIDENCE_DIR}/additional-output"
-  cp -R "${ADDITIONAL}/." "${EVIDENCE_DIR}/additional-output/"
-fi
+# copy each pinned agp task's collected files even when a journey fails
+ADDITIONAL="${ROOT}/wear/build/intermediates/managed_device_android_test_additional_output/debugAndroidTest"
+for device in wearSmall wearLarge; do
+  task_output="${ADDITIONAL}/${device}DebugAndroidTest"
+  if [[ -d "${task_output}" ]]; then
+    mkdir -p "${EVIDENCE_DIR}/additional-output/${device}"
+    cp -R "${task_output}/." "${EVIDENCE_DIR}/additional-output/${device}/"
+  fi
+done
 
 # require complete device receipts and collected visual evidence
 if [[ "${STATUS}" -eq 0 ]]; then
-  python3 - "${EVIDENCE_DIR}" "${ADDITIONAL}" <<'PY'
+  python3 - "${EVIDENCE_DIR}" <<'PY'
 import pathlib
 import sys
 import xml.etree.ElementTree as element_tree
 
 evidence_root = pathlib.Path(sys.argv[1])
-additional_root = pathlib.Path(sys.argv[2])
+additional_root = evidence_root / "additional-output"
 # validate every required managed-device receipt
 for device in ("wearSmall", "wearLarge"):
     receipt_path = evidence_root / f"TEST-{device}.xml"
@@ -91,7 +94,7 @@ for device in ("wearSmall", "wearLarge"):
         raise SystemExit(f"incomplete Wear managed-device receipt: {receipt_path}")
     if any(receipt.attrib.get(name, "0") != "0" for name in ("errors", "failures", "skipped")):
         raise SystemExit(f"unsuccessful Wear managed-device receipt: {receipt.attrib}")
-    output = additional_root / "debug" / device
+    output = additional_root / device
     # retain each required forecast screen and production tile rendering
     for pattern in ("normal.png", "overnight.png", "unavailable.png", "tile-current-*.png", "tile-unavailable-*.png", "tile-enlarged-font-*.png"):
         matches = list(output.rglob(pattern))

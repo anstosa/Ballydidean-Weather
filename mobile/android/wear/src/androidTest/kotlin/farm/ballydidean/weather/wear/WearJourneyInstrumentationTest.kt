@@ -10,10 +10,12 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.platform.io.PlatformTestStorageRegistry
@@ -78,14 +80,19 @@ class WearJourneyInstrumentationTest {
             assertTrue("Overnight row was not visible after touch scroll", overnight.visibleBounds.height() > 0)
             captureScreenshot("overnight")
 
-            val units = touchScrollTo(By.text("Units: °F"))
-            units.click()
-            assertTrue("Celsius unit was not rendered", device.wait(Until.hasObject(By.text("Units: °C")), UI_TIMEOUT_MILLIS))
+            touchScrollTo(By.text(FAHRENHEIT_UNITS))
+            compose.onNode(hasText(FAHRENHEIT_UNITS) and hasClickAction())
+                .assertIsDisplayed().performClick()
+            compose.waitUntil(UI_TIMEOUT_MILLIS) {
+                compose.onAllNodes(hasText(CELSIUS_UNITS)).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText(CELSIUS_UNITS).assertIsDisplayed()
             assertEquals(TemperatureUnit.CELSIUS, WearPreferences.unit(context))
         }
 
         launchForecast().use {
-            touchScrollTo(By.text("Units: °C"))
+            touchScrollTo(By.text(CELSIUS_UNITS))
+            compose.onNodeWithText(CELSIUS_UNITS).assertIsDisplayed()
             assertEquals(TemperatureUnit.CELSIUS, WearPreferences.unit(context))
         }
     }
@@ -236,6 +243,8 @@ class WearJourneyInstrumentationTest {
         private const val DEBUG_CLOCK_KEY = "now"
         private const val FARM_STATUS = "Ballydidean Farm"
         private const val SEEDED_CURRENT_ROW = "Now, 59°F"
+        private const val FAHRENHEIT_UNITS = "Units: °F"
+        private const val CELSIUS_UNITS = "Units: °C"
         private const val UI_TIMEOUT_MILLIS = 15_000L
         private const val MAX_SCROLLS = 18
         private const val SWIPE_STEPS = 24

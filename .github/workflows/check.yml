@@ -777,7 +777,7 @@ jobs:
             mobile/android/wear/build/outputs/apk/**
             mobile/android/wear/build/outputs/bundle/**
             mobile/android/wear/build/outputs/androidTest-results/**
-            mobile/android/wear/build/outputs/managed_device_android_test_additional_output/**
+            mobile/android/wear/build/intermediates/managed_device_android_test_additional_output/**
             mobile/android/wear/build/reports/**
             mobile/android/wear/build/test-results/**
           retention-days: 14
