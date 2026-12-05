@@ -112,13 +112,24 @@ class WearJourneyInstrumentationTest {
     @Test
     fun unavailableJourneyRemainsReachable() {
         launchForecast().use {
-            assertTrue("Forecast heading was not rendered", device.wait(Until.hasObject(By.text("Forecast")), UI_TIMEOUT_MILLIS))
-            assertTrue(
-                "Unavailable weather was not rendered",
-                device.wait(Until.hasObject(By.descContains("Weather unavailable")), UI_TIMEOUT_MILLIS)
-            )
-            captureScreenshot("unavailable")
-            touchScrollTo(By.text("Units: °F"))
+            var completed = false
+            // preserve failure evidence while checking the real unavailable screen
+            try {
+                awaitColdStartSystemReadiness()
+                assertTrue("Forecast heading was not rendered", device.wait(Until.hasObject(By.text("Forecast")), UI_TIMEOUT_MILLIS))
+                assertTrue(
+                    "Unavailable weather was not rendered",
+                    device.wait(Until.hasObject(By.descContains("Weather unavailable")), UI_TIMEOUT_MILLIS)
+                )
+                captureScreenshot("unavailable")
+                touchScrollTo(By.text("Units: °F"))
+                completed = true
+            } finally {
+                // retain the visible device state before scenario cleanup obscures a failure
+                if (!completed) {
+                    captureScreenshot("unavailable-failure")
+                }
+            }
         }
     }
 
@@ -200,6 +211,37 @@ class WearJourneyInstrumentationTest {
     // identify the last completed journey boundary in managed-device logs
     private fun stage(name: String) {
         Log.i(TEST_LOG_TAG, name)
+    }
+
+    // keep the fresh-device charging animation from obscuring the activity under test
+    private fun awaitColdStartSystemReadiness() {
+        val deadline = SystemClock.uptimeMillis() + COLD_START_READINESS_MILLIS
+        // observe the bounded fresh-boot window where wear sysui schedules charging
+        while (SystemClock.uptimeMillis() < deadline) {
+            // dismiss only the confirmed charging activity, never an arbitrary system surface
+            if (chargingActivityIsForeground()) {
+                stage("system charging overlay detected")
+                assertTrue("System charging overlay was not dismissed", device.pressBack())
+                assertTrue(
+                    "Forecast activity did not return after dismissing the charging overlay",
+                    device.wait(Until.hasObject(By.pkg(context.packageName)), UI_TIMEOUT_MILLIS)
+                )
+                stage("system charging overlay dismissed")
+                return
+            }
+            SystemClock.sleep(SYSTEM_OVERLAY_POLL_MILLIS)
+        }
+    }
+
+    // identify the exact foreground wear sysui activity seen in fresh-device failures
+    private fun chargingActivityIsForeground(): Boolean {
+        // avoid shell inspection while the forecast remains the accessibility foreground
+        if (device.currentPackageName != WEAR_SYSTEM_UI_PACKAGE) {
+            return false
+        }
+        return device.executeShellCommand("dumpsys activity activities")
+            .lineSequence()
+            .any { line -> line.contains("ResumedActivity") && line.contains(CHARGING_ACTIVITY) }
     }
 
     // verify the installed tile and launcher components before exercising navigation
@@ -293,9 +335,13 @@ class WearJourneyInstrumentationTest {
         private const val CELSIUS_UNITS = "Units: °C"
         private const val UI_TIMEOUT_MILLIS = 15_000L
         private const val JOURNEY_TIMEOUT_MILLIS = 120_000L
+        private const val COLD_START_READINESS_MILLIS = 8_000L
+        private const val SYSTEM_OVERLAY_POLL_MILLIS = 200L
         private const val MAX_SCROLLS = 18
         private const val SWIPE_STEPS = 24
         private const val TEST_LOG_TAG = "WearJourneyTest"
+        private const val WEAR_SYSTEM_UI_PACKAGE = "com.google.android.wearable.sysui"
+        private const val CHARGING_ACTIVITY = "com.google.android.clockwork.sysui.experiences.charging.ChargingActivity"
         private val SITE_ZONE = ZoneId.of("America/Los_Angeles")
         private val FIXTURE_NOW = Instant.parse("2026-09-12T19:00:00Z")
         private val INSTANT_FORMAT = DateTimeFormatterBuilder().appendInstant(3).toFormatter()
