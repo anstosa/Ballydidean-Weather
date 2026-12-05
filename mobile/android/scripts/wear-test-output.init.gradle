@@ -1,0 +1,17 @@
+def requestedTask = System.getenv('WEATHER_WEAR_GMD_TASK')
+def markerPath = System.getenv('WEATHER_WEAR_OUTPUT_MARKER')
+// restrict discovery to the two repository-owned watch profiles
+if (!(requestedTask in ['wearSmallDebugAndroidTest', 'wearLargeDebugAndroidTest']) || !markerPath) {
+    throw new GradleException('missing or invalid Wear output discovery inputs')
+}
+
+// capture the selected task's actual collector destination after graph configuration
+gradle.taskGraph.whenReady { graph ->
+    def task = graph.allTasks.find { it.path == ":wear:${requestedTask}" }
+    // fail rather than infer another task or silently disable visual evidence
+    if (task == null || !task.property('additionalTestOutputEnabled').get()) {
+        throw new GradleException('Wear managed-device output collection is unavailable')
+    }
+    def output = task.property('additionalTestOutputDir').get().asFile.canonicalPath
+    new File(markerPath).text = output + '\n'
+}

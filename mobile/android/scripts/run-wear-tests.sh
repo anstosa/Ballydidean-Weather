@@ -12,6 +12,7 @@ source "${ROOT}/scripts/android-env.sh"
 EVIDENCE_DIR="${1:?usage: run-wear-tests.sh EVIDENCE_DIR}"
 GENERATED_RES="$(mktemp -d "${TMPDIR:-/tmp}/weather-wear-fixture-res.XXXXXX")"
 mkdir -p "${EVIDENCE_DIR}" "${GENERATED_RES}/raw" "${GENERATED_RES}/xml"
+EVIDENCE_DIR="$(cd "${EVIDENCE_DIR}" && pwd)"
 
 # remove only this run's ephemeral trust material
 # shellcheck disable=SC2329
@@ -43,34 +44,50 @@ cat >"${GENERATED_RES}/xml/network_security_config.xml" <<'XML'
 XML
 
 export GRADLE_USER_HOME="${GRADLE_USER_HOME:-${HOME}/.gradle}"
-set +e
-"${ROOT}/gradlew" -p "${ROOT}" --no-daemon \
-  -PweatherLiveWidgetRefresh=false \
-  -PweatherFixtureResDir="${GENERATED_RES}" \
-  -Pandroid.experimental.testOptions.managedDevices.maxConcurrentDevices=1 \
-  -Pandroid.testInstrumentationRunnerArguments.fixtureOrigin="${WEATHER_HTTPS_FIXTURE_ANDROID_ORIGIN}" \
-  -Pandroid.testInstrumentationRunnerArguments.untrustedFixtureOrigin="${WEATHER_HTTPS_FIXTURE_ANDROID_UNTRUSTED_ORIGIN}" \
-  :wear:wearSmallDebugAndroidTest \
-  :wear:wearLargeDebugAndroidTest 2>&1 | tee "${EVIDENCE_DIR}/gradle-managed-device.txt"
-STATUS="${PIPESTATUS[0]}"
-set -e
-
-# retain both exact structured managed-device receipts
+STATUS=0
+# isolate each task graph and preserve its output before another task can reuse it
 for device in wearSmall wearLarge; do
+  marker="${EVIDENCE_DIR}/output-directory-${device}.txt"
+  rm -f -- "${marker}"
+  set +e
+  WEATHER_WEAR_GMD_TASK="${device}DebugAndroidTest" WEATHER_WEAR_OUTPUT_MARKER="${marker}" \
+    "${ROOT}/gradlew" -p "${ROOT}" --no-daemon --no-configuration-cache \
+    --init-script "${ROOT}/scripts/wear-test-output.init.gradle" \
+    -PweatherLiveWidgetRefresh=false \
+    -PweatherFixtureResDir="${GENERATED_RES}" \
+    -Pandroid.experimental.testOptions.managedDevices.maxConcurrentDevices=1 \
+    -Pandroid.testInstrumentationRunnerArguments.fixtureOrigin="${WEATHER_HTTPS_FIXTURE_ANDROID_ORIGIN}" \
+    -Pandroid.testInstrumentationRunnerArguments.untrustedFixtureOrigin="${WEATHER_HTTPS_FIXTURE_ANDROID_UNTRUSTED_ORIGIN}" \
+    ":wear:${device}DebugAndroidTest" 2>&1 | tee "${EVIDENCE_DIR}/gradle-${device}.txt"
+  device_status="${PIPESTATUS[0]}"
+  set -e
+  # preserve failure status while still exercising the other required watch size
+  if [[ "${device_status}" -ne 0 ]]; then
+    STATUS="${device_status}"
+  fi
   result_xml="${ROOT}/wear/build/outputs/androidTest-results/managedDevice/debug/${device}/TEST-${device}.xml"
   # retain available failure evidence as well as successful receipts
   if [[ -f "${result_xml}" ]]; then
     cp "${result_xml}" "${EVIDENCE_DIR}/TEST-${device}.xml"
   fi
-done
+  # accept only the exact task-declared directory within generated watch build output
+  if ! python3 - "${marker}" "${ROOT}/wear/build" "${EVIDENCE_DIR}/additional-output/${device}" <<'PY'
+import pathlib
+import shutil
+import sys
 
-# copy each pinned agp task's collected files even when a journey fails
-ADDITIONAL="${ROOT}/wear/build/intermediates/managed_device_android_test_additional_output/debugAndroidTest"
-for device in wearSmall wearLarge; do
-  task_output="${ADDITIONAL}/${device}DebugAndroidTest"
-  if [[ -d "${task_output}" ]]; then
-    mkdir -p "${EVIDENCE_DIR}/additional-output/${device}"
-    cp -R "${task_output}/." "${EVIDENCE_DIR}/additional-output/${device}/"
+marker, build_root, destination = map(pathlib.Path, sys.argv[1:])
+# reject missing discovery rather than guessing agp's internal artifact layout
+if not marker.is_file():
+    raise SystemExit("missing Wear collector directory marker")
+source = pathlib.Path(marker.read_text().strip()).resolve()
+# constrain the copy to this module's generated output tree
+if not source.is_relative_to(build_root.resolve()) or not source.is_dir():
+    raise SystemExit("invalid or missing Wear collector directory")
+shutil.copytree(source, destination, dirs_exist_ok=True)
+PY
+  then
+    STATUS=1
   fi
 done
 
