@@ -130,7 +130,9 @@ class WearJourneyInstrumentationTest {
                 compose.onNodeWithText(ABOUT_WEATHER).assertIsDisplayed()
                 compose.onNodeWithText(CELSIUS_UNITS).assertIsDisplayed()
                 assertEquals(TemperatureUnit.CELSIUS, WearPreferences.unit(context))
-                assertTrue("System Back did not close About", device.pressBack())
+                // verify navigation after compose settles rather than a platform event receipt
+                val backReported = device.pressBack()
+                stage("system back platform receipt: $backReported")
                 settleForecastUi()
                 assertTrue("Forecast did not return from system Back", device.wait(Until.hasObject(By.text("Forecast")), UI_TIMEOUT_MILLIS))
                 awaitSeededForecast(SEEDED_CURRENT_ROW_CELSIUS)
