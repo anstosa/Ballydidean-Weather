@@ -150,6 +150,14 @@ only `wear:qa`. It verifies the exact completed release and validates the edit.
 Any rejection abandons the edit; it never creates a closed track or falls back
 to phone/internal/production. Upload and commit requests are never retried.
 
+For read-only diagnosis, dispatch `form_factor: wear` and `wear_mode: inspect`.
+This separate job runs its focused client/catalog tests and lint before granting
+only the Play credential. It creates an inspection edit, lists actual track
+identifiers/statuses/codes, and deletes the edit. It does not sign, build, upload,
+update tracks or commit. It therefore does not wait for the broad release Check;
+all signing/upload jobs retain their mandatory exact-commit Check gate. The
+workflow counter still advances, so recheck the next allocated release code.
+
 Wear defaults to **validation only**, including immutable Wear tag runs. A
 successful test reports `status: validated`, `committed: false` and deletes the
 edit; that is not a published release. Treat an attempted upload's code as

@@ -25,6 +25,7 @@ on:
         default: validate
         type: choice
         options:
+          - inspect
           - validate
           - publish
 
@@ -37,8 +38,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  catalog:
+    name: Inspect Play track catalog without uploading
+    if: github.event_name == 'workflow_dispatch' && inputs.form_factor == 'wear' && inputs.wear_mode == 'inspect'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out exact inspection commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - name: Verify read-only inspector before granting its credential
+        run: |
+          node --test scripts/play-api-client.test.mjs scripts/play-track-catalog.test.mjs
+          node scripts/lint.mjs mobile/android/scripts/play-api-client.mjs mobile/android/scripts/play-track-catalog.mjs
+      - name: Read actual Play track names and release codes
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: node mobile/android/scripts/play-track-catalog.mjs
+
   publish:
     name: Build and validate or publish internal Android release
+    if: github.event_name != 'workflow_dispatch' || inputs.form_factor != 'wear' || inputs.wear_mode != 'inspect'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

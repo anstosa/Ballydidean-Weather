@@ -421,6 +421,19 @@ test("Android workflow targets only Weather internal testing after artifact veri
   assert.doesNotMatch(workflow, /pull_request|track: production|continue-on-error: true|cache: gradle/u);
 });
 
+// inspect actual track identifiers without granting signing or upload capabilities
+test("Play catalog diagnostics are isolated from the gated release job", async () => {
+  const workflow = await readFile(new URL("../.github/workflows/publish-android.yml", import.meta.url), "utf8");
+  const catalog = workflow.slice(workflow.indexOf("  catalog:"), workflow.indexOf("  publish:"));
+  assert.match(catalog, /inputs\.form_factor == 'wear' && inputs\.wear_mode == 'inspect'/u);
+  assert.match(catalog, /node --test scripts\/play-api-client\.test\.mjs scripts\/play-track-catalog\.test\.mjs/u);
+  assert.match(catalog, /PLAY_SERVICE_ACCOUNT_JSON: \$\{\{ secrets\.PLAY_SERVICE_ACCOUNT_JSON \}\}/u);
+  assert.match(catalog, /run: node mobile\/android\/scripts\/play-track-catalog\.mjs/u);
+  assert.doesNotMatch(catalog, /ANDROID_UPLOAD|sdkmanager|prepare-release|play-wear-publish|bundleRelease|:commit/u);
+  assert.ok(catalog.indexOf("Verify read-only inspector") < catalog.indexOf("PLAY_SERVICE_ACCOUNT_JSON:"));
+  assert.match(workflow, /publish:[\s\S]*if: github\.event_name != 'workflow_dispatch' \|\| inputs\.form_factor != 'wear' \|\| inputs\.wear_mode != 'inspect'/u);
+});
+
 // retain watch compilation device and artifact evidence in the exact commit gate
 test("Check workflow validates both phone and Wear artifacts", async () => {
   const workflow = await readFile(new URL("../.github/workflows/check.yml", import.meta.url), "utf8");
