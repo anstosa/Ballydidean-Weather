@@ -4,10 +4,12 @@ import { mkdtemp, readFile, rm, stat, writeFile, mkdir, access } from "node:fs/p
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { inspectRelease } from "../mobile/android/scripts/play-release-preflight.mjs";
 
 const preparation = new URL("../mobile/android/scripts/prepare-release.sh", import.meta.url).pathname;
 const codeScript = new URL("../mobile/android/scripts/android-version-code.sh", import.meta.url).pathname;
 const playPreflight = new URL("../mobile/android/scripts/play-release-preflight.mjs", import.meta.url).pathname;
+const wearPublisher = new URL("../mobile/android/scripts/play-wear-publish.mjs", import.meta.url).pathname;
 const requiredSecrets = [
   "ANDROID_UPLOAD_KEYSTORE_BASE64",
   "ANDROID_UPLOAD_KEYSTORE_PASSWORD",
@@ -140,6 +142,92 @@ test("Play preflight rejects unsafe local inputs before publisher access", () =>
     assert.match(result.stderr, pattern);
     assert.doesNotMatch(result.stderr, /private-key/u);
   }
+});
+
+// model the inspector without granting a unit test network or credential access
+function inspectionFixture({ exact = null, failure = false } = {}) {
+  const calls = [];
+  return {
+    calls,
+    // retain every request so cleanup and forbidden mutations remain observable
+    request: async (path, options = {}) => {
+      calls.push({ path, options });
+      // create only one private inspection edit
+      if (path === "edits") {
+        return { id: "inspection" };
+      }
+      // expose the already-published phone baseline
+      if (path === "edits/inspection/tracks") {
+        return { tracks: [{ track: "internal", releases: [{ versionCodes: ["262850161"] }] }] };
+      }
+      // distinguish a real missing track from an authorization failure
+      if (path === "edits/inspection/tracks/wear%3Aqa") {
+        // rejected exact lookups must not authorize bootstrap
+        if (failure) {
+          throw new Error("fixture authorization failure");
+        }
+        assert.equal(options.allowNotFound, true);
+        return exact;
+      }
+      assert.equal(options.method, "DELETE");
+      assert.equal(path, "edits/inspection");
+      return null;
+    }
+  };
+}
+
+// let google decide whether a missing wear track can be bootstrapped
+test("Wear inspection permits exact missing-track validation without a phone fallback", async () => {
+  const client = inspectionFixture();
+  const receipt = await inspectRelease(client, { formFactor: "wear", track: "wear:qa", versionCode: 262850162 });
+  assert.equal(receipt.trackAvailable, false);
+  assert.equal(receipt.bootstrapRequired, true);
+  assert.equal(receipt.highestObservedCode, 262850161);
+  assert.equal(client.calls.at(-1).options.method, "DELETE");
+  assert.ok(client.calls.every(({ options }) => options.method !== "PUT"));
+});
+
+// preserve fail-closed inspection for authentication, identity and code errors
+test("Wear inspection rejects failed exact lookups and unsafe version evidence", async () => {
+  // exercise independent failure boundaries without another edit or upload
+  for (const [configuration, code, expected] of [
+    [{ failure: true }, 262850162, /authorization failure/u],
+    [{ exact: { track: "internal" } }, 262850162, /different dedicated/u],
+    [{}, 262850161, /does not exceed/u]
+  ]) {
+    const client = inspectionFixture(configuration);
+    await assert.rejects(inspectRelease(client, { formFactor: "wear", track: "wear:qa", versionCode: code }), expected);
+    assert.equal(client.calls.at(-1).options.method, "DELETE");
+  }
+  const mobile = inspectionFixture();
+  const receipt = await inspectRelease(mobile, { formFactor: "mobile", track: "internal", versionCode: 262850162 });
+  assert.equal(receipt.trackAvailable, true);
+  assert.equal(mobile.calls.length, 3);
+});
+
+// keep malformed private file contents out of preflight diagnostics
+test("Play inspection sanitizes malformed credential files before network access", async (t) => {
+  const { root } = await fixture(t);
+  const path = join(root, "malformed-credential.json");
+  const secret = "private-fixture-material-must-not-appear";
+  await writeFile(path, secret);
+  const result = spawnSync(process.execPath, [playPreflight], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, RELEASE_FORM_FACTOR: "wear", VERSION_CODE: "262850162", PLAY_SERVICE_ACCOUNT_FILE: path }
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /credential file is unreadable or invalid JSON/u);
+  assert.ok(!result.stderr.includes(secret));
+});
+
+// protect the existing phone lane from accidental watch publisher invocation
+test("Wear publisher rejects cross-lane execution before reading artifacts or credentials", () => {
+  const result = spawnSync(process.execPath, [wearPublisher], {
+    encoding: "utf8", env: { PATH: process.env.PATH, RELEASE_FORM_FACTOR: "mobile" }
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /requires RELEASE_FORM_FACTOR=wear/u);
+  assert.doesNotMatch(result.stderr, /ENOENT|private-key/u);
 });
 
 // give repeated internal builds distinct tags without changing the app version
@@ -289,6 +377,7 @@ test("Android release preparation validates its counter before restoring credent
 // bind publishing to Weather's exact validated commit and bounded artifacts
 test("Android workflow targets only Weather internal testing after artifact verification", async () => {
   const workflow = await readFile(new URL("../.github/workflows/publish-android.yml", import.meta.url), "utf8");
+  const wearPublisher = await readFile(new URL("../mobile/android/scripts/play-wear-publish.mjs", import.meta.url), "utf8");
   assert.match(workflow, /workflow_dispatch:[\s\S]*form_factor:[\s\S]*version_name:/u);
   assert.match(workflow, /'android-v\*'/u);
   assert.match(workflow, /'android-wear-v\*'/u);
@@ -309,7 +398,13 @@ test("Android workflow targets only Weather internal testing after artifact veri
   assert.match(workflow, /mobile\/android\/wear\/build\/outputs\/bundle\/release\/wear-release\.aab/u);
   assert.match(workflow, /packageName: farm\.ballydidean\.weather/u);
   assert.match(workflow, /track: internal/u);
-  assert.match(workflow, /track: wear:qa/u);
+  assert.match(workflow, /wear_mode:[\s\S]*default: validate/u);
+  assert.match(workflow, /WEAR_PUBLISH_MODE: \$\{\{ inputs\.wear_mode \|\| 'validate' \}\}/u);
+  assert.match(workflow, /run: node mobile\/android\/scripts\/play-wear-publish\.mjs/u);
+  assert.match(wearPublisher, /const track = "wear:qa"/u);
+  assert.match(wearPublisher, /commit = false/u);
+  assert.match(wearPublisher, /changesNotSentForReview=true&changesInReviewBehavior=ERROR_IF_IN_REVIEW/u);
+  assert.doesNotMatch(wearPublisher, /tracks\/create|track: "internal"|track: "production"/u);
   assert.match(workflow, /status: completed/u);
   assert.match(workflow, /serviceAccountJson: \$\{\{ env\.PLAY_SERVICE_ACCOUNT_FILE \}\}/u);
   assert.doesNotMatch(workflow, /serviceAccountJsonPlainText:/u);
@@ -318,9 +413,9 @@ test("Android workflow targets only Weather internal testing after artifact veri
   assert.ok(workflow.indexOf("Require successful exact-commit Check") < workflow.indexOf("Prepare version"));
   assert.ok(workflow.indexOf("Verify Play track and visible version codes") < workflow.indexOf("Build signed mobile"));
   assert.ok(workflow.indexOf("Verify signed release artifacts") < workflow.indexOf("Publish to Google Play"));
-  assert.ok(workflow.indexOf("Verify signed Wear release artifacts") < workflow.indexOf("Publish Wear to Google Play"));
+  assert.ok(workflow.indexOf("Verify signed Wear release artifacts") < workflow.indexOf("Validate or publish Wear internal testing"));
   assert.ok(workflow.indexOf("Retain verified Wear release artifacts") < workflow.indexOf("Require Wear Play readiness"));
-  assert.ok(workflow.indexOf("Require Wear Play readiness") < workflow.indexOf("Publish Wear to Google Play"));
+  assert.ok(workflow.indexOf("Require Wear Play readiness") < workflow.indexOf("Validate or publish Wear internal testing"));
   assert.doesNotMatch(workflow, /track: wear:internal/u);
   assert.doesNotMatch(workflow, /fyi\.ferry|AUTH0|FIREBASE|yarn|cap sync|keystore\.properties|secrets: inherit/u);
   assert.doesNotMatch(workflow, /pull_request|track: production|continue-on-error: true|cache: gradle/u);

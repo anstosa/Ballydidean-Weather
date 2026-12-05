@@ -29,11 +29,13 @@ and widget changes still use this Android release workflow.
    new app. The upload action cannot create a Play app record. A draft-only app
    also needs its Play setup completed before this workflow's `completed`
    internal release can succeed.
-5. Before the first Wear release, add the Wear OS form factor to the existing
-   Play listing, accept its declarations, provide the required Wear screenshots,
-   confirm the internal tester audience, and ensure the API exposes the exact
-   `wear:qa` track. The publisher deliberately fails rather than uploading a
-   watch bundle to mobile `internal` when this one-time setup is incomplete.
+5. Add the Wear OS form factor to the existing Play listing and confirm the
+   internal tester audience. A missing `wear:qa` track is not by itself proof
+   that a manual first upload is required: the Wear publisher attempts that
+   exact track transactionally. It adds the reviewed screenshot only to listing
+   languages with no Wear screenshot. Google, not a local list guard, decides
+   whether the initial track update is accepted. Console declarations and Wear
+   review-policy acceptance remain separate operator actions.
 6. Add these **repository Actions secrets** in
    [Weather's Actions secret settings](https://github.com/anstosa/weather/settings/secrets/actions):
 
@@ -135,10 +137,40 @@ check; if it rejects an uploaded code, start a new workflow rather than retrying
 that run or silently changing the allocator.
 
 After restoring its temporary service account, the workflow creates a temporary
-Play edit, requires the selected exact track (`internal` or `wear:qa`), compares
-the computed code with every code referenced by visible tracks, and deletes the
-edit before building. This is an early fail-closed check, not a substitute for
-App Bundle Explorer/operator evidence about retired or manual uploads.
+Play edit, compares visible release codes and deletes the inspection edit before
+building. Phone releases still require `internal`. A missing Wear catalog entry
+is checked with an exact `wear:qa` GET: only a genuine 404 permits bootstrap;
+authorization errors and mismatched tracks fail closed. This inspection is not
+a substitute for App Bundle Explorer/operator evidence about retired uploads.
+
+The Wear publisher then opens one new edit, checks codes from all visible
+tracks, uploaded bundles and APKs, preserves existing screenshots, uploads the
+signed AAB, verifies Google's returned version code and SHA-1, and attempts
+only `wear:qa`. It verifies the exact completed release and validates the edit.
+Any rejection abandons the edit; it never creates a closed track or falls back
+to phone/internal/production. Upload and commit requests are never retried.
+
+Wear defaults to **validation only**, including immutable Wear tag runs. A
+successful test reports `status: validated`, `committed: false` and deletes the
+edit; that is not a published release. Treat an attempted upload's code as
+potentially consumed even when the edit was discarded. Use a fresh workflow
+run/code for the next attempt, never a rerun of an attempted publisher upload.
+
+To commit, dispatch the reviewed exact commit with `form_factor: wear`, the
+explicit version name and `wear_mode: publish`. Selecting publish confirms
+that Publishing overview has no unrelated Console-ready changes and nobody
+is editing the Console concurrently. Google warns that an API commit can send
+all ready changes for review. The conservative commit flags are
+`changesNotSentForReview=true` and
+`changesInReviewBehavior=ERROR_IF_IN_REVIEW`; neither proves isolation from
+unrelated ready changes. The publisher never retries with weaker flags. After
+commit it opens a fresh readback edit, verifies the completed exact Wear code,
+and deletes that readback edit. This proves committed track state, not that
+Google has made the release available to testers; verify that separately.
+
+See Google's [track API](https://developers.google.com/android-publisher/tracks),
+[commit flags](https://developers.google.com/android-publisher/api-ref/rest/v3/edits/commit)
+and [Console/API concurrency warning](https://developers.google.com/android-publisher/concurrency-considerations).
 
 The generator rejects missing or malformed counters, runs at or below **7**,
 and codes above Play's **2100000000** limit. It does not query Play or allocate
@@ -157,8 +189,9 @@ package, requested version, non-debuggable manifest, release isolation and
 signatures before retaining or uploading them. Wear inspection additionally
 requires watch hardware, standalone mode, Tile/activity declarations, direct
 HTTPS, and the absence of phone/app-widget/location/Data Layer components. The
-uploader is pinned to the same `r0adkll/upload-google-play` v1.1.3 commit used by
-Ferry; it is not Internal App Sharing.
+phone uploader remains pinned to the same `r0adkll/upload-google-play` v1.1.3
+commit used by Ferry. Wear uses the repository's request-contract-tested API
+transaction; neither lane uses Internal App Sharing.
 
 Signing values are passed through environment variables. The decoded keystore
 and Play service-account JSON are written under the runner's private temporary
@@ -172,7 +205,9 @@ state. Ordinary builds without these environment variables remain unsigned.
 
 ```bash
 node --test scripts/android-release.test.mjs
+node --test scripts/play-api-client.test.mjs scripts/play-wear-publish.test.mjs
 node --check mobile/android/scripts/play-release-preflight.mjs
+node --check mobile/android/scripts/play-wear-publish.mjs
 shellcheck -x mobile/android/scripts/android-version-code.sh \
   mobile/android/scripts/prepare-release.sh \
   mobile/android/scripts/verify-store-artifacts.sh \
