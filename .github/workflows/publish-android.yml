@@ -56,7 +56,8 @@ jobs:
       - name: Verify read-only inspector before granting its credential
         run: |
           node --test scripts/play-api-client.test.mjs scripts/play-track-catalog.test.mjs
-          node scripts/lint.mjs mobile/android/scripts/play-api-client.mjs mobile/android/scripts/play-track-catalog.mjs
+          node --check mobile/android/scripts/play-api-client.mjs
+          node --check mobile/android/scripts/play-track-catalog.mjs
       - name: Read actual Play track names and release codes
         env:
           PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}

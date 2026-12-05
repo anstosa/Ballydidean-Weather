@@ -151,7 +151,7 @@ Any rejection abandons the edit; it never creates a closed track or falls back
 to phone/internal/production. Upload and commit requests are never retried.
 
 For read-only diagnosis, dispatch `form_factor: wear` and `wear_mode: inspect`.
-This separate job runs its focused client/catalog tests and lint before granting
+This separate job runs its focused client/catalog tests and syntax checks before granting
 only the Play credential. It creates an inspection edit, lists actual track
 identifiers/statuses/codes, and deletes the edit. It does not sign, build, upload,
 update tracks or commit. It therefore does not wait for the broad release Check;
