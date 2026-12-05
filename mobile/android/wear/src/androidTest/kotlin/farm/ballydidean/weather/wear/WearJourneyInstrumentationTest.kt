@@ -9,13 +9,13 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasScrollAction
-import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.test.core.app.ActivityScenario
@@ -76,35 +76,54 @@ class WearJourneyInstrumentationTest {
         seedForecast()
         stage("seeded forecast")
         launchForecast().use {
-            assertTrue("Forecast heading was not rendered", device.wait(Until.hasObject(By.text("Forecast")), UI_TIMEOUT_MILLIS))
-            awaitSeededForecast(SEEDED_CURRENT_ROW_FAHRENHEIT)
-            stage("initial fahrenheit forecast visible")
-            captureScreenshot("normal")
+            var completed = false
+            // preserve failure evidence while checking the complete fahrenheit journey
+            try {
+                assertTrue("Forecast heading was not rendered", device.wait(Until.hasObject(By.text("Forecast")), UI_TIMEOUT_MILLIS))
+                awaitSeededForecast(SEEDED_CURRENT_ROW_FAHRENHEIT)
+                stage("initial fahrenheit forecast visible")
+                captureScreenshot("normal")
 
-            val overnight = touchScrollTo(By.descContains("Overnight"))
-            assertTrue("Overnight row was not visible after touch scroll", overnight.visibleBounds.height() > 0)
-            stage("overnight visible")
-            captureScreenshot("overnight")
+                val overnight = touchScrollTo(By.descContains("Overnight"))
+                assertTrue("Overnight row was not visible after touch scroll", overnight.visibleBounds.height() > 0)
+                stage("overnight visible")
+                captureScreenshot("overnight")
 
-            touchScrollToComposeAction(FAHRENHEIT_UNITS)
-            tapComposeAction(FAHRENHEIT_UNITS)
-            stage("unit action tapped")
-            compose.waitUntil(UI_TIMEOUT_MILLIS) {
-                compose.onAllNodes(hasText(CELSIUS_UNITS) and hasClickAction())
-                    .fetchSemanticsNodes().isNotEmpty()
+                tapComposeAction(FAHRENHEIT_UNITS)
+                stage("unit action tapped")
+                compose.waitUntil(UI_TIMEOUT_MILLIS) {
+                    compose.onAllNodes(hasText(CELSIUS_UNITS) and hasClickAction())
+                        .fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNodeWithText(CELSIUS_UNITS).assertIsDisplayed()
+                assertEquals(TemperatureUnit.CELSIUS, WearPreferences.unit(context))
+                stage("celsius visible and persisted")
+                completed = true
+            } finally {
+                // retain the visible device state before scenario cleanup obscures a failure
+                if (!completed) {
+                    captureScreenshot("forecast-journey-failure")
+                }
             }
-            compose.onNodeWithText(CELSIUS_UNITS).assertIsDisplayed()
-            assertEquals(TemperatureUnit.CELSIUS, WearPreferences.unit(context))
-            stage("celsius visible and persisted")
         }
 
         launchForecast().use {
-            awaitSeededForecast(SEEDED_CURRENT_ROW_CELSIUS)
-            stage("reopened celsius forecast loaded")
-            touchScrollToComposeAction(CELSIUS_UNITS)
-            compose.onNodeWithText(CELSIUS_UNITS).assertIsDisplayed()
-            assertEquals(TemperatureUnit.CELSIUS, WearPreferences.unit(context))
-            stage("reopened celsius visible and persisted")
+            var completed = false
+            // preserve failure evidence while checking the reopened celsius journey
+            try {
+                awaitSeededForecast(SEEDED_CURRENT_ROW_CELSIUS)
+                stage("reopened celsius forecast loaded")
+                touchScrollToComposeAction(CELSIUS_UNITS)
+                compose.onNodeWithText(CELSIUS_UNITS).assertIsDisplayed()
+                assertEquals(TemperatureUnit.CELSIUS, WearPreferences.unit(context))
+                stage("reopened celsius visible and persisted")
+                completed = true
+            } finally {
+                // retain the visible device state before scenario cleanup obscures a failure
+                if (!completed) {
+                    captureScreenshot("forecast-journey-failure")
+                }
+            }
         }
     }
 
@@ -183,29 +202,65 @@ class WearJourneyInstrumentationTest {
 
     // dispatch one real screen tap at the displayed compose action center
     private fun tapComposeAction(text: String) {
-        val action = compose.onNode(hasText(text) and hasClickAction())
-        action.assertIsDisplayed()
-        val center = action.fetchSemanticsNode().boundsInRoot.center
-        assertTrue("Compose action center was outside the watch display", center.x >= 0f && center.x < device.displayWidth &&
-            center.y >= 0f && center.y < device.displayHeight)
+        val center = touchScrollToComposeAction(text)
+        assertTrue("Compose action center was outside the safe watch viewport", isSafeTapCenter(center))
         assertTrue("Compose action tap was not injected", device.click(center.x.roundToInt(), center.y.roundToInt()))
     }
 
-    // perform bounded real touch gestures until the compose action is displayed
-    private fun touchScrollToComposeAction(text: String) {
+    // perform bounded real touch gestures until the compose action has a stable safe center
+    private fun touchScrollToComposeAction(text: String): Offset {
         // bound gesture retries on both managed watch sizes
         repeat(MAX_SCROLLS) {
-            val action = compose.onNode(hasText(text) and hasClickAction())
-            // stop only when the actual clickable action is on screen
-            if (action.isDisplayed()) {
-                return
+            settleForecastUi()
+            var center = composeActionCenter(text)
+            // recheck after settling so transforming-list motion cannot invalidate the tap
+            if (center != null && isSafeTapCenter(center)) {
+                settleForecastUi()
+                center = composeActionCenter(text)
+                // stop only when the actual clickable center remains inside the round viewport
+                if (center != null && isSafeTapCenter(center)) {
+                    return center
+                }
             }
-            val width = device.displayWidth
-            val height = device.displayHeight
-            device.swipe(width / 2, height * 3 / 4, width / 2, height / 4, SWIPE_STEPS)
-            device.waitForIdle()
+            swipeTowardComposeAction(center)
         }
-        compose.onNode(hasText(text) and hasClickAction()).assertIsDisplayed()
+        settleForecastUi()
+        val center = checkNotNull(composeActionCenter(text)) { "Unable to reach $text after $MAX_SCROLLS touch gestures" }
+        assertTrue("Compose action center was outside the safe watch viewport", isSafeTapCenter(center))
+        return center
+    }
+
+    // read the merged clickable action center without accepting an absent lazy item
+    private fun composeActionCenter(text: String): Offset? {
+        return compose.onAllNodes(hasText(text) and hasClickAction())
+            .fetchSemanticsNodes().singleOrNull()?.boundsInRoot?.center
+    }
+
+    // keep taps away from clipped corners and off-screen transforming-list centers
+    private fun isSafeTapCenter(center: Offset): Boolean {
+        val screenCenter = Offset(device.displayWidth / 2f, device.displayHeight / 2f)
+        val radius = minOf(device.displayWidth, device.displayHeight) / 2f * SAFE_TAP_RADIUS_FRACTION
+        val delta = center - screenCenter
+        return delta.getDistanceSquared() <= radius * radius
+    }
+
+    // move an absent target upward or correct a partially visible target in either direction
+    private fun swipeTowardComposeAction(center: Offset?) {
+        val width = device.displayWidth
+        val height = device.displayHeight
+        // use a full forward gesture until composed, then smaller directional corrections
+        val positions = when {
+            center == null -> height * 3 / 4 to height / 4
+            center.y >= height / 2f -> height * 3 / 5 to height * 2 / 5
+            else -> height * 2 / 5 to height * 3 / 5
+        }
+        device.swipe(width / 2, positions.first, width / 2, positions.second, SWIPE_STEPS)
+    }
+
+    // wait for input and compose work before measuring transforming-list geometry
+    private fun settleForecastUi() {
+        device.waitForIdle()
+        compose.waitForIdle()
     }
 
     // identify the last completed journey boundary in managed-device logs
@@ -337,6 +392,7 @@ class WearJourneyInstrumentationTest {
         private const val JOURNEY_TIMEOUT_MILLIS = 120_000L
         private const val COLD_START_READINESS_MILLIS = 8_000L
         private const val SYSTEM_OVERLAY_POLL_MILLIS = 200L
+        private const val SAFE_TAP_RADIUS_FRACTION = 0.82f
         private const val MAX_SCROLLS = 18
         private const val SWIPE_STEPS = 24
         private const val TEST_LOG_TAG = "WearJourneyTest"
