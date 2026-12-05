@@ -4,7 +4,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -19,6 +22,9 @@ use crate::{
     ApiStandardRuntimeValues, MaintenanceReceiptScalar, NativeForecastRuntimeFiles,
     load_installed_wind_runtime,
 };
+
+/// separate concurrent fixture allocations
+static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 struct Oracle {
     hashes: Vec<(Vec<u8>, String)>,
@@ -368,14 +374,15 @@ struct InstalledRuntimeDirectory {
 }
 
 impl InstalledRuntimeDirectory {
-    /// Create the exact registry and bundle directory layout used in production.
+    /// create the exact registry and bundle directory layout used in production
     fn create() -> Self {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system time after Unix epoch")
             .as_nanos();
+        let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
         let root = PathBuf::from("/var/tmp").join(format!(
-            "weather-wind-runtime-{}-{nonce}",
+            "weather-wind-runtime-{}-{nonce}-{sequence}",
             std::process::id()
         ));
         fs::create_dir_all(root.join("ballydidean/wind-canary-bundles"))
