@@ -9,10 +9,14 @@ import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithText
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.platform.io.PlatformTestStorageRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
@@ -22,6 +26,7 @@ import farm.ballydidean.weather.wear.data.WearAttemptOutcome
 import farm.ballydidean.weather.wear.data.WearPreferences
 import farm.ballydidean.weather.wear.data.WearStorage
 import farm.ballydidean.weather.widget.TemperatureUnit
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.time.Duration
@@ -66,7 +71,7 @@ class WearJourneyInstrumentationTest {
         seedForecast()
         launchForecast().use {
             assertTrue("Forecast heading was not rendered", device.wait(Until.hasObject(By.text("Forecast")), UI_TIMEOUT_MILLIS))
-            assertTrue("Farm status was not rendered", device.wait(Until.hasObject(By.text("Ballydidean Farm")), UI_TIMEOUT_MILLIS))
+            awaitSeededForecast()
             captureScreenshot("normal")
 
             val overnight = touchScrollTo(By.descContains("Overnight"))
@@ -105,7 +110,7 @@ class WearJourneyInstrumentationTest {
         seedForecast()
         launchForecast().use {
             assertTrue(device.wait(Until.hasObject(By.text("Forecast")), UI_TIMEOUT_MILLIS))
-            assertTrue(device.wait(Until.hasObject(By.text("Ballydidean Farm")), UI_TIMEOUT_MILLIS))
+            awaitSeededForecast()
             compose.waitForIdle()
             val before = forecastScrollPosition()
             val properties = MotionEvent.PointerProperties().apply { id = 0 }
@@ -130,6 +135,19 @@ class WearJourneyInstrumentationTest {
     private fun forecastScrollPosition(): Float {
         val node = compose.onAllNodes(hasScrollAction()).fetchSemanticsNodes().first()
         return node.config[SemanticsProperties.VerticalScrollAxisRange].value()
+    }
+
+    // synchronize through compose and require the seeded current-hour row before gestures
+    private fun awaitSeededForecast() {
+        compose.waitUntil(UI_TIMEOUT_MILLIS) {
+            compose.onAllNodes(hasText(FARM_STATUS), useUnmergedTree = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText(FARM_STATUS, useUnmergedTree = true).assertIsDisplayed()
+        assertTrue(
+            "Seeded current-hour forecast was not rendered",
+            device.wait(Until.hasObject(By.descContains(SEEDED_CURRENT_ROW)), UI_TIMEOUT_MILLIS)
+        )
     }
 
     // verify the installed tile and launcher components before exercising navigation
@@ -182,14 +200,12 @@ class WearJourneyInstrumentationTest {
     private fun captureScreenshot(name: String) {
         val bitmap = instrumentation.uiAutomation.takeScreenshot()
         val privateDirectory = File(context.filesDir, "wear-instrumentation-evidence")
-        val managedRoot = checkNotNull(context.externalMediaDirs.firstOrNull())
-        val managedDirectory = File(managedRoot, "additional_test_output")
-        // write identical evidence to both required retention roots
-        for (directory in listOf(privateDirectory, managedDirectory)) {
-            assertTrue(directory.mkdirs() || directory.isDirectory)
-            FileOutputStream(File(directory, "$name.png")).use { output ->
-                assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
-            }
+        assertTrue(privateDirectory.mkdirs() || privateDirectory.isDirectory)
+        FileOutputStream(File(privateDirectory, "$name.png")).use { output ->
+            assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+        }
+        BufferedOutputStream(PlatformTestStorageRegistry.getInstance().openOutputFile("$name.png")).use { output ->
+            assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
         }
         bitmap.recycle()
     }
@@ -218,6 +234,8 @@ class WearJourneyInstrumentationTest {
     companion object {
         private const val DEBUG_CLOCK_FILE = "weather-wear-debug"
         private const val DEBUG_CLOCK_KEY = "now"
+        private const val FARM_STATUS = "Ballydidean Farm"
+        private const val SEEDED_CURRENT_ROW = "Now, 59°F"
         private const val UI_TIMEOUT_MILLIS = 15_000L
         private const val MAX_SCROLLS = 18
         private const val SWIPE_STEPS = 24

@@ -351,3 +351,22 @@ test("Wear device tests exclude Robolectric-only tile helpers", async () => {
   assert.match(build, /testImplementation\("androidx\.wear\.tiles:tiles-testing:/u);
   assert.doesNotMatch(deviceDependencies.join("\n"), /robolectric|tiles-testing/u);
 });
+
+// keep managed-device screenshots bound to supported collection and both watch profiles
+test("Wear visual evidence uses platform storage and is required for success", async () => {
+  const base = "../mobile/android/";
+  const runner = await readFile(new URL(`${base}scripts/run-wear-tests.sh`, import.meta.url), "utf8");
+  // cover both real screenshot producers rather than only the artifact uploader
+  for (const file of ["WearJourneyInstrumentationTest.kt", "WearTileRenderingInstrumentationTest.kt"]) {
+    const source = await readFile(new URL(`${base}wear/src/androidTest/kotlin/farm/ballydidean/weather/wear/${file}`, import.meta.url), "utf8");
+    assert.match(source, /PlatformTestStorageRegistry\.getInstance\(\)\.openOutputFile/u);
+    assert.doesNotMatch(source, /externalMediaDirs/u);
+  }
+  // require the entire journey and rendering set for every managed device
+  for (const name of ["normal.png", "overnight.png", "unavailable.png", "tile-current-*.png", "tile-unavailable-*.png", "tile-enlarged-font-*.png"]) {
+    assert.ok(runner.includes(`"${name}"`), name);
+  }
+  assert.match(runner, /for device in \("wearSmall", "wearLarge"\)/u);
+  assert.match(runner, /receipt\.attrib\.get\("tests"\) != "8"/u);
+  assert.match(runner, /len\(matches\) != 1 or matches\[0\]\.stat\(\)\.st_size == 0/u);
+});

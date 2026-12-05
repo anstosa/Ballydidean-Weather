@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Rect
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.platform.io.PlatformTestStorageRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import androidx.test.uiautomator.By
@@ -21,6 +22,7 @@ import farm.ballydidean.weather.widget.TemperatureUnit
 import farm.ballydidean.weather.widget.WidgetForecastDecoder
 import java.io.File
 import java.io.FileOutputStream
+import java.io.BufferedOutputStream
 import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -184,15 +186,13 @@ class WearTileRenderingInstrumentationTest {
     private fun captureScreenshot(name: String) {
         val bitmap = instrumentation.uiAutomation.takeScreenshot()
         val privateDirectory = File(context.filesDir, "wear-instrumentation-evidence")
-        val managedRoot = checkNotNull(context.externalMediaDirs.firstOrNull())
-        val managedDirectory = File(managedRoot, "additional_test_output")
         val fileName = "$name-${device.displayWidth}x${device.displayHeight}.png"
-        // write each image to both the durable private record and gradle test output
-        for (directory in listOf(privateDirectory, managedDirectory)) {
-            assertTrue(directory.mkdirs() || directory.isDirectory)
-            FileOutputStream(File(directory, fileName)).use { output ->
-                assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
-            }
+        assertTrue(privateDirectory.mkdirs() || privateDirectory.isDirectory)
+        FileOutputStream(File(privateDirectory, fileName)).use { output ->
+            assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+        }
+        BufferedOutputStream(PlatformTestStorageRegistry.getInstance().openOutputFile(fileName)).use { output ->
+            assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
         }
         bitmap.recycle()
     }

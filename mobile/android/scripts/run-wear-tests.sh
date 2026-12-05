@@ -71,23 +71,32 @@ if [[ -d "${ADDITIONAL}" ]]; then
   cp -R "${ADDITIONAL}/." "${EVIDENCE_DIR}/additional-output/"
 fi
 
-# require both device receipts to report zero test failures
+# require complete device receipts and collected visual evidence
 if [[ "${STATUS}" -eq 0 ]]; then
-  python3 - "${EVIDENCE_DIR}/TEST-wearSmall.xml" "${EVIDENCE_DIR}/TEST-wearLarge.xml" <<'PY'
+  python3 - "${EVIDENCE_DIR}" "${ADDITIONAL}" <<'PY'
 import pathlib
 import sys
 import xml.etree.ElementTree as element_tree
 
+evidence_root = pathlib.Path(sys.argv[1])
+additional_root = pathlib.Path(sys.argv[2])
 # validate every required managed-device receipt
-for receipt_path in map(pathlib.Path, sys.argv[1:]):
+for device in ("wearSmall", "wearLarge"):
+    receipt_path = evidence_root / f"TEST-{device}.xml"
     if not receipt_path.is_file():
         raise SystemExit(f"missing Wear managed-device receipt: {receipt_path}")
     receipt = element_tree.parse(receipt_path).getroot()
-    # reject empty suites and every unsuccessful outcome
-    if int(receipt.attrib.get("tests", "0")) < 1:
-        raise SystemExit(f"empty Wear managed-device receipt: {receipt_path}")
+    # require all journeys rather than accepting a partial successful subset
+    if receipt.attrib.get("tests") != "8":
+        raise SystemExit(f"incomplete Wear managed-device receipt: {receipt_path}")
     if any(receipt.attrib.get(name, "0") != "0" for name in ("errors", "failures", "skipped")):
         raise SystemExit(f"unsuccessful Wear managed-device receipt: {receipt.attrib}")
+    output = additional_root / "debug" / device
+    # retain each required forecast screen and production tile rendering
+    for pattern in ("normal.png", "overnight.png", "unavailable.png", "tile-current-*.png", "tile-unavailable-*.png", "tile-enlarged-font-*.png"):
+        matches = list(output.rglob(pattern))
+        if len(matches) != 1 or matches[0].stat().st_size == 0:
+            raise SystemExit(f"missing or ambiguous Wear screenshot {device}/{pattern}")
 PY
 fi
 exit "${STATUS}"
