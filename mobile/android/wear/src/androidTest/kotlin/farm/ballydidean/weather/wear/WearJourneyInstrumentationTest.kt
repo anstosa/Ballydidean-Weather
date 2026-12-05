@@ -6,16 +6,18 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.SystemClock
+import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.platform.io.PlatformTestStorageRegistry
@@ -36,6 +38,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatterBuilder
+import kotlin.math.roundToInt
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -67,33 +70,41 @@ class WearJourneyInstrumentationTest {
     }
 
     // launch the installed watch activity and touch-scroll through the complete forecast
-    @Test
+    @Test(timeout = JOURNEY_TIMEOUT_MILLIS)
     fun forecastJourneyShowsOvernightAndPersistsUnits() {
         assertInstalledWatchComponents()
         seedForecast()
+        stage("seeded forecast")
         launchForecast().use {
             assertTrue("Forecast heading was not rendered", device.wait(Until.hasObject(By.text("Forecast")), UI_TIMEOUT_MILLIS))
-            awaitSeededForecast()
+            awaitSeededForecast(SEEDED_CURRENT_ROW_FAHRENHEIT)
+            stage("initial fahrenheit forecast visible")
             captureScreenshot("normal")
 
             val overnight = touchScrollTo(By.descContains("Overnight"))
             assertTrue("Overnight row was not visible after touch scroll", overnight.visibleBounds.height() > 0)
+            stage("overnight visible")
             captureScreenshot("overnight")
 
-            touchScrollTo(By.text(FAHRENHEIT_UNITS))
-            compose.onNode(hasText(FAHRENHEIT_UNITS) and hasClickAction())
-                .assertIsDisplayed().performClick()
+            touchScrollToComposeAction(FAHRENHEIT_UNITS)
+            tapComposeAction(FAHRENHEIT_UNITS)
+            stage("unit action tapped")
             compose.waitUntil(UI_TIMEOUT_MILLIS) {
-                compose.onAllNodes(hasText(CELSIUS_UNITS)).fetchSemanticsNodes().isNotEmpty()
+                compose.onAllNodes(hasText(CELSIUS_UNITS) and hasClickAction())
+                    .fetchSemanticsNodes().isNotEmpty()
             }
             compose.onNodeWithText(CELSIUS_UNITS).assertIsDisplayed()
             assertEquals(TemperatureUnit.CELSIUS, WearPreferences.unit(context))
+            stage("celsius visible and persisted")
         }
 
         launchForecast().use {
-            touchScrollTo(By.text(CELSIUS_UNITS))
+            awaitSeededForecast(SEEDED_CURRENT_ROW_CELSIUS)
+            stage("reopened celsius forecast loaded")
+            touchScrollToComposeAction(CELSIUS_UNITS)
             compose.onNodeWithText(CELSIUS_UNITS).assertIsDisplayed()
             assertEquals(TemperatureUnit.CELSIUS, WearPreferences.unit(context))
+            stage("reopened celsius visible and persisted")
         }
     }
 
@@ -117,7 +128,7 @@ class WearJourneyInstrumentationTest {
         seedForecast()
         launchForecast().use {
             assertTrue(device.wait(Until.hasObject(By.text("Forecast")), UI_TIMEOUT_MILLIS))
-            awaitSeededForecast()
+            awaitSeededForecast(SEEDED_CURRENT_ROW_FAHRENHEIT)
             compose.waitForIdle()
             val before = forecastScrollPosition()
             val properties = MotionEvent.PointerProperties().apply { id = 0 }
@@ -145,16 +156,50 @@ class WearJourneyInstrumentationTest {
     }
 
     // synchronize through compose and require the seeded current-hour row before gestures
-    private fun awaitSeededForecast() {
+    private fun awaitSeededForecast(expectedCurrentRow: String) {
         compose.waitUntil(UI_TIMEOUT_MILLIS) {
             compose.onAllNodes(hasText(FARM_STATUS), useUnmergedTree = true)
                 .fetchSemanticsNodes().isNotEmpty()
         }
         compose.onNodeWithText(FARM_STATUS, useUnmergedTree = true).assertIsDisplayed()
-        assertTrue(
-            "Seeded current-hour forecast was not rendered",
-            device.wait(Until.hasObject(By.descContains(SEEDED_CURRENT_ROW)), UI_TIMEOUT_MILLIS)
-        )
+        compose.waitUntil(UI_TIMEOUT_MILLIS) {
+            compose.onAllNodes(hasContentDescription(expectedCurrentRow, substring = true), useUnmergedTree = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(hasContentDescription(expectedCurrentRow, substring = true), useUnmergedTree = true)
+            .assertIsDisplayed()
+    }
+
+    // dispatch one real screen tap at the displayed compose action center
+    private fun tapComposeAction(text: String) {
+        val action = compose.onNode(hasText(text) and hasClickAction())
+        action.assertIsDisplayed()
+        val center = action.fetchSemanticsNode().boundsInRoot.center
+        assertTrue("Compose action center was outside the watch display", center.x >= 0f && center.x < device.displayWidth &&
+            center.y >= 0f && center.y < device.displayHeight)
+        assertTrue("Compose action tap was not injected", device.click(center.x.roundToInt(), center.y.roundToInt()))
+    }
+
+    // perform bounded real touch gestures until the compose action is displayed
+    private fun touchScrollToComposeAction(text: String) {
+        // bound gesture retries on both managed watch sizes
+        repeat(MAX_SCROLLS) {
+            val action = compose.onNode(hasText(text) and hasClickAction())
+            // stop only when the actual clickable action is on screen
+            if (action.isDisplayed()) {
+                return
+            }
+            val width = device.displayWidth
+            val height = device.displayHeight
+            device.swipe(width / 2, height * 3 / 4, width / 2, height / 4, SWIPE_STEPS)
+            device.waitForIdle()
+        }
+        compose.onNode(hasText(text) and hasClickAction()).assertIsDisplayed()
+    }
+
+    // identify the last completed journey boundary in managed-device logs
+    private fun stage(name: String) {
+        Log.i(TEST_LOG_TAG, name)
     }
 
     // verify the installed tile and launcher components before exercising navigation
@@ -242,12 +287,15 @@ class WearJourneyInstrumentationTest {
         private const val DEBUG_CLOCK_FILE = "weather-wear-debug"
         private const val DEBUG_CLOCK_KEY = "now"
         private const val FARM_STATUS = "Ballydidean Farm"
-        private const val SEEDED_CURRENT_ROW = "Now, 59°F"
+        private const val SEEDED_CURRENT_ROW_FAHRENHEIT = "Now, 59°F"
+        private const val SEEDED_CURRENT_ROW_CELSIUS = "Now, 15°C"
         private const val FAHRENHEIT_UNITS = "Units: °F"
         private const val CELSIUS_UNITS = "Units: °C"
         private const val UI_TIMEOUT_MILLIS = 15_000L
+        private const val JOURNEY_TIMEOUT_MILLIS = 120_000L
         private const val MAX_SCROLLS = 18
         private const val SWIPE_STEPS = 24
+        private const val TEST_LOG_TAG = "WearJourneyTest"
         private val SITE_ZONE = ZoneId.of("America/Los_Angeles")
         private val FIXTURE_NOW = Instant.parse("2026-09-12T19:00:00Z")
         private val INSTANT_FORMAT = DateTimeFormatterBuilder().appendInstant(3).toFormatter()

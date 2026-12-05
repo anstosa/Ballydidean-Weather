@@ -713,6 +713,7 @@ jobs:
             -- mobile/android/scripts/run-hosted-shell-tests.sh \
             "${RESULTS}/android-webview"
       - name: Exercise Wear on small and large round devices
+        timeout-minutes: 20
         env:
           RESULTS: ${{ runner.temp }}/weather-android
         shell: bash
