@@ -19,6 +19,7 @@ EXPECTED_FILES = {
     "summary.json",
     "weather-test-ca.pem",
 }
+PROFILES = {"phone", "wear"}
 
 
 # require one boolean event matching every supplied field
@@ -36,8 +37,11 @@ def matching_event(events: list[dict[str, object]], event: str, **expected: obje
 
 
 # verify the complete retained public evidence boundary
-def verify_evidence(evidence: Path) -> None:
+def verify_evidence(evidence: Path, profile: str = "phone") -> None:
     """Raise ValueError when one fixture receipt is missing or unsafe."""
+    # reject unknown verification contracts before reading retained output
+    if profile not in PROFILES:
+        raise ValueError(f"unknown fixture evidence profile: {profile}")
     evidence = evidence.resolve()
     # require one real evidence directory
     if not evidence.is_dir() or evidence.is_symlink():
@@ -174,56 +178,75 @@ def verify_evidence(evidence: Path) -> None:
         if forbidden.lower() in serialized_events.lower():
             raise ValueError("fixture events retain credential or cookie material")
 
-    matching_event(
-        events,
-        "login-cookie-set",
-        authenticated=True,
-        method="POST",
-        path="/admin/login",
-        status=303,
-    )
-    matching_event(
-        events,
-        "authenticated-settings",
-        authenticated=True,
-        cookieAccepted=True,
-        cookiePresent=True,
-        method="POST",
-        path="/admin/settings",
-        setting="celsius",
-        status=303,
-    )
-    logout_sequence = matching_event(
-        events,
-        "logout-cookie-cleared",
-        authenticated=True,
-        cookieAccepted=True,
-        cookiePresent=True,
-        method="POST",
-        path="/admin/logout",
-        status=200,
-    )
-    unauthenticated_sequence = matching_event(
-        events,
-        "unauthenticated-admin",
-        authenticated=False,
-        cookieAccepted=False,
-        method="GET",
-        path="/admin",
-        status=200,
-    )
-    # require an unauthenticated request after logout, not only before login
-    if unauthenticated_sequence <= logout_sequence:
-        later_unauthenticated = [
-            event
-            for event in events
-            if event.get("event") == "unauthenticated-admin"
-            and isinstance(event.get("sequence"), int)
-            and event["sequence"] > logout_sequence
-        ]
-        # reject a journey that did not prove logout persistence
-        if not later_unauthenticated:
-            raise ValueError("fixture lacks an unauthenticated request after logout")
+    # require the complete WebView authentication journey for the default profile
+    if profile == "phone":
+        matching_event(
+            events,
+            "login-cookie-set",
+            authenticated=True,
+            method="POST",
+            path="/admin/login",
+            status=303,
+        )
+        matching_event(
+            events,
+            "authenticated-settings",
+            authenticated=True,
+            cookieAccepted=True,
+            cookiePresent=True,
+            method="POST",
+            path="/admin/settings",
+            setting="celsius",
+            status=303,
+        )
+        logout_sequence = matching_event(
+            events,
+            "logout-cookie-cleared",
+            authenticated=True,
+            cookieAccepted=True,
+            cookiePresent=True,
+            method="POST",
+            path="/admin/logout",
+            status=200,
+        )
+        unauthenticated_sequence = matching_event(
+            events,
+            "unauthenticated-admin",
+            authenticated=False,
+            cookieAccepted=False,
+            method="GET",
+            path="/admin",
+            status=200,
+        )
+        # require an unauthenticated request after logout, not only before login
+        if unauthenticated_sequence <= logout_sequence:
+            later_unauthenticated = [
+                event
+                for event in events
+                if event.get("event") == "unauthenticated-admin"
+                and isinstance(event.get("sequence"), int)
+                and event["sequence"] > logout_sequence
+            ]
+            # reject a journey that did not prove logout persistence
+            if not later_unauthenticated:
+                raise ValueError("fixture lacks an unauthenticated request after logout")
+    # bind one trusted direct fetch to each required managed watch profile
+    else:
+        if len(events) != 2:
+            raise ValueError("Wear fixture must retain exactly two trusted forecast responses")
+        # require identical sanitized success receipts without request metadata
+        for event in events:
+            if event != {
+                "authenticated": False,
+                "cookieAccepted": False,
+                "cookiePresent": False,
+                "event": "trusted-widget-forecast-served",
+                "method": "GET",
+                "path": fixture.WIDGET_FORECAST_ROUTE,
+                "sequence": event.get("sequence"),
+                "status": 200,
+            }:
+                raise ValueError("Wear fixture contains an unexpected event")
 
     summary = json.loads((evidence / "summary.json").read_text())
     event_counts = Counter(str(event["event"]) for event in events)
@@ -239,17 +262,23 @@ def verify_evidence(evidence: Path) -> None:
 # verify one explicit evidence directory
 def main() -> int:
     """Run the evidence verifier CLI."""
+    profile = "phone"
+    arguments = sys.argv[1:]
+    # accept one explicit non-default verification contract
+    if arguments[:1] == ["--profile"] and len(arguments) >= 2:
+        profile = arguments[1]
+        arguments = arguments[2:]
     # require exactly one directory argument
-    if len(sys.argv) != 2:
-        print(f"usage: {sys.argv[0]} EVIDENCE_DIR", file=sys.stderr)
+    if len(arguments) != 1:
+        print(f"usage: {sys.argv[0]} [--profile phone|wear] EVIDENCE_DIR", file=sys.stderr)
         return 64
     try:
-        verify_evidence(Path(sys.argv[1]))
+        verify_evidence(Path(arguments[0]), profile)
     # report one bounded validation failure
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"native HTTPS fixture evidence invalid: {error}", file=sys.stderr)
         return 1
-    print(f"native HTTPS fixture evidence passed: {Path(sys.argv[1]).resolve()}")
+    print(f"native HTTPS fixture evidence passed: {Path(arguments[0]).resolve()} ({profile})")
     return 0
 
 

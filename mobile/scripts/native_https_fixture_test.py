@@ -209,9 +209,79 @@ def exercise_client() -> int:
     return 0
 
 
+# exercise one trusted direct forecast fetch for each managed watch profile
+def exercise_wear_client() -> int:
+    """Run the standalone Wear fixture assertions inside its exported environment."""
+    # represent the small and large managed-device fetches without browser journeys
+    for _device in ("wearSmall", "wearLarge"):
+        status, body, headers = request("GET", fixture.WIDGET_FORECAST_ROUTE)
+        # bind every served response to the exact checked-in contract
+        if status != 200 or headers.get("content-type") != "application/json; charset=utf-8":
+            raise AssertionError("Wear widget forecast fixture route failed")
+        if body != fixture.WIDGET_FORECAST_BODY:
+            raise AssertionError("Wear widget forecast fixture bytes drifted")
+
+    untrusted_context = ssl.create_default_context(cafile=os.environ["WEATHER_HTTPS_FIXTURE_CA_PEM"])
+    untrusted = http.client.HTTPSConnection(
+        "127.0.0.1",
+        fixture.UNTRUSTED_PORT,
+        context=untrusted_context,
+        timeout=5,
+    )
+    # close the negative connection after proving no HTTP request is accepted
+    try:
+        try:
+            untrusted.request("GET", fixture.WIDGET_FORECAST_ROUTE)
+            untrusted.getresponse()
+        # accept only a certificate-layer rejection
+        except ssl.SSLError:
+            pass
+        else:
+            raise AssertionError("untrusted Wear fixture unexpectedly chained to the trusted CA")
+    finally:
+        untrusted.close()
+    return 0
+
+
 # group shared server and wrapper regressions
 class NativeHTTPSFixtureTest(unittest.TestCase):
     """Lock the shared HTTPS fixture contract."""
+
+    # record only completed trusted standalone forecast responses
+    def test_widget_forecast_receipt_requires_trusted_successful_write(self) -> None:
+        """Keep TLS rejection and failed response writes out of Wear receipts."""
+        with tempfile.TemporaryDirectory(prefix="weather-fixture-widget-write-") as root:
+            events_path = Path(root) / "events.jsonl"
+            state = fixture.FixtureState(events_path)
+
+            # construct only the fixed route and response methods used by the handler
+            def make_handler(listener: str, write: Mock) -> fixture.FixtureRequestHandler:
+                handler = fixture.FixtureRequestHandler.__new__(fixture.FixtureRequestHandler)
+                handler.server = SimpleNamespace(fixture_state=state, listener_name=listener)
+                handler.path = fixture.WIDGET_FORECAST_ROUTE
+                handler.command = "GET"
+                handler.headers = {"Host": "127.0.0.1"}
+                handler.send_response = Mock()
+                handler.send_header = Mock()
+                handler.end_headers = Mock()
+                handler.wfile = SimpleNamespace(write=write)
+                return handler
+
+            make_handler("trusted", Mock()).do_GET()
+            events = [json.loads(line) for line in events_path.read_text().splitlines()]
+            self.assertEqual([event["event"] for event in events], ["trusted-widget-forecast-served"])
+
+            # an HTTP request on the negative listener never represents TLS rejection evidence
+            state = fixture.FixtureState(events_path)
+            make_handler("untrusted", Mock()).do_GET()
+            self.assertEqual(events_path.read_text(), "")
+
+            # record only after the response body completes successfully
+            state = fixture.FixtureState(events_path)
+            failed = make_handler("trusted", Mock(side_effect=BrokenPipeError("simulated body write failure")))
+            with self.assertRaises(BrokenPipeError):
+                failed.do_GET()
+            self.assertEqual(events_path.read_text(), "")
 
     # require a post-write receipt only after admin response completion
     def test_admin_response_receipt_requires_successful_write(self) -> None:
@@ -510,6 +580,53 @@ class NativeHTTPSFixtureTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "mismatches its request"):
                 verify_evidence(evidence)
 
+    # verify the standalone watch profile without weakening the WebView journey
+    def test_wrapper_exercises_wear_forecast_and_sanitized_receipts(self) -> None:
+        """Require one trusted direct-fetch receipt for each managed watch profile."""
+        with tempfile.TemporaryDirectory(prefix="weather-fixture-wear-") as root:
+            evidence = Path(root) / "evidence"
+            completed = subprocess.run(
+                [
+                    str(WRAPPER),
+                    "--profile",
+                    "wear",
+                    "--evidence-dir",
+                    str(evidence),
+                    "--",
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "--exercise-wear-client",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertIn("native HTTPS fixture evidence passed:", completed.stdout)
+            events = [json.loads(line) for line in (evidence / "events.jsonl").read_text().splitlines()]
+            self.assertEqual(
+                [event["event"] for event in events],
+                ["trusted-widget-forecast-served", "trusted-widget-forecast-served"],
+            )
+            self.assertTrue(all(event["path"] == fixture.WIDGET_FORECAST_ROUTE for event in events))
+            self.assertTrue(all(event["status"] == 200 for event in events))
+            verify_evidence(evidence, "wear")
+
+            # reject a run that proves only one managed watch profile
+            (evidence / "events.jsonl").write_text(json.dumps(events[0], sort_keys=True) + "\n")
+            with self.assertRaisesRegex(ValueError, "exactly two trusted forecast responses"):
+                verify_evidence(evidence, "wear")
+
+            # reject unrelated HTTP events even when the receipt count is two
+            altered = [dict(event) for event in events]
+            altered[1]["event"] = "public-page"
+            (evidence / "events.jsonl").write_text(
+                "".join(json.dumps(event, sort_keys=True) + "\n" for event in altered)
+            )
+            with self.assertRaisesRegex(ValueError, "unexpected event"):
+                verify_evidence(evidence, "wear")
+
     # verify private evidence cannot accidentally land in the checkout
     def test_wrapper_rejects_repository_evidence_path(self) -> None:
         """Reject retained output paths below Git."""
@@ -575,8 +692,12 @@ class NativeHTTPSFixtureTest(unittest.TestCase):
 
 
 # separate the live child command from the unittest runner
-if __name__ == "__main__" and sys.argv[1:] == ["--exercise-client"]:
-    raise SystemExit(exercise_client())
+if __name__ == "__main__":
+    # route exact child markers before invoking unittest argument parsing
+    if sys.argv[1:] == ["--exercise-client"]:
+        raise SystemExit(exercise_client())
+    if sys.argv[1:] == ["--exercise-wear-client"]:
+        raise SystemExit(exercise_wear_client())
 
 # run tests only when invoked directly without the child marker
 if __name__ == "__main__":

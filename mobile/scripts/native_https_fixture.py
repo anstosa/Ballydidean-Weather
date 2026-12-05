@@ -587,6 +587,14 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
         # serve one fixed checked-in public contract on either tls listener
         if parsed.path == WIDGET_FORECAST_ROUTE:
             self.respond(HTTPStatus.OK, WIDGET_FORECAST_BODY, content_type="application/json; charset=utf-8")
+            # retain only successful trusted standalone forecast responses
+            if self.listener_name == "trusted":
+                self.fixture_state.record(
+                    "trusted-widget-forecast-served",
+                    method="GET",
+                    path=parsed.path,
+                    status_code=HTTPStatus.OK,
+                )
             return
         # restrict the negative listener to matched-host certificate testing
         if self.listener_name == "untrusted":

@@ -720,6 +720,7 @@ jobs:
         run: |
           set -euo pipefail
           mobile/scripts/with-native-https-fixture.sh \
+            --profile wear \
             --evidence-dir "${RESULTS}/wear-https-fixture" \
             -- mobile/android/scripts/run-wear-tests.sh \
             "${RESULTS}/android-wear"

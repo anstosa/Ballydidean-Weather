@@ -9,7 +9,7 @@ SERVER_PID=""
 
 # report one command-line failure
 usage() {
-  printf 'usage: %s --evidence-dir ABSOLUTE_PATH -- command [args...]\n' "$0" >&2
+  printf 'usage: %s [--profile phone|wear] --evidence-dir ABSOLUTE_PATH -- command [args...]\n' "$0" >&2
   exit 64
 }
 
@@ -39,8 +39,19 @@ handle_signal() {
 }
 
 EVIDENCE_DIR=""
+PROFILE="phone"
 
-# parse the one supported wrapper option
+# parse one optional evidence profile
+if [[ "${1:-}" == "--profile" ]] && [[ -n "${2:-}" ]]; then
+  PROFILE=$2
+  shift 2
+fi
+# reject unsupported evidence profiles
+if [[ "${PROFILE}" != "phone" ]] && [[ "${PROFILE}" != "wear" ]]; then
+  usage
+fi
+
+# parse the required evidence boundary
 if [[ "${1:-}" == "--evidence-dir" ]] && [[ -n "${2:-}" ]]; then
   EVIDENCE_DIR=$2
   shift 2
@@ -151,7 +162,9 @@ chmod 0644 "${EVIDENCE_DIR}/lifecycle.json"
 
 # require a successful child to prove the complete browser journey
 if [[ "${CHILD_STATUS}" -eq 0 ]]; then
-  python3 "${SCRIPT_DIR}/verify_native_https_fixture_evidence.py" "${EVIDENCE_DIR}"
+  python3 "${SCRIPT_DIR}/verify_native_https_fixture_evidence.py" \
+    --profile "${PROFILE}" \
+    "${EVIDENCE_DIR}"
 fi
 
 exit "${CHILD_STATUS}"
