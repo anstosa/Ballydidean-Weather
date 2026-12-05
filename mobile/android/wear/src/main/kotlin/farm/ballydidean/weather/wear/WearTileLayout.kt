@@ -35,13 +35,12 @@ internal fun MaterialScope.weatherTileLayout(row: WearForecastRow, targetPackage
                 Row.Builder().addContent(
                     protoLayoutScope.basicImage(
                         resource = imageResource(androidImage = androidImageResource(row.artwork)),
-                        width = dp(56f),
-                        height = dp(56f),
+                        width = dp(96f),
+                        height = dp(96f),
                         contentScaleMode = CONTENT_SCALE_MODE_FIT
                     )
                 ).addContent(text(row.temperature.layoutString, typography = Typography.DISPLAY_SMALL)).build()
-            ).addContent(text(row.description.layoutString, typography = Typography.LABEL_SMALL, maxLines = 2))
-                .addContent(text(row.status.layoutString, typography = Typography.LABEL_SMALL)).build()
+            ).addContent(text(row.description.layoutString, typography = Typography.LABEL_SMALL, maxLines = 2)).build()
         },
         bottomSlot = { textEdgeButton(onClick = forecast) { text("Forecast".layoutString) } }
     )

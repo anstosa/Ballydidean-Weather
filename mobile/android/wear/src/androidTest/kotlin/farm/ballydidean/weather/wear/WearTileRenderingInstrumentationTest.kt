@@ -23,6 +23,7 @@ import farm.ballydidean.weather.widget.WidgetForecastDecoder
 import java.io.File
 import java.io.FileOutputStream
 import java.io.BufferedOutputStream
+import java.time.Instant
 import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -54,13 +55,15 @@ class WearTileRenderingInstrumentationTest {
     // render cached weather through tilerenderer and launch the real forecast activity
     @Test
     fun currentTileRendersProductionLayoutAndLaunchesForecast() {
-        val expectedTemperature = seedForecast()
+        val expected = seedForecast()
         assertPreviewIsDebugOnly()
         launchPreview().use {
             val forecast = awaitForecastAction()
             assertActionInsideDisplay(forecast)
             assertTrue("Current-hour label was not rendered", device.hasObject(By.text("Now")))
-            assertTemperatureInsideDisplay(expectedTemperature)
+            assertTemperatureInsideDisplay(expected.temperature)
+            assertTrue("Current condition was not rendered", device.hasObject(By.text(expected.description)))
+            assertStatusNotRendered(expected.status)
             captureScreenshot("tile-current")
 
             forecast.click()
@@ -71,6 +74,7 @@ class WearTileRenderingInstrumentationTest {
     // keep the production tile action visible when no standalone fetch has succeeded
     @Test
     fun unavailableTileKeepsForecastActionVisible() {
+        val expected = WearPresentation.create(null, Instant.EPOCH, TemperatureUnit.FAHRENHEIT).tile
         launchPreview().use {
             val forecast = awaitForecastAction()
             assertActionInsideDisplay(forecast)
@@ -78,6 +82,7 @@ class WearTileRenderingInstrumentationTest {
                 "Unavailable weather was not rendered",
                 device.wait(Until.hasObject(By.text("Weather unavailable")), UI_TIMEOUT_MILLIS)
             )
+            assertStatusNotRendered(expected.status)
             captureScreenshot("tile-unavailable")
         }
     }
@@ -85,11 +90,12 @@ class WearTileRenderingInstrumentationTest {
     // preserve the bottom action when material layout receives an enlarged system font scale
     @Test
     fun enlargedFontKeepsForecastActionVisible() {
-        val expectedTemperature = seedForecast()
+        val expected = seedForecast()
         launchPreview(ENLARGED_FONT_SCALE).use {
             val forecast = awaitForecastAction()
             assertActionInsideDisplay(forecast)
-            assertTemperatureInsideDisplay(expectedTemperature)
+            assertTemperatureInsideDisplay(expected.temperature)
+            assertStatusNotRendered(expected.status)
             captureScreenshot("tile-enlarged-font")
         }
     }
@@ -144,6 +150,11 @@ class WearTileRenderingInstrumentationTest {
         assertTrue("Current temperature was clipped vertically", bounds.top >= 0 && bounds.bottom <= device.displayHeight)
     }
 
+    // reject the presentation status formerly rendered beneath the condition
+    private fun assertStatusNotRendered(expectedStatus: String) {
+        assertFalse("Tile status was still rendered: $expectedStatus", device.hasObject(By.text(expectedStatus)))
+    }
+
     // observe resumed target activities after clicking the rendered launchaction
     private fun waitForForecastActivity(): Boolean {
         // bound lifecycle polling while the real launch action crosses the renderer boundary
@@ -165,7 +176,7 @@ class WearTileRenderingInstrumentationTest {
     }
 
     // seed the target cache from the existing canonical shared fixture and bind its evidence
-    private fun seedForecast(): String {
+    private fun seedForecast(): WearForecastRow {
         val bytes = context.assets.open(CANONICAL_FIXTURE).use { input -> input.readBytes() }
         val snapshot = WidgetForecastDecoder.decode(bytes)
         val storage = WearStorage(context)
@@ -179,7 +190,7 @@ class WearTileRenderingInstrumentationTest {
             snapshot = snapshot,
             now = snapshot.generatedAt,
             unit = TemperatureUnit.FAHRENHEIT
-        ).tile.temperature
+        ).tile
     }
 
     // retain identical png evidence in app-private and managed-device output roots

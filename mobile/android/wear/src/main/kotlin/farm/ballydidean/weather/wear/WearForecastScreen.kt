@@ -1,8 +1,10 @@
 package farm.ballydidean.weather.wear
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -10,7 +12,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -23,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.wear.compose.foundation.lazy.TransformingLazyColumn
 import androidx.wear.compose.foundation.lazy.rememberTransformingLazyColumnState
 import androidx.wear.compose.material3.AppScaffold
+import androidx.wear.compose.material3.IconButton
 import androidx.wear.compose.material3.MaterialTheme
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
@@ -35,8 +43,16 @@ private val watchInk = Color(0xFFF8DEE5)
 @Composable
 fun WearForecastScreen(presentation: WearPresentation, changeUnit: () -> Unit) {
     val listState = rememberTransformingLazyColumnState()
+    var showAbout by rememberSaveable { mutableStateOf(false) }
+    // return from watch settings without closing the weather activity
+    BackHandler(enabled = showAbout) { showAbout = false }
     MaterialTheme {
         AppScaffold {
+            // keep settings and required attribution off the forecast list
+            if (showAbout) {
+                WearAboutScreen(presentation, changeUnit) { showAbout = false }
+                return@AppScaffold
+            }
             ScreenScaffold(scrollState = listState, contentPadding = PaddingValues(horizontal = 20.dp, vertical = 36.dp)) { padding ->
                 TransformingLazyColumn(
                     state = listState,
@@ -45,7 +61,17 @@ fun WearForecastScreen(presentation: WearPresentation, changeUnit: () -> Unit) {
                 ) {
                     item(key = "heading") {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
-                            Text("Forecast", color = watchInk, style = MaterialTheme.typography.titleMedium)
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                Text("Forecast", color = watchInk, style = MaterialTheme.typography.titleMedium, modifier = Modifier.align(Alignment.Center))
+                                IconButton(
+                                    onClick = { showAbout = true },
+                                    modifier = Modifier.align(Alignment.CenterEnd).size(40.dp)
+                                        .background(watchInk.copy(alpha = 0.12f), CircleShape)
+                                        .semantics { contentDescription = "About Weather" }
+                                ) {
+                                    Text("i", color = watchInk, style = MaterialTheme.typography.titleMedium)
+                                }
+                            }
                             Text(presentation.status, color = watchInk, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
                         }
                     }
@@ -57,17 +83,42 @@ fun WearForecastScreen(presentation: WearPresentation, changeUnit: () -> Unit) {
                     if (presentation.rows.isEmpty()) {
                         item(key = "unavailable") { WeatherForecastRow(presentation.tile) }
                     }
-                    item(key = "units") {
-                        TextButton(onClick = changeUnit, modifier = Modifier.fillMaxWidth()) {
-                            Text("Units: ${presentation.unit.symbol}", color = watchInk)
-                        }
-                    }
-                    item(key = "attribution") {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 16.dp)) {
-                            Text("Open-Meteo · CC BY 4.0", color = watchInk, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
-                            Text("creativecommons.org/licenses/by/4.0", color = watchInk, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
-                        }
-                    }
+                }
+            }
+        }
+    }
+}
+
+// retain watch-local preferences and discoverable data licensing away from the forecast
+@Composable
+private fun WearAboutScreen(presentation: WearPresentation, changeUnit: () -> Unit, close: () -> Unit) {
+    val listState = rememberTransformingLazyColumnState()
+    ScreenScaffold(scrollState = listState, contentPadding = PaddingValues(horizontal = 20.dp, vertical = 36.dp)) { padding ->
+        TransformingLazyColumn(
+            state = listState,
+            contentPadding = padding,
+            modifier = Modifier.fillMaxSize().background(watchBackground)
+        ) {
+            item(key = "about-heading") {
+                Text("About Weather", color = watchInk, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+            }
+            item(key = "units") {
+                TextButton(onClick = changeUnit, modifier = Modifier.fillMaxWidth()) {
+                    Text("Units: ${presentation.unit.symbol}", color = watchInk)
+                }
+            }
+            item(key = "attribution") {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                    Text("Weather data by Open-Meteo", color = watchInk, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
+                    Text("https://open-meteo.com", color = watchInk, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
+                    Text("CC BY 4.0", color = watchInk, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
+                    Text("https://creativecommons.org/licenses/by/4.0/", color = watchInk, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
+                    Text("Forecast values are selected and summarized by Ballydidean Weather.", color = watchInk, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
+                }
+            }
+            item(key = "back") {
+                TextButton(onClick = close, modifier = Modifier.fillMaxWidth()) {
+                    Text("Back to forecast", color = watchInk)
                 }
             }
         }
@@ -86,7 +137,7 @@ private fun WeatherForecastRow(row: WearForecastRow) {
             contentDescription = "${row.time}, ${row.temperature}, ${row.description}, ${row.status}"
         }
     ) {
-        Image(painterResource(row.artwork), contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.size(48.dp))
+        Image(painterResource(row.artwork), contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.size(96.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(row.time, color = ink, style = MaterialTheme.typography.labelSmall)
             Text(row.temperature, color = ink, style = MaterialTheme.typography.titleMedium)

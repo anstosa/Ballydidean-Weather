@@ -1,7 +1,13 @@
 package farm.ballydidean.weather.wear
 
 import android.os.Looper
+import androidx.wear.protolayout.DimensionBuilders.DpProp
 import androidx.wear.protolayout.DeviceParametersBuilders
+import androidx.wear.protolayout.LayoutElementBuilders.Box
+import androidx.wear.protolayout.LayoutElementBuilders.Column
+import androidx.wear.protolayout.LayoutElementBuilders.Image
+import androidx.wear.protolayout.LayoutElementBuilders.LayoutElement
+import androidx.wear.protolayout.LayoutElementBuilders.Row
 import androidx.wear.tiles.RequestBuilders.TileRequest
 import androidx.wear.tiles.testing.TestTileClient
 import androidx.work.testing.WorkManagerTestInitHelper
@@ -12,12 +18,14 @@ import farm.ballydidean.weather.wear.data.WearBoundaryPlanner
 import farm.ballydidean.weather.wear.data.WearPreferences
 import farm.ballydidean.weather.wear.data.WearStorage
 import farm.ballydidean.weather.wear.data.WearWorkScheduler
+import farm.ballydidean.weather.widget.TemperatureUnit
 import farm.ballydidean.weather.widget.WidgetForecastDecoder
 import java.time.Instant
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -58,6 +66,8 @@ class WearTileServiceTest {
     fun tileProtoKeepsForecastLaunchActionAcrossFallbackAndNumericEntries() {
         val bytes = resource("fixtures/adjusted-standard/snapshot.json")
         val snapshot = WidgetForecastDecoder.decode(bytes)
+        val numericPresentation = WearPresentation.create(snapshot, FIXTURE_NOW, TemperatureUnit.FAHRENHEIT)
+        val fallbackPresentation = WearPresentation.create(null, FIXTURE_NOW, TemperatureUnit.FAHRENHEIT)
         val storage = WearStorage(context)
         val identity = checkNotNull(storage.writeSnapshot(bytes))
         assertTrue(storage.writeAttempt(WearAttempt(snapshot.receivedAt, WearAttemptOutcome.SUCCESS, identity)))
@@ -72,6 +82,9 @@ class WearTileServiceTest {
             assertTrue(proto, proto.contains("forecast"))
             assertTrue(proto, proto.contains(context.packageName))
             assertTrue(proto, proto.contains(ForecastActivity::class.java.name))
+            assertFalse(proto, proto.contains(numericPresentation.tile.status))
+            assertFalse(proto, proto.contains(fallbackPresentation.tile.status))
+            assertTileImageSize(entry)
         }
 
         val numeric = entries.single { entry ->
@@ -82,6 +95,11 @@ class WearTileServiceTest {
         val validity = checkNotNull(numeric.validity)
         assertEquals(FIXTURE_NOW.toEpochMilli(), validity.startMillis)
         assertEquals(expectedBoundary.toEpochMilli(), validity.endMillis)
+        assertTrue(numeric.toString(), numeric.toString().contains(numericPresentation.tile.description))
+
+        // select the timeless fallback entry and retain its unavailable condition
+        val fallback = entries.single { entry -> (entry.validity?.endMillis ?: 0) == 0L }
+        assertTrue(fallback.toString(), fallback.toString().contains(fallbackPresentation.tile.description))
     }
 
     // make removal durable before a late first request can recreate ownership
@@ -111,6 +129,29 @@ class WearTileServiceTest {
             .setScreenShape(DeviceParametersBuilders.SCREEN_SHAPE_ROUND)
             .build()
         return TileRequest.Builder().setDeviceConfiguration(device).build()
+    }
+
+    // require the actual emitted image dimensions on every timeline layout
+    private fun assertTileImageSize(entry: androidx.wear.protolayout.TimelineBuilders.TimelineEntry) {
+        val root = checkNotNull(checkNotNull(entry.layout).root)
+        val images = findImages(root)
+        assertEquals("Tile layout should contain one weather image", 1, images.size)
+        val image = images.single()
+        assertTrue("Tile image width was not fixed dp", image.width is DpProp)
+        assertTrue("Tile image height was not fixed dp", image.height is DpProp)
+        assertEquals(WEATHER_IMAGE_SIZE_DP, (image.width as DpProp).value, 0f)
+        assertEquals(WEATHER_IMAGE_SIZE_DP, (image.height as DpProp).value, 0f)
+    }
+
+    // traverse the standard container elements emitted by material primarylayout
+    private fun findImages(element: LayoutElement): List<Image> {
+        return when (element) {
+            is Image -> listOf(element)
+            is Box -> element.contents.flatMap(::findImages)
+            is Column -> element.contents.flatMap(::findImages)
+            is Row -> element.contents.flatMap(::findImages)
+            else -> emptyList()
+        }
     }
 
     // wait only for the service-owned fifo callback to persist its lifecycle state
@@ -148,5 +189,6 @@ class WearTileServiceTest {
 
     companion object {
         private val FIXTURE_NOW = Instant.parse("2026-09-12T19:00:00Z")
+        private const val WEATHER_IMAGE_SIZE_DP = 96f
     }
 }

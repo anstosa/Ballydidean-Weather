@@ -15,7 +15,11 @@ is built and distributed as a separate watch AAB. Its Tile renders cached
 Ballydidean current-hour forecast semantics and keeps a bottom **Forecast**
 action available in every state. The watch forecast activity scrolls through
 the remaining hours before 20:00 and an explicit available/unavailable Overnight
-row, followed by visible Open-Meteo attribution. From 20:00 through 06:59 the
+row, without units or credits below the forecast. A visible header info button
+opens **About Weather** for watch-local units and Open-Meteo source/licensing
+information. Weather artwork is enlarged on both watch surfaces; the Tile omits
+the routine data-status line while retaining explicit unavailable conditions.
+From 20:00 through 06:59 the
 Tile and activity use the anchored Overnight summary; expired or incomplete
 data is labeled unavailable rather than invented.
 
@@ -23,7 +27,7 @@ The watch fetches the fixed public forecast endpoint directly over its available
 network. It does not require the phone, Data Layer, location, cookies, or login.
 Tile responses are cache-only; network and boundary refresh work is Wear-owned,
 coalesced, and canceled when the Tile is removed while last-good cache remains.
-Fahrenheit is the local default and the forecast activity can persist Celsius.
+Fahrenheit is the local default and About Weather can persist Celsius.
 
 Phone releases use immutable `android-vVERSION` tags and mobile `internal`.
 Wear releases use immutable `android-wear-vVERSION` tags and exact track
