@@ -242,12 +242,12 @@ class WearJourneyInstrumentationTest {
 
     // require every attribution field on About before returning to forecast
     private fun assertAboutAttributionVisible() {
-        assertTrue(touchScrollTo(By.text(ABOUT_PROVIDER)).visibleBounds.height() > 0)
-        assertTrue(touchScrollTo(By.text(ABOUT_PROVIDER_URL)).visibleBounds.height() > 0)
-        assertTrue(touchScrollTo(By.text(ABOUT_LICENSE)).visibleBounds.height() > 0)
-        assertTrue(touchScrollTo(By.text(ABOUT_LICENSE_URL)).visibleBounds.height() > 0)
-        assertTrue(touchScrollTo(By.text(ABOUT_NOTICE)).visibleBounds.height() > 0)
-        assertTrue(touchScrollTo(By.text(BACK_TO_FORECAST)).visibleBounds.height() > 0)
+        touchScrollToComposeText(ABOUT_PROVIDER)
+        touchScrollToComposeText(ABOUT_PROVIDER_URL)
+        touchScrollToComposeText(ABOUT_LICENSE)
+        touchScrollToComposeText(ABOUT_LICENSE_URL)
+        touchScrollToComposeText(ABOUT_NOTICE)
+        touchScrollToComposeText(BACK_TO_FORECAST)
     }
 
     // synchronize through compose and require the seeded current-hour row before gestures
@@ -277,48 +277,85 @@ class WearJourneyInstrumentationTest {
 
     // dispatch one matched action only after its stable center is safe
     private fun tapComposeAction(matcher: SemanticsMatcher, label: String, requireVerticalCenter: Boolean) {
-        val center = touchScrollToComposeAction(matcher, label, requireVerticalCenter)
+        val center = touchScrollToComposeNode(
+            matcher = matcher,
+            label = label,
+            requireVerticalCenter = requireVerticalCenter,
+            useUnmergedTree = false,
+            stopAtScrollEnd = false
+        )
         assertTrue("Compose action center was outside the safe watch viewport", isSafeTapCenter(center))
         assertTrue("Compose action tap was not injected", device.click(center.x.roundToInt(), center.y.roundToInt()))
     }
 
-    // perform bounded real touch gestures until the compose action has a stable safe center
-    private fun touchScrollToComposeAction(
+    // center one unmerged text node with real gestures before asserting readability
+    private fun touchScrollToComposeText(text: String) {
+        val matcher = hasText(text)
+        touchScrollToComposeNode(
+            matcher = matcher,
+            label = text,
+            requireVerticalCenter = true,
+            useUnmergedTree = true,
+            stopAtScrollEnd = true
+        )
+        compose.onNode(matcher, useUnmergedTree = true).assertIsDisplayed()
+        stage("about text visible: $text")
+    }
+
+    // perform bounded real touch gestures until one compose node has a stable safe center
+    private fun touchScrollToComposeNode(
         matcher: SemanticsMatcher,
         label: String,
-        requireVerticalCenter: Boolean
+        requireVerticalCenter: Boolean,
+        useUnmergedTree: Boolean,
+        stopAtScrollEnd: Boolean
     ): Offset {
+        var attempts = 0
         // bound gesture retries on both managed watch sizes
-        repeat(MAX_SCROLLS) {
+        while (attempts < MAX_SCROLLS) {
             settleForecastUi()
-            var measurement = measureComposeAction(matcher, requireVerticalCenter)
+            var measurement = measureComposeNode(matcher, requireVerticalCenter, useUnmergedTree)
             // recheck after settling so transforming-list motion cannot invalidate the tap
             if (measurement.ready) {
                 settleForecastUi()
-                measurement = measureComposeAction(matcher, requireVerticalCenter)
+                measurement = measureComposeNode(matcher, requireVerticalCenter, useUnmergedTree)
                 // stop only when visible nonempty bounds remain inside the round viewport
                 if (measurement.ready) {
                     return checkNotNull(measurement.center)
                 }
             }
+            // stop an absent ordered About field as soon as the physical list reaches its semantic end
+            if (stopAtScrollEnd && measurement.center == null) {
+                val range = forecastScrollRange()
+                // avoid repeating no-op forward swipes after the list reaches its maximum
+                if (range.first >= range.second - SCROLL_END_TOLERANCE) {
+                    break
+                }
+            }
             swipeTowardComposeAction(measurement.center)
+            attempts += 1
         }
         settleForecastUi()
-        val measurement = measureComposeAction(matcher, requireVerticalCenter)
-        assertTrue("Compose action $label was not visibly inside the safe watch viewport: $measurement", measurement.ready)
+        val measurement = measureComposeNode(matcher, requireVerticalCenter, useUnmergedTree)
+        assertTrue("Compose node $label was not visibly inside the safe watch viewport: $measurement", measurement.ready)
         return checkNotNull(measurement.center)
     }
 
-    // measure visibility and nonempty geometry together for one merged clickable action
-    private fun measureComposeAction(matcher: SemanticsMatcher, requireVerticalCenter: Boolean): ComposeActionMeasurement {
-        val bounds = compose.onAllNodes(matcher).fetchSemanticsNodes().singleOrNull()?.boundsInRoot
+    // measure visibility and nonempty geometry together in the requested semantics tree
+    private fun measureComposeNode(
+        matcher: SemanticsMatcher,
+        requireVerticalCenter: Boolean,
+        useUnmergedTree: Boolean
+    ): ComposeNodeMeasurement {
+        val bounds = compose.onAllNodes(matcher, useUnmergedTree = useUnmergedTree)
+            .fetchSemanticsNodes().singleOrNull()?.boundsInRoot
         val center = bounds?.center
         val nonemptyBounds = bounds != null && bounds.width > 0f && bounds.height > 0f
-        val displayed = bounds != null && compose.onNode(matcher).isDisplayed()
+        val displayed = bounds != null && compose.onNode(matcher, useUnmergedTree = useUnmergedTree).isDisplayed()
         val verticallyCentered = center != null && isTapVerticallyCentered(center)
         val ready = displayed && nonemptyBounds && center != null && isSafeTapCenter(center) &&
             (!requireVerticalCenter || verticallyCentered)
-        return ComposeActionMeasurement(center, displayed, nonemptyBounds, verticallyCentered, ready)
+        return ComposeNodeMeasurement(center, displayed, nonemptyBounds, verticallyCentered, ready)
     }
 
     // keep taps away from clipped corners and off-screen transforming-list centers
@@ -354,8 +391,8 @@ class WearJourneyInstrumentationTest {
         compose.waitForIdle()
     }
 
-    // retain action diagnostics without treating precomposed empty bounds as visible
-    private data class ComposeActionMeasurement(
+    // retain node diagnostics without treating precomposed empty bounds as visible
+    private data class ComposeNodeMeasurement(
         val center: Offset?,
         val displayed: Boolean,
         val nonemptyBounds: Boolean,
