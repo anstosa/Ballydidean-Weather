@@ -267,31 +267,35 @@ class WearJourneyInstrumentationTest {
 
     // dispatch one real screen tap at the displayed compose action center
     private fun tapComposeAction(text: String) {
-        tapComposeAction(hasText(text) and hasClickAction(), text)
+        tapComposeAction(hasText(text) and hasClickAction(), text, requireVerticalCenter = true)
     }
 
     // dispatch one real screen tap through a content-described header action
     private fun tapComposeDescriptionAction(description: String) {
-        tapComposeAction(hasContentDescription(description) and hasClickAction(), description)
+        tapComposeAction(hasContentDescription(description) and hasClickAction(), description, requireVerticalCenter = false)
     }
 
     // dispatch one matched action only after its stable center is safe
-    private fun tapComposeAction(matcher: SemanticsMatcher, label: String) {
-        val center = touchScrollToComposeAction(matcher, label)
+    private fun tapComposeAction(matcher: SemanticsMatcher, label: String, requireVerticalCenter: Boolean) {
+        val center = touchScrollToComposeAction(matcher, label, requireVerticalCenter)
         assertTrue("Compose action center was outside the safe watch viewport", isSafeTapCenter(center))
         assertTrue("Compose action tap was not injected", device.click(center.x.roundToInt(), center.y.roundToInt()))
     }
 
     // perform bounded real touch gestures until the compose action has a stable safe center
-    private fun touchScrollToComposeAction(matcher: SemanticsMatcher, label: String): Offset {
+    private fun touchScrollToComposeAction(
+        matcher: SemanticsMatcher,
+        label: String,
+        requireVerticalCenter: Boolean
+    ): Offset {
         // bound gesture retries on both managed watch sizes
         repeat(MAX_SCROLLS) {
             settleForecastUi()
-            var measurement = measureComposeAction(matcher)
+            var measurement = measureComposeAction(matcher, requireVerticalCenter)
             // recheck after settling so transforming-list motion cannot invalidate the tap
             if (measurement.ready) {
                 settleForecastUi()
-                measurement = measureComposeAction(matcher)
+                measurement = measureComposeAction(matcher, requireVerticalCenter)
                 // stop only when visible nonempty bounds remain inside the round viewport
                 if (measurement.ready) {
                     return checkNotNull(measurement.center)
@@ -300,19 +304,21 @@ class WearJourneyInstrumentationTest {
             swipeTowardComposeAction(measurement.center)
         }
         settleForecastUi()
-        val measurement = measureComposeAction(matcher)
+        val measurement = measureComposeAction(matcher, requireVerticalCenter)
         assertTrue("Compose action $label was not visibly inside the safe watch viewport: $measurement", measurement.ready)
         return checkNotNull(measurement.center)
     }
 
     // measure visibility and nonempty geometry together for one merged clickable action
-    private fun measureComposeAction(matcher: SemanticsMatcher): ComposeActionMeasurement {
+    private fun measureComposeAction(matcher: SemanticsMatcher, requireVerticalCenter: Boolean): ComposeActionMeasurement {
         val bounds = compose.onAllNodes(matcher).fetchSemanticsNodes().singleOrNull()?.boundsInRoot
         val center = bounds?.center
         val nonemptyBounds = bounds != null && bounds.width > 0f && bounds.height > 0f
         val displayed = bounds != null && compose.onNode(matcher).isDisplayed()
-        val ready = displayed && nonemptyBounds && center != null && isSafeTapCenter(center)
-        return ComposeActionMeasurement(center, displayed, nonemptyBounds, ready)
+        val verticallyCentered = center != null && isTapVerticallyCentered(center)
+        val ready = displayed && nonemptyBounds && center != null && isSafeTapCenter(center) &&
+            (!requireVerticalCenter || verticallyCentered)
+        return ComposeActionMeasurement(center, displayed, nonemptyBounds, verticallyCentered, ready)
     }
 
     // keep taps away from clipped corners and off-screen transforming-list centers
@@ -321,6 +327,12 @@ class WearJourneyInstrumentationTest {
         val radius = minOf(device.displayWidth, device.displayHeight) / 2f * SAFE_TAP_RADIUS_FRACTION
         val delta = center - screenCenter
         return delta.getDistanceSquared() <= radius * radius
+    }
+
+    // place transformed list buttons in a reliable central vertical hit band
+    private fun isTapVerticallyCentered(center: Offset): Boolean {
+        val height = device.displayHeight.toFloat()
+        return center.y >= height * TAP_VERTICAL_MIN_FRACTION && center.y <= height * TAP_VERTICAL_MAX_FRACTION
     }
 
     // move an absent target upward or correct a partially visible target in either direction
@@ -347,6 +359,7 @@ class WearJourneyInstrumentationTest {
         val center: Offset?,
         val displayed: Boolean,
         val nonemptyBounds: Boolean,
+        val verticallyCentered: Boolean,
         val ready: Boolean
     )
 
@@ -473,7 +486,7 @@ class WearJourneyInstrumentationTest {
         private const val FARM_STATUS = "Ballydidean Farm"
         private const val ABOUT_WEATHER = "About Weather"
         private const val ABOUT_PROVIDER = "Weather data by Open-Meteo"
-        private const val ABOUT_PROVIDER_URL = "https://open-meteo.com"
+        private const val ABOUT_PROVIDER_URL = "open-meteo.com"
         private const val ABOUT_LICENSE = "CC BY 4.0"
         private const val ABOUT_LICENSE_URL = "https://creativecommons.org/licenses/by/4.0/"
         private const val ABOUT_NOTICE = "Forecast values are selected and summarized by Ballydidean Weather."
@@ -487,6 +500,8 @@ class WearJourneyInstrumentationTest {
         private const val COLD_START_READINESS_MILLIS = 8_000L
         private const val SYSTEM_OVERLAY_POLL_MILLIS = 200L
         private const val SAFE_TAP_RADIUS_FRACTION = 0.82f
+        private const val TAP_VERTICAL_MIN_FRACTION = 0.35f
+        private const val TAP_VERTICAL_MAX_FRACTION = 0.65f
         private const val SCROLL_END_TOLERANCE = 0.5f
         private const val MAX_SCROLLS = 18
         private const val SWIPE_STEPS = 24

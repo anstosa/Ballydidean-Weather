@@ -3,6 +3,7 @@ package farm.ballydidean.weather.wear
 import androidx.wear.protolayout.ActionBuilders.AndroidActivity
 import androidx.wear.protolayout.ActionBuilders.LaunchAction
 import androidx.wear.protolayout.DimensionBuilders.dp
+import androidx.wear.protolayout.DimensionBuilders.expand
 import androidx.wear.protolayout.LayoutElementBuilders.Column
 import androidx.wear.protolayout.LayoutElementBuilders.LayoutElement
 import androidx.wear.protolayout.LayoutElementBuilders.Row
@@ -30,17 +31,21 @@ internal fun MaterialScope.weatherTileLayout(row: WearForecastRow, targetPackage
     ).build()
     return primaryLayout(
         titleSlot = { text(row.time.layoutString, typography = Typography.LABEL_SMALL) },
+        // reserve compact tile height by keeping conditions beside the artwork
         mainSlot = {
-            Column.Builder().addContent(
-                Row.Builder().addContent(
-                    protoLayoutScope.basicImage(
-                        resource = imageResource(androidImage = androidImageResource(row.artwork)),
-                        width = dp(96f),
-                        height = dp(96f),
-                        contentScaleMode = CONTENT_SCALE_MODE_FIT
-                    )
-                ).addContent(text(row.temperature.layoutString, typography = Typography.DISPLAY_SMALL)).build()
-            ).addContent(text(row.description.layoutString, typography = Typography.LABEL_SMALL, maxLines = 2)).build()
+            Row.Builder().setWidth(expand()).addContent(
+                protoLayoutScope.basicImage(
+                    resource = imageResource(androidImage = androidImageResource(row.artwork)),
+                    width = dp(96f),
+                    height = dp(96f),
+                    contentScaleMode = CONTENT_SCALE_MODE_FIT
+                )
+            ).addContent(
+                Column.Builder().setWidth(expand())
+                    .addContent(text(row.temperature.layoutString, typography = Typography.TITLE_LARGE))
+                    .addContent(text(row.description.layoutString, typography = Typography.LABEL_SMALL, maxLines = 3))
+                    .build()
+            ).build()
         },
         bottomSlot = { textEdgeButton(onClick = forecast) { text("Forecast".layoutString) } }
     )

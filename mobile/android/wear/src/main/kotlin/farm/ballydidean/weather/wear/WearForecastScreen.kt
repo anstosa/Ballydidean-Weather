@@ -22,6 +22,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -65,7 +66,7 @@ fun WearForecastScreen(presentation: WearPresentation, changeUnit: () -> Unit) {
                                 Text("Forecast", color = watchInk, style = MaterialTheme.typography.titleMedium, modifier = Modifier.align(Alignment.Center))
                                 IconButton(
                                     onClick = { showAbout = true },
-                                    modifier = Modifier.align(Alignment.CenterEnd).size(40.dp)
+                                    modifier = Modifier.align(Alignment.CenterEnd).padding(end = 4.dp).size(40.dp)
                                         .background(watchInk.copy(alpha = 0.12f), CircleShape)
                                         .semantics { contentDescription = "About Weather" }
                                 ) {
@@ -107,13 +108,17 @@ private fun WearAboutScreen(presentation: WearPresentation, changeUnit: () -> Un
                     Text("Units: ${presentation.unit.symbol}", color = watchInk)
                 }
             }
-            item(key = "attribution") {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                    Text("Weather data by Open-Meteo", color = watchInk, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
-                    Text("https://open-meteo.com", color = watchInk, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
-                    Text("CC BY 4.0", color = watchInk, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
-                    Text("https://creativecommons.org/licenses/by/4.0/", color = watchInk, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
-                    Text("Forecast values are selected and summarized by Ballydidean Weather.", color = watchInk, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
+            // keep each notice independently scrollable within the circular screen
+            listOf(
+                "Weather data by Open-Meteo",
+                "open-meteo.com",
+                "CC BY 4.0",
+                "https://creativecommons.org/licenses/by/4.0/",
+                "Forecast values are selected and summarized by Ballydidean Weather."
+            ).forEachIndexed { index, notice ->
+                item(key = "attribution-$index") {
+                    Text(notice, color = watchInk, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp))
                 }
             }
             item(key = "back") {
@@ -128,6 +133,8 @@ private fun WearAboutScreen(presentation: WearPresentation, changeUnit: () -> Un
 // keep supplied artwork unmodified and announce complete weather without duplicate icon labels
 @Composable
 private fun WeatherForecastRow(row: WearForecastRow) {
+    // enlarge compact artwork without squeezing words into an unreadable column
+    val artworkSize = if (LocalConfiguration.current.screenWidthDp < 224) 80.dp else 96.dp
     // preserve overnight contrast without tinting the artwork
     val ink = if (row.overnight) Color(0xFFDAEAF5) else watchInk
     Row(
@@ -137,7 +144,7 @@ private fun WeatherForecastRow(row: WearForecastRow) {
             contentDescription = "${row.time}, ${row.temperature}, ${row.description}, ${row.status}"
         }
     ) {
-        Image(painterResource(row.artwork), contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.size(96.dp))
+        Image(painterResource(row.artwork), contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.size(artworkSize))
         Column(modifier = Modifier.weight(1f)) {
             Text(row.time, color = ink, style = MaterialTheme.typography.labelSmall)
             Text(row.temperature, color = ink, style = MaterialTheme.typography.titleMedium)
