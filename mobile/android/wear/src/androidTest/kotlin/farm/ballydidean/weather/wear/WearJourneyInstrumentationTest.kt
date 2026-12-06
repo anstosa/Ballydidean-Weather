@@ -471,7 +471,8 @@ class WearJourneyInstrumentationTest {
             val width = device.displayWidth
             val height = device.displayHeight
             device.swipe(width / 2, height * 3 / 4, width / 2, height / 4, SWIPE_STEPS)
-            device.waitForIdle()
+            // synchronize compose before querying its accessibility tree again
+            settleForecastUi()
         }
         return checkNotNull(device.findObject(selector)) { "Unable to reach $selector after $MAX_SCROLLS touch gestures" }
     }
