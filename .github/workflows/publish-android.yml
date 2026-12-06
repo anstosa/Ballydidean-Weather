@@ -20,7 +20,7 @@ on:
         required: true
         type: string
       wear_mode:
-        description: Wear only; publish confirms no unrelated Console-ready changes
+        description: Wear only; publish defers review, publish-submit requests review; both confirm Console isolation
         required: true
         default: validate
         type: choice
@@ -28,6 +28,7 @@ on:
           - inspect
           - validate
           - publish
+          - publish-submit
 
 permissions:
   contents: read

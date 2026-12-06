@@ -13,6 +13,7 @@ const READBACK_EDIT = "readback-edit";
 const TRACK_PATH = `edits/${EDIT}/tracks/wear%3Ainternal`;
 const READBACK_TRACK_PATH = `edits/${READBACK_EDIT}/tracks/wear%3Ainternal`;
 const COMMIT_PATH = `edits/${EDIT}:commit?changesNotSentForReview=true&changesInReviewBehavior=ERROR_IF_IN_REVIEW`;
+const SUBMIT_COMMIT_PATH = `edits/${EDIT}:commit?changesInReviewBehavior=ERROR_IF_IN_REVIEW`;
 const bundle = Buffer.from("PK\u0003\u0004signed-wear-bundle", "binary");
 const screenshot = pngHeader(454, 454);
 
@@ -171,7 +172,7 @@ function playFixture(overrides = {}) {
       return { id: EDIT };
     }
     // commit only once after validation
-    if (path === COMMIT_PATH && method === "POST") {
+    if ((path === COMMIT_PATH || path === SUBMIT_COMMIT_PATH) && method === "POST") {
       // preserve ambiguous commit failures
       if (configuration.failCommit) {
         throw new Error("commit transport failed");
@@ -223,6 +224,8 @@ test("Wear publisher updates authenticated wear:internal in one verified edit", 
   assert.equal(receipt.track, TRACK);
   assert.equal(receipt.versionCode, VERSION_CODE);
   assert.equal(receipt.versionName, VERSION_NAME);
+  assert.equal(receipt.reviewSubmissionDeferred, true);
+  assert.equal(receipt.reviewSubmissionRequested, undefined);
   const trackProbe = callsFor(fixture.calls, TRACK_PATH, "GET")[0];
   assert.equal(trackProbe.options.allowNotFound, true);
 
@@ -248,6 +251,18 @@ test("Wear publisher updates authenticated wear:internal in one verified edit", 
   assert.equal(callsFor(fixture.calls, `edits/${EDIT}`, "DELETE").length, 0);
   assert.equal(fixture.calls.some((call) => /(?:^|\/)(?:internal|production|tracks\/create)(?:$|\?)/u.test(call.path)), false);
   assert.equal(fixture.calls.some((call) => call.path.includes("wear%3Aqa")), false);
+});
+
+// submit review only through the separate explicit commit path
+test("Wear publisher explicitly submits one committed internal release for review", async () => {
+  const fixture = playFixture({ trackExists: true });
+  const receipt = await publish(fixture.client, { submitForReview: true });
+  assert.equal(receipt.committed, true);
+  assert.equal(receipt.reviewSubmissionDeferred, false);
+  assert.equal(receipt.reviewSubmissionRequested, true);
+  assert.equal(callsFor(fixture.calls, SUBMIT_COMMIT_PATH, "POST").length, 1);
+  assert.equal(callsFor(fixture.calls, COMMIT_PATH, "POST").length, 0);
+  assert.equal(fixture.calls.filter((call) => call.path.includes(":commit")).length, 1);
 });
 
 test("Wear publisher validates and abandons the edit by default", async () => {
@@ -284,7 +299,9 @@ test("Wear publisher rejects invalid inputs before creating an edit", async () =
     { versionName: "v0.2.0" },
     { bundle: Buffer.from("not-a-zip") },
     { screenshot: pngHeader(383, 383) },
-    { screenshot: pngHeader(454, 400) }
+    { screenshot: pngHeader(454, 400) },
+    { commit: false, submitForReview: true },
+    { submitForReview: "true" }
   ];
   // reject every malformed boundary before external mutation
   for (const override of invalid) {
@@ -369,6 +386,18 @@ test("Wear publisher does not retry an ambiguous commit", async () => {
   assert.equal(callsFor(fixture.calls, COMMIT_PATH, "POST").length, 1);
   assert.equal(callsFor(fixture.calls, `edits/${EDIT}`, "DELETE").length, 1);
   assert.equal(callsFor(fixture.calls, "edits", "POST").length, 1);
+});
+
+// never weaken flags or retry after an ambiguous review-submitting commit
+test("Wear publisher does not fall back after an ambiguous review-submitting commit", async () => {
+  const fixture = playFixture({ failCommit: true });
+  await assert.rejects(
+    publish(fixture.client, { submitForReview: true }),
+    /commit transport failed/u
+  );
+  assert.equal(callsFor(fixture.calls, SUBMIT_COMMIT_PATH, "POST").length, 1);
+  assert.equal(callsFor(fixture.calls, COMMIT_PATH, "POST").length, 0);
+  assert.equal(fixture.calls.filter((call) => call.path.includes(":commit")).length, 1);
 });
 
 test("Wear publisher requires post-commit readback and cleans its readback edit", async () => {

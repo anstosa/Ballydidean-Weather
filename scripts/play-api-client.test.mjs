@@ -225,3 +225,29 @@ test("Play client rejects malformed success documents", async () => {
     (error) => error instanceof PlayApiError && error.reason === "MALFORMED_RESPONSE"
   );
 });
+
+// retain useful commit-mode classifications without leaking arbitrary response text
+test("Play client classifies known review rejections without exposing private messages", async () => {
+  const { account } = accountFixture();
+  const privateText = "private-console-details";
+  const responses = [
+    jsonResponse({ access_token: "classification-token" }),
+    jsonResponse({ error: { status: "INVALID_ARGUMENT", message: `Changes are sent for review automatically. The query parameter changesNotSentForReview must not be set. ${privateText}` } }, 400),
+    jsonResponse({ error: { status: "INVALID_ARGUMENT", message: `Changes are already in review. ${privateText}` } }, 400),
+    jsonResponse({ error: { status: "INVALID_ARGUMENT", message: privateText } }, 400)
+  ];
+  const client = await createPlayClient(account, {
+    // return only the scheduled OAuth and bounded error fixtures
+    fetchImpl: async () => responses.shift()
+  });
+  // unknown messages remain redacted rather than becoming new diagnostic fields
+  for (const reason of ["REVIEW_DEFERRAL_NOT_ALLOWED", "CHANGES_ALREADY_IN_REVIEW", undefined]) {
+    await assert.rejects(client.request("edits/fixture:commit", { method: "POST" }), (error) => {
+      assert.equal(error.reason, reason);
+      assert.equal(error.googleStatus, "INVALID_ARGUMENT");
+      assert.ok(!error.message.includes(privateText));
+      assert.ok(!JSON.stringify(error).includes(privateText));
+      return true;
+    });
+  }
+});

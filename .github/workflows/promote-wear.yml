@@ -1,0 +1,81 @@
+name: Promote Wear to production
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_run_id:
+        description: Successful main Android publisher run containing this Wear build
+        required: true
+        type: string
+      version_code:
+        description: Exact completed Wear internal build to promote
+        required: true
+        type: string
+      version_name:
+        description: Exact version name of the Wear internal build
+        required: true
+        type: string
+      console_confirmed:
+        description: No unrelated pending Console changes and nobody editing concurrently
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: android-internal-release
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Promote verified Wear internal build and request production review
+    if: github.ref == 'refs/heads/main' && inputs.console_confirmed
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out exact promotion commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - name: Verify promotion contracts without Play credentials
+        run: |
+          node --test scripts/play-api-client.test.mjs scripts/play-wear-promotion-source.test.mjs scripts/play-wear-promote.test.mjs
+          node --check mobile/android/scripts/play-wear-promotion-source.mjs
+          node --check mobile/android/scripts/play-wear-promote.mjs
+      - name: Require successful exact promotion commit Check
+        env:
+          CI_CHECK_MODE: release
+          CI_SHA: ${{ github.sha }}
+          CI_REPOSITORY_ID: ${{ github.repository_id }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/await-check.mjs
+      - name: Verify retained Wear build provenance
+        id: source
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+          VERSION_CODE: ${{ inputs.version_code }}
+          VERSION_NAME: ${{ inputs.version_name }}
+        run: node mobile/android/scripts/play-wear-promotion-source.mjs
+      - name: Require successful exact source commit Check
+        env:
+          CI_CHECK_MODE: release
+          CI_SHA: ${{ steps.source.outputs.source_sha }}
+          CI_REPOSITORY_ID: ${{ github.repository_id }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/await-check.mjs
+      - name: Promote exact Wear build and verify production readback
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          PLAY_CONSOLE_CONFIRMED: ${{ inputs.console_confirmed }}
+          VERSION_CODE: ${{ inputs.version_code }}
+          VERSION_NAME: ${{ inputs.version_name }}
+        run: node mobile/android/scripts/play-wear-promote.mjs

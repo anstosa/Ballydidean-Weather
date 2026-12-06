@@ -402,6 +402,7 @@ test("Android workflow targets only Weather internal testing after artifact veri
   assert.match(workflow, /packageName: farm\.ballydidean\.weather/u);
   assert.match(workflow, /track: internal/u);
   assert.match(workflow, /wear_mode:[\s\S]*default: validate/u);
+  assert.match(workflow, /- publish\n          - publish-submit/u);
   assert.match(workflow, /WEAR_PUBLISH_MODE: \$\{\{ inputs\.wear_mode \|\| 'validate' \}\}/u);
   assert.match(workflow, /run: node mobile\/android\/scripts\/play-wear-publish\.mjs/u);
   const client = await readFile(new URL("../mobile/android/scripts/play-api-client.mjs", import.meta.url), "utf8");

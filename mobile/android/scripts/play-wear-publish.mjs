@@ -152,10 +152,23 @@ async function highestUploadedCode(client, root) {
 }
 
 // update only the catalogued wear internal track within one validated transaction
-export async function publishWearRelease({ client, versionCode, versionName, bundle, screenshot, commit = false, onEvent = () => {} }) {
+export async function publishWearRelease({
+  client,
+  versionCode,
+  versionName,
+  bundle,
+  screenshot,
+  commit = false,
+  submitForReview = false,
+  onEvent = () => {}
+}) {
   // publication requires a deliberate operator decision about console-ready changes
   if (typeof commit !== "boolean") {
     throw new Error("Wear commit confirmation must be a boolean");
+  }
+  // review submission requires a separate explicit boolean and a committed edit
+  if (typeof submitForReview !== "boolean" || (submitForReview && !commit)) {
+    throw new Error("Wear review submission requires an explicit committed release");
   }
   const bytes = validateRelease({ versionCode, versionName, bundle, screenshot });
   const root = editPath(await client.request("edits", { method: "POST", body: {} }));
@@ -202,8 +215,12 @@ export async function publishWearRelease({ client, versionCode, versionName, bun
     }
     stage = "commit";
     onEvent({ stage });
-    // retain conservative review flags after explicit console-scope confirmation
-    await client.request(`${root}:commit?changesNotSentForReview=true&changesInReviewBehavior=ERROR_IF_IN_REVIEW`, { method: "POST" });
+    // select the one deliberate review behavior before the commit request
+    const commitQuery = submitForReview
+      ? "changesInReviewBehavior=ERROR_IF_IN_REVIEW"
+      : "changesNotSentForReview=true&changesInReviewBehavior=ERROR_IF_IN_REVIEW";
+    // submit only on the explicit path and never retry with different flags
+    await client.request(`${root}:commit?${commitQuery}`, { method: "POST" });
     committed = true;
     stage = "readback";
     onEvent({ stage });
@@ -214,7 +231,20 @@ export async function publishWearRelease({ client, versionCode, versionName, bun
       // close the separate readback edit after the committed edit has been consumed
       await client.request(readback, { method: "DELETE" });
     }
-    return { packageName, track, versionCode, versionName, status: "completed", screenshotUploads, committed: true, reviewSubmissionDeferred: true };
+    // distinguish deliberate review submission from the legacy deferred path
+    const review = submitForReview
+      ? { reviewSubmissionDeferred: false, reviewSubmissionRequested: true }
+      : { reviewSubmissionDeferred: true };
+    return {
+      packageName,
+      track,
+      versionCode,
+      versionName,
+      status: "completed",
+      screenshotUploads,
+      committed: true,
+      ...review
+    };
   } catch (error) {
     failure = new Error(`Wear publication failed at ${stage}${committed ? " after commit; do not reuse this version code" : "; do not retry an attempted upload with this version code"}: ${error.message}`);
     throw failure;
@@ -260,8 +290,8 @@ async function main() {
   }
   const mode = process.env.WEAR_PUBLISH_MODE ?? "validate";
   // require an explicit mode rather than silently committing an experiment
-  if (mode !== "validate" && mode !== "publish") {
-    throw new Error("WEAR_PUBLISH_MODE must be validate or publish");
+  if (mode !== "validate" && mode !== "publish" && mode !== "publish-submit") {
+    throw new Error("WEAR_PUBLISH_MODE must be validate, publish or publish-submit");
   }
   const versionCode = version(process.env.VERSION_CODE);
   const versionName = process.env.VERSION_NAME;
@@ -276,7 +306,13 @@ async function main() {
   }
   const client = await createPlayClient(account);
   const receipt = await publishWearRelease({
-    client, versionCode, versionName, bundle, screenshot, commit: mode === "publish",
+    client,
+    versionCode,
+    versionName,
+    bundle,
+    screenshot,
+    commit: mode !== "validate",
+    submitForReview: mode === "publish-submit",
     // log bounded stage evidence without private edit identities or api bodies
     onEvent: (event) => process.stdout.write(`${JSON.stringify(event)}\n`)
   });

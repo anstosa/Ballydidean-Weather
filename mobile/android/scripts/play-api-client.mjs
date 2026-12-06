@@ -43,6 +43,19 @@ function boundedIdentifier(value) {
   return typeof value === "string" && safeIdentifier.test(value) ? value : undefined;
 }
 
+// classify known commit-mode rejections without retaining arbitrary google messages
+function commitMessageReason(message) {
+  // disclose only fixed diagnostic codes for recognized public parameter errors
+  if (typeof message === "string" && /changesNotSentForReview.*must not be set/iu.test(message)) {
+    return "REVIEW_DEFERRAL_NOT_ALLOWED";
+  }
+  // retain an actionable active-review boundary without exposing the response text
+  if (typeof message === "string" && /changes (?:are )?already in review/iu.test(message)) {
+    return "CHANGES_ALREADY_IN_REVIEW";
+  }
+  return undefined;
+}
+
 // extract only documented non-secret google error classifications
 function safeGoogleFields(document) {
   const error = document && typeof document === "object" ? document.error : undefined;
@@ -52,7 +65,7 @@ function safeGoogleFields(document) {
     typeof detail["@type"] === "string" && detail["@type"].endsWith("ErrorInfo"));
   return {
     googleStatus: boundedIdentifier(error?.status),
-    reason: boundedIdentifier(info?.reason) ?? boundedIdentifier(legacy[0]?.reason),
+    reason: boundedIdentifier(info?.reason) ?? boundedIdentifier(legacy[0]?.reason) ?? commitMessageReason(error?.message),
     domain: boundedIdentifier(info?.domain) ?? boundedIdentifier(legacy[0]?.domain),
     method: boundedIdentifier(info?.metadata?.method)
   };

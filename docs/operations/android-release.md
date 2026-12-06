@@ -8,7 +8,9 @@ form factor's AAB to Google Play internal testing with status `completed`.
 Phone releases use the mobile `internal` track. Wear OS releases use the
 dedicated form-factor track `wear:internal`; they never fall back to the phone track.
 
-It does not publish to production, submit iOS builds, or deploy the website.
+The internal workflow does not publish to production, submit iOS builds or deploy
+the website. A separate guarded Wear production-promotion workflow is described
+below.
 Weather is a native hosted shell, not Capacitor: no Ferry web build, Auth0,
 Firebase, Sentry, Capgo, Yarn, or Ferry package identifiers are copied. Hosted
 web UI releases use [service-worker OTA](android-ota-updates.md); native APK
@@ -177,13 +179,18 @@ potentially consumed even when the edit was discarded. Use a fresh workflow
 run/code for the next attempt, never a rerun of an attempted publisher upload.
 
 To commit, dispatch the reviewed exact commit with `form_factor: wear`, the
-explicit version name and `wear_mode: publish`. Selecting publish confirms
+explicit version name and `wear_mode: publish` (defer review) or
+`wear_mode: publish-submit` (request review). Selecting either publishing mode confirms
 that Publishing overview has no unrelated Console-ready changes and nobody
 is editing the Console concurrently. Google warns that an API commit can send
-all ready changes for review. The conservative commit flags are
+all ready changes for review. The legacy deferred mode sets
 `changesNotSentForReview=true` and
 `changesInReviewBehavior=ERROR_IF_IN_REVIEW`; neither proves isolation from
-unrelated ready changes. The publisher never retries with weaker flags. After
+unrelated ready changes. The `publish-submit` mode instead omits
+`changesNotSentForReview` and retains
+`changesInReviewBehavior=ERROR_IF_IN_REVIEW`, explicitly requesting normal review
+submission. It is chosen before upload, never as a fallback after rejection.
+The publisher never retries with weaker flags. After
 commit it opens a fresh readback edit, verifies the completed exact Wear code,
 and deletes that readback edit. This proves committed track state, not that
 Google has made the release available to testers; verify that separately.
@@ -220,6 +227,78 @@ uses the private JSON path instead of creating a credential file in the checkout
 Release jobs disable Gradle's
 configuration cache and never archive keys, credential properties, or Gradle
 state. Ordinary builds without these environment variables remain unsigned.
+
+### Explicit review submission after the deferred-commit rejection
+
+The first post-review publication attempt used build **262850168**. Google
+accepted its signed bundle, track update and validation, but rejected the
+commit with HTTP 400 `INVALID_ARGUMENT`. Its edit was abandoned; do not reuse
+that attempted-upload code or claim it was published. The previous client
+retained no detailed message, so the exact rejection cause is unproven.
+
+Google documents `changesNotSentForReview` for the rejection/manual-submission
+case, rather than as a general isolation guarantee. The explicit
+`publish-submit` mode preselects normal submission without that parameter while
+retaining the active-review guard. It requires the same confirmed Console
+isolation. Known review-parameter errors now map to fixed diagnostic codes;
+arbitrary Google response messages, edit IDs and credential data remain redacted.
+No failed edit is retried using alternate flags. See
+[commit modes](https://developers.google.com/android-publisher/api-ref/rest/v3/edits/commit).
+
+## Promote a verified Wear build to production
+
+The separate **Promote Wear to production** workflow at
+`.github/workflows/promote-wear.yml` promotes an already committed, completed
+`wear:internal` bundle to the existing authenticated **`wear:production`** track.
+It does not rebuild, re-upload, allocate a version code, change phone tracks,
+replace listing assets or create tracks. The original internal publisher remains
+internal-only and defaults to validation.
+
+Immediately before dispatch, confirm Publishing overview has no unrelated
+pending changes and nobody is editing this app concurrently. The manual
+`console_confirmed` input defaults to false; setting it is an explicit assertion
+of that checked state, not an API guarantee. Google can include Console-ready
+changes in any edit commit. Do not run promotion concurrently with Console work.
+
+Use the successful **main** Android publisher run ID and the exact Wear version
+name/code recorded in its committed receipt. Validation-only runs do not create
+a promotable internal release; never reuse their attempted upload codes. For example:
+
+```bash
+gh workflow run promote-wear.yml --ref main \
+  -f release_run_id=SUCCESSFUL_PUBLISHER_RUN \
+  -f version_code=EXACT_INTERNAL_CODE -f version_name=EXACT_VERSION \
+  -f console_confirmed=true
+```
+
+The workflow tests its request contracts before granting the Play credential,
+requires a successful exact-commit Check for both promotion tooling and source
+build, and verifies that the successful same-repository main publisher run
+retains the matching non-expired Wear artifact and SHA-256 digest. It then
+requires the exact completed internal release and uploaded bundle, rejects a
+missing production track, draft/in-progress production releases and equal or
+newer production codes, and updates **only** `wear:production`.
+
+After same-edit readback and validation, it commits once with
+`changesInReviewBehavior=ERROR_IF_IN_REVIEW` and omits
+`changesNotSentForReview`, explicitly requesting normal review and
+refusing to alter an active review. Rejections never trigger weaker flags or a
+commit retry. A separate readback edit checks the exact production release and
+that every other track is unchanged; that edit is deleted. A post-commit
+readback failure is reported as such, not as proof that nothing was committed.
+Inspect Play before any subsequent mutation when the result is uncertain.
+
+The receipt distinguishes committed track state from public availability.
+The non-edit release-lifecycle endpoint is checked separately when available;
+only `RELEASE_LIFECYCLE_STATE_PUBLISHED` verifies availability on that track.
+`IN_REVIEW`, `NOT_SENT_FOR_REVIEW`, `NOT_APPROVED` or
+`APPROVED_NOT_PUBLISHED` require the corresponding Google review or Publishing
+overview action and are not a live rollout. A missing/unsupported lifecycle
+endpoint does not erase a successful commit, but leaves availability unverified.
+The first Wear production release has no staged percentage and becomes
+available in its selected countries after approval and any managed-publishing
+hold is released. See [release lifecycle](https://developers.google.com/android-publisher/api-ref/rest/v3/applications.tracks.releases)
+and [production rollout](https://support.google.com/googleplay/android-developer/answer/9859348).
 
 ## Local verification without publishing
 
