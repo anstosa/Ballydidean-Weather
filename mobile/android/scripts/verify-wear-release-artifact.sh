@@ -19,11 +19,11 @@ trap 'rm -rf "${TEMP_DIR}"; rm -f "${STRINGS_FILE}"' EXIT
 unzip -q "${APK}" -d "${TEMP_DIR}"
 find "${TEMP_DIR}" -type f -exec strings {} + >"${STRINGS_FILE}"
 
-# reject debug fixture controls and non-production origins
+# reject debug preview, clock, fixture controls, and non-production origins
 if grep -E -q \
-  'Fixture|SET_FIXTURE|SEED_PERSISTENCE|VERIFY_PERSISTENCE|127\.0\.0\.1|10\.0\.2\.2|localhost|Weather Native (Fixture|HTTPS)|native_fixture_ca|untrustedFixture|fixtureOrigin|fixtureUsername|fixturePassword|onReceivedSslError.*proceed' \
+  'TilePreviewActivity|weather-wear-debug|Fixture|SET_FIXTURE|SEED_PERSISTENCE|VERIFY_PERSISTENCE|127\.0\.0\.1|10\.0\.2\.2|localhost|Weather Native (Fixture|HTTPS)|native_fixture_ca|untrustedFixture|fixtureOrigin|fixtureUsername|fixturePassword|onReceivedSslError.*proceed' \
   "${STRINGS_FILE}"; then
-  printf 'Wear release artifact contains a forbidden fixture control, origin, or tls bypass\n' >&2
+  printf 'Wear release artifact contains a forbidden debug control, fixture control, origin, or tls bypass\n' >&2
   exit 1
 fi
 
@@ -88,9 +88,9 @@ if application is None or application.get(f"{android}usesCleartextTraffic") != "
     raise SystemExit("Wear release manifest does not explicitly deny cleartext traffic")
 PY
 
-# keep phone UI, app widgets, location, and data-layer dependencies out of wear
-if grep -E -q 'MainActivity|WidgetConfigurationActivity|WeatherWidgetProvider|APPWIDGET|BIND_APPWIDGET|ACCESS_(FINE|COARSE|BACKGROUND)_LOCATION|com\.google\.android\.gms\.wearable' <<<"${MANIFEST}"; then
-  printf 'Wear release manifest contains a phone, app-widget, location, or data-layer capability\n' >&2
+# keep preview, phone UI, app widgets, location, and data-layer dependencies out of wear
+if grep -E -q 'TilePreviewActivity|MainActivity|WidgetConfigurationActivity|WeatherWidgetProvider|APPWIDGET|BIND_APPWIDGET|ACCESS_(FINE|COARSE|BACKGROUND)_LOCATION|com\.google\.android\.gms\.wearable' <<<"${MANIFEST}"; then
+  printf 'Wear release manifest contains a preview, phone, app-widget, location, or data-layer capability\n' >&2
   exit 1
 fi
 

@@ -10,12 +10,18 @@ import androidx.wear.protolayout.LayoutElementBuilders.LayoutElement
 import androidx.wear.protolayout.LayoutElementBuilders.Row
 import androidx.wear.tiles.RequestBuilders.TileRequest
 import androidx.wear.tiles.testing.TestTileClient
+import androidx.work.ListenableWorker
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.testing.TestWorkerBuilder
 import androidx.work.testing.WorkManagerTestInitHelper
+import androidx.work.workDataOf
 import com.google.common.util.concurrent.ListenableFuture
 import farm.ballydidean.weather.wear.data.WearAttempt
 import farm.ballydidean.weather.wear.data.WearAttemptOutcome
 import farm.ballydidean.weather.wear.data.WearBoundaryPlanner
 import farm.ballydidean.weather.wear.data.WearPreferences
+import farm.ballydidean.weather.wear.data.WearRefreshWorker
 import farm.ballydidean.weather.wear.data.WearStorage
 import farm.ballydidean.weather.wear.data.WearWorkScheduler
 import farm.ballydidean.weather.widget.TemperatureUnit
@@ -71,7 +77,7 @@ class WearTileServiceTest {
         val storage = WearStorage(context)
         val identity = checkNotNull(storage.writeSnapshot(bytes))
         assertTrue(storage.writeAttempt(WearAttempt(snapshot.receivedAt, WearAttemptOutcome.SUCCESS, identity)))
-        WearPreferences.setTileLifecycle(context, WearPreferences.TileLifecycle.REMOVED)
+        WearPreferences.setTileLifecycle(context, WearPreferences.TileLifecycle.ACTIVE)
 
         val tile = awaitFuture(client().requestTile(tileRequest()))
         val entries = checkNotNull(tile.tileTimeline).timelineEntries
@@ -102,15 +108,58 @@ class WearTileServiceTest {
         assertTrue(fallback.toString(), fallback.toString().contains(fallbackPresentation.tile.description))
     }
 
+    // activate and schedule tile ownership only for the initial unknown request
+    @Test
+    fun firstUnknownRequestSchedulesTileWorkOnlyOnce() {
+        assertEquals(WearPreferences.TileLifecycle.UNKNOWN, WearPreferences.tileLifecycle(context))
+
+        WearWorkScheduler.firstRequest(context)
+
+        assertEquals(WearPreferences.TileLifecycle.ACTIVE, WearPreferences.tileLifecycle(context))
+        val initialWork = tileWorkIdentities()
+        assertEquals(1, initialWork.getValue(WearWorkScheduler.IMMEDIATE_WORK).size)
+        assertEquals(1, initialWork.getValue(WearWorkScheduler.PERIODIC_WORK).size)
+        assertTrue(initialWork.getValue(WearWorkScheduler.BOUNDARY_WORK).isEmpty())
+
+        WearWorkScheduler.firstRequest(context)
+
+        assertEquals(initialWork, tileWorkIdentities())
+    }
+
+    // prevent a worker repaint and subsequent renders from recreating active work
+    @Test
+    fun activeWorkerRepaintAndTileResponsesDoNotRescheduleWork() {
+        val bytes = resource("fixtures/adjusted-standard/snapshot.json")
+        val snapshot = WidgetForecastDecoder.decode(bytes)
+        assertTrue(WearStorage(context).writeSnapshot(bytes) != null)
+        WearWorkScheduler.tileAdded(context)
+        val worker = TestWorkerBuilder.from(context, WearRefreshWorker::class.java, executor)
+            .setInputData(workDataOf(WearRefreshWorker.REQUIRE_ACTIVE_TILE to true))
+            .build()
+        assertEquals(ListenableWorker.Result.success(), worker.doWork())
+        WearWorkScheduler.scheduleBoundary(context, snapshot, FIXTURE_NOW)
+        val initialWork = tileWorkIdentities()
+        assertEquals(1, initialWork.getValue(WearWorkScheduler.BOUNDARY_WORK).count { !it.third.isFinished })
+
+        awaitFuture(client().requestTile(tileRequest()))
+        awaitFuture(client().requestTile(tileRequest()))
+        WearWorkScheduler.firstRequest(context)
+        WearWorkScheduler.firstRequest(context)
+
+        assertEquals(initialWork, tileWorkIdentities())
+    }
+
     // make removal durable before a late first request can recreate ownership
     @Test
     fun removalCallbackPersistsTombstoneAndGuardsLateRequests() {
+        assertEquals(WearPreferences.TileLifecycle.UNKNOWN, WearPreferences.tileLifecycle(context))
         val client = client()
         awaitFuture(client.sendOnTileRemovedEvent())
         awaitLifecycle(WearPreferences.TileLifecycle.REMOVED)
         WearWorkScheduler.firstRequest(context)
         assertEquals(WearPreferences.TileLifecycle.REMOVED, WearPreferences.tileLifecycle(context))
         assertTrue(!WearPreferences.tileActive(context))
+        assertTrue(tileWorkIdentities().values.all(List<*>::isEmpty))
     }
 
     // construct one supported robolectric tile client around the real service
@@ -165,6 +214,21 @@ class WearTileServiceTest {
             Thread.sleep(10)
         }
         assertEquals(expected, WearPreferences.tileLifecycle(context))
+    }
+
+    // snapshot persisted work identity and generation behind workmanager query barriers
+    private fun tileWorkIdentities(): Map<String, List<Triple<String, Int, WorkInfo.State>>> {
+        val manager = WorkManager.getInstance(context)
+        val names = listOf(
+            WearWorkScheduler.IMMEDIATE_WORK,
+            WearWorkScheduler.PERIODIC_WORK,
+            WearWorkScheduler.BOUNDARY_WORK
+        )
+        return names.associateWith { name ->
+            manager.getWorkInfosForUniqueWork(name).get(5, TimeUnit.SECONDS)
+                .map { work -> Triple(work.id.toString(), work.generation, work.state) }
+                .sortedBy { identity -> identity.first }
+        }
     }
 
     // advance robolectric's service binder queue while awaiting one client result

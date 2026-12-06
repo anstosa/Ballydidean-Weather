@@ -74,12 +74,6 @@ class ForecastActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    // recompute display values from exact-bound cache evidence and the current clock
-    private fun loadPresentation(): WearPresentation {
-        val state = WearRepository(applicationContext).readState()
-        return WearPresentation.create(state.snapshot, WearClock.now(applicationContext), WearPreferences.unit(applicationContext), state.evidence)
-    }
-
     // persist the watch-local unit and repaint both watch surfaces
     private fun changeUnit() {
         scope.launch {
@@ -87,7 +81,9 @@ class ForecastActivity : ComponentActivity() {
                 val unit = WearPreferences.unit(applicationContext)
                 val next = if (unit == TemperatureUnit.FAHRENHEIT) TemperatureUnit.CELSIUS else TemperatureUnit.FAHRENHEIT
                 WearPreferences.setUnit(applicationContext, next)
-                loadPresentation()
+                // recompute from exact-bound cache evidence after persisting the new unit
+                val state = WearRepository(applicationContext).readState()
+                WearPresentation.create(state.snapshot, WearClock.now(applicationContext), WearPreferences.unit(applicationContext), state.evidence)
             }
         }
     }

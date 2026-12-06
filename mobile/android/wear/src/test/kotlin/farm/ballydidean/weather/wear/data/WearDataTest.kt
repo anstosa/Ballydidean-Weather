@@ -319,15 +319,6 @@ class WearDataTest {
         assertEquals(newer, storage.readAttempt())
     }
 
-    @Test
-    // prevent a late first request from undoing explicit tile removal
-    fun removalTombstoneRemainsDistinctFromInitialUnknownState() {
-        assertEquals(WearPreferences.TileLifecycle.UNKNOWN, WearPreferences.tileLifecycle(context))
-        WearPreferences.setTileLifecycle(context, WearPreferences.TileLifecycle.REMOVED)
-        assertFalse(WearPreferences.tileActive(context))
-        assertEquals(WearPreferences.TileLifecycle.REMOVED, WearPreferences.tileLifecycle(context))
-    }
-
     // load one canonical shared forecast fixture
     private fun resource(path: String): ByteArray {
         return checkNotNull(javaClass.classLoader?.getResourceAsStream(path)) { "missing resource $path" }

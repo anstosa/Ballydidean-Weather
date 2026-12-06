@@ -21,18 +21,9 @@ sealed interface WearFetchResult {
     ) : WearFetchResult
 }
 
-internal fun interface WearConnectionFactory {
-    // open one connection for the fixed public endpoint
-    fun open(url: URL): HttpURLConnection
-}
-
 class WearForecastClient internal constructor(
     private val endpoint: String = ENDPOINT,
     private val deadlineMillis: Long = TOTAL_DEADLINE_MS,
-    private val connectionFactory: WearConnectionFactory = WearConnectionFactory { url ->
-        // use the platform transport without cookies or redirects
-        url.openConnection() as HttpURLConnection
-    },
     private val blockingFetch: (() -> WearFetchResult)? = null
 ) {
     // fetch and validate one public forecast within the total deadline
@@ -63,7 +54,7 @@ class WearForecastClient internal constructor(
     private fun performFetch(activeConnection: AtomicReference<HttpURLConnection?>): WearFetchResult {
         val startedAt = System.nanoTime()
         val connection = try {
-            connectionFactory.open(URL(endpoint))
+            URL(endpoint).openConnection() as HttpURLConnection
         } catch (_: IOException) {
             return WearFetchResult.Failure(WearAttemptOutcome.NETWORK, retry = true)
         }

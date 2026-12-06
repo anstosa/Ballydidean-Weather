@@ -311,10 +311,10 @@ object WearWorkScheduler {
         ensureTileWork(context)
     }
 
-    // initialize ownership only before any explicit removal tombstone
+    // initialize ownership only from the pre-lifecycle unknown state
     fun firstRequest(context: Context) = synchronized(lifecycleLock) {
-        // ignore a late request that arrives after tile removal
-        if (WearPreferences.tileLifecycle(context) == WearPreferences.TileLifecycle.REMOVED) {
+        // leave existing ownership and explicit removal tombstones unchanged
+        if (WearPreferences.tileLifecycle(context) != WearPreferences.TileLifecycle.UNKNOWN) {
             return@synchronized
         }
         WearPreferences.setTileLifecycle(context, WearPreferences.TileLifecycle.ACTIVE)
