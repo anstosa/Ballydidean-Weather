@@ -233,8 +233,11 @@ class WearTileServiceTest {
 
     // advance robolectric's service binder queue while awaiting one client result
     private fun <T> awaitFuture(future: ListenableFuture<T>): T {
-        // bound main-looper advancement before the ordinary timed get
-        repeat(500) {
+        // allow the tile client's 30-second request timeout to complete on slow runners
+        val startedAt = System.nanoTime()
+        val timeout = TimeUnit.SECONDS.toNanos(35)
+        // keep pumping callbacks throughout the bounded wait
+        while (System.nanoTime() - startedAt < timeout) {
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             // return only after the client has completed its binder callback
             if (future.isDone) {
@@ -242,7 +245,8 @@ class WearTileServiceTest {
             }
             Thread.sleep(10)
         }
-        return future.get(1, TimeUnit.SECONDS)
+        // fail without blocking the main looper that must deliver the callback
+        return future.get(0, TimeUnit.SECONDS)
     }
 
     // load one canonical checked-in public forecast
