@@ -454,7 +454,10 @@ test(
       );
     } finally {
       await pool?.end().catch(() => undefined);
-      await stopPostgres(server ?? { name: "missing" });
+      // clean up only a successfully acquired test container
+      if (server !== undefined) {
+        await stopPostgres(server);
+      }
       await rm(directory, { force: true, recursive: true });
     }
   },

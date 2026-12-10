@@ -54,9 +54,9 @@ export async function startPostgres(major, label) {
   }
 }
 
-// stop a disposable container
+// remove the disposable container and its anonymous database volume
 export async function stopPostgres(server) {
-  await executeFile("docker", ["rm", "--force", server.name], {
+  await executeFile("docker", ["rm", "--force", "--volumes", server.name], {
     timeout: 30_000,
   }).catch(() => undefined);
 }
